@@ -17,8 +17,18 @@ Conventions of the file (UPF v2): ``PP_BETA`` and ``PP_CHI`` hold ``r*beta(r)`` 
 potential ``V(r)`` (with the Coulomb tail ``-2 Z/r``), ``PP_RHOATOM`` the valence charge ``4 pi r^2 rho(r)`` and
 ``PP_NLCC`` the model core charge ``rho_c(r)`` in electrons/bohr**3.
 
-Only scalar-relativistic files are read here; the spin-orbit (``PP_SPIN_ORB``) files of the fully relativistic
-PseudoDojo set are refused.
+Fully relativistic files (``has_so="T"``, ``PP_SPIN_ORB``, the ``nc-fr`` PseudoDojo set) carry the projectors of both
+``j = l +- 1/2`` of each ``l``, with the labels ``PP_RELBETA`` (``lll``, ``jjj``) and ``PP_RELWFC`` (``lchi``, ``jchi``,
+``nn``).  Their nonlocal operator is
+
+    V_NL = sum_{l,j} sum_k d_ljk |beta_ljk> Pi_lj <beta_ljk| ,  Pi_{l+1/2} = (l + 1 + L.sigma)/(2l+1),
+    Pi_{l-1/2} = (l - L.sigma)/(2l+1),
+
+(the form QE builds from such a file) and its part without ``L.sigma`` is the ordinary separable operator with each
+projector weighted by ``w_j = (l+1)/(2l+1)`` (``j = l+1/2``) or ``l/(2l+1)`` (``j = l-1/2``), ``w_0 = 1``.
+:func:`kleinman_bylander_channels` returns that weighted scalar operator (the radial function of a channel is
+``sqrt(w_j) sqrt|d| beta``, its ``weight`` and ``total_angular_momentum`` are kept), so that such a file runs without any
+spin-orbit term as a scalar-relativistic one; the ``L.sigma`` part is not applied.
 """
 
 from __future__ import annotations
@@ -47,6 +57,8 @@ class UpfProjector:
     angular_momentum: int
     cutoff_radius: float
     values: np.ndarray
+    #: ``jjj`` of ``PP_RELBETA`` (a fully relativistic file), ``None`` in a scalar-relativistic file
+    total_angular_momentum: float | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,9 @@ class UpfWavefunction:
     angular_momentum: int
     occupation: float
     values: np.ndarray
+    #: ``jchi`` and ``nn`` of ``PP_RELWFC`` (a fully relativistic file), ``None`` in a scalar-relativistic file
+    total_angular_momentum: float | None = None
+    principal_quantum_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +91,8 @@ class UpfPseudopotential:
     core_density: np.ndarray | None
     source: Path
     info: str = field(default="", compare=False)
+    #: ``has_so="T"``: the projectors and states carry ``j`` (``PP_SPIN_ORB``)
+    spin_orbit: bool = False
 
     @property
     def maximum_angular_momentum(self) -> int:
@@ -88,7 +105,12 @@ class KleinmanBylanderChannel:
 
     ``values`` is the radial function ``chi(r) = sqrt|d| * beta(r)`` of PARSEC's tables (the ``R``-like function that
     ``radial_projector`` returns: ``beta(r)`` of the file divided by ``r``) on ``radii``, and ``sign`` the sign of
-    the coupling ``d``.  ``index`` counts the projectors of one ``l`` from zero.
+    the coupling ``d``.  ``index`` counts the projectors of one ``l`` from zero (both ``j`` of a fully relativistic
+    file, ``j = l - 1/2`` first).
+
+    A fully relativistic file gives ``total_angular_momentum`` (``j``) and ``weight`` (``w_j``): ``values`` then holds
+    ``sqrt(w_j) sqrt|d| beta`` (the scalar part of the operator, see the module doc) and ``values / sqrt(weight)`` is the
+    projector of ``j`` itself.  A scalar-relativistic channel has ``total_angular_momentum = None`` and ``weight = 1``.
     """
 
     angular_momentum: int
@@ -100,6 +122,19 @@ class KleinmanBylanderChannel:
     #: the radial derivative of ``values`` where it is known analytically (a Fourier-filtered channel);
     #: ``None``: it is taken from the table by the stencil of ``radial_derivatives``
     slopes: np.ndarray | None = None
+    total_angular_momentum: float | None = None
+    weight: float = 1.0
+
+
+def j_weight(angular_momentum: int, total_angular_momentum: float) -> float:
+    """``w_j``: ``(l+1)/(2l+1)`` for ``j = l + 1/2``, ``l/(2l+1)`` for ``j = l - 1/2`` (``2j+1`` over ``2(2l+1)``)."""
+
+    twice = int(round(2.0 * total_angular_momentum))
+    if abs(2.0 * total_angular_momentum - twice) > 1.0e-9 or twice not in (2 * angular_momentum + 1, 2 * angular_momentum - 1):
+        raise ValueError(f"j = {total_angular_momentum} is not l +- 1/2 for l = {angular_momentum}")
+    if twice < 1:
+        raise ValueError(f"j = {total_angular_momentum} is not allowed for l = {angular_momentum}")
+    return (twice + 1.0) / (2.0 * (2 * angular_momentum + 1))
 
 
 def _attributes(text: str) -> dict[str, str]:
@@ -118,7 +153,7 @@ def _section(text: str, tag: str) -> tuple[dict[str, str], str] | None:
 
 
 def read_upf(path: str | Path) -> UpfPseudopotential:
-    """Read a norm-conserving, scalar-relativistic UPF v2 file."""
+    """Read a norm-conserving UPF v2 file, scalar or fully relativistic (``PP_SPIN_ORB``: ``j`` of each projector and state)."""
 
     source = Path(path)
     text = source.read_text(encoding="utf-8", errors="replace")
@@ -130,8 +165,20 @@ def read_upf(path: str | Path) -> UpfPseudopotential:
     header = _attributes(header_match.group(1))
     if header.get("pseudo_type", "NC").strip().upper() not in {"NC", "SL"}:
         raise ValueError(f"{source}: pseudo_type {header.get('pseudo_type')!r} is not norm-conserving")
-    if "<PP_SPIN_ORB" in text or header.get("has_so", "F").strip().upper().startswith(("T", ".T")):
-        raise ValueError(f"{source} has spin-orbit projectors; only scalar-relativistic UPF files are read")
+    flagged = header.get("has_so", "F").strip().upper().startswith(("T", ".T"))
+    spin_orbit_section = _section(text, "PP_SPIN_ORB")
+    if flagged and spin_orbit_section is None:
+        raise ValueError(f"{source}: has_so is set but the file has no PP_SPIN_ORB section")
+    spin_orbit = spin_orbit_section is not None
+    relbeta: dict[int, tuple[int, float]] = {}
+    relwfc: dict[int, tuple[int, float, int]] = {}
+    if spin_orbit:
+        for match in re.finditer(r"<PP_RELBETA\.(\d+)\b([^>]*)>", spin_orbit_section[1]):
+            attributes = _attributes(match.group(2))
+            relbeta[int(match.group(1))] = (int(attributes["lll"]), float(attributes["jjj"]))
+        for match in re.finditer(r"<PP_RELWFC\.(\d+)\b([^>]*)>", spin_orbit_section[1]):
+            attributes = _attributes(match.group(2))
+            relwfc[int(match.group(1))] = (int(attributes["lchi"]), float(attributes["jchi"]), int(attributes.get("nn", 0)))
 
     mesh_section = _section(text, "PP_R")
     local_section = _section(text, "PP_LOCAL")
@@ -145,12 +192,23 @@ def read_upf(path: str | Path) -> UpfPseudopotential:
         attributes = _attributes(match.group(2))
         values = _floats(match.group(3))
         size = int(attributes.get("size", values.size))
+        index = int(match.group(1))
+        angular_momentum = int(attributes["angular_momentum"])
+        total = None
+        if spin_orbit:
+            if index not in relbeta:
+                raise ValueError(f"{source}: PP_BETA.{index} has no PP_RELBETA.{index}")
+            if relbeta[index][0] != angular_momentum:
+                raise ValueError(f"{source}: PP_RELBETA.{index} has lll={relbeta[index][0]}, PP_BETA.{index} l={angular_momentum}")
+            total = relbeta[index][1]
+            j_weight(angular_momentum, total)  # j = l +- 1/2 or an error
         projectors.append(
             UpfProjector(
-                index=int(match.group(1)),
-                angular_momentum=int(attributes["angular_momentum"]),
+                index=index,
+                angular_momentum=angular_momentum,
                 cutoff_radius=float(attributes.get("cutoff_radius", 0.0)),
                 values=values[:size] if size <= values.size else values,
+                total_angular_momentum=total,
             )
         )
     if not projectors:
@@ -169,12 +227,20 @@ def read_upf(path: str | Path) -> UpfPseudopotential:
     wavefunctions = []
     for match in re.finditer(r"<PP_CHI\.(\d+)\b([^>]*)>(.*?)</PP_CHI\.\1>", text, re.S):
         attributes = _attributes(match.group(2))
+        index = int(match.group(1))
+        total, principal = None, None
+        if spin_orbit and index in relwfc:
+            if relwfc[index][0] != int(attributes["l"]):
+                raise ValueError(f"{source}: PP_RELWFC.{index} has lchi={relwfc[index][0]}, PP_CHI.{index} l={attributes['l']}")
+            total, principal = relwfc[index][1], relwfc[index][2]
         wavefunctions.append(
             UpfWavefunction(
                 label=attributes.get("label", "").strip(),
                 angular_momentum=int(attributes["l"]),
                 occupation=float(attributes.get("occupation", 0.0)),
                 values=_floats(match.group(3)),
+                total_angular_momentum=total,
+                principal_quantum_number=principal,
             )
         )
 
@@ -201,16 +267,22 @@ def read_upf(path: str | Path) -> UpfPseudopotential:
         core_density=None if core_section is None else _floats(core_section[1]),
         source=source,
         info="" if info is None else info[1].strip(),
+        spin_orbit=spin_orbit,
     )
 
 
 def kleinman_bylander_channels(upf: UpfPseudopotential, *, tolerance: float = 1.0e-12) -> tuple[KleinmanBylanderChannel, ...]:
     """The separable projectors of a UPF potential, ``D`` diagonalised within each angular momentum.
 
-    ``D`` couples the projectors of one ``l`` only.  Its block for ``l`` is diagonalised, ``D = U diag(d) U^T``, which
-    turns ``sum_ij D_ij |beta_i><beta_j|`` into ``sum_k d_k |beta'_k><beta'_k|`` with ``beta'_k = sum_i U_ik beta_i``
-    (the ONCVPSP files already come with a diagonal ``D``, then ``U`` is the identity up to the order of equal
-    ``d``).  A coupling with ``|d| <= tolerance`` is dropped.
+    ``D`` couples the projectors of one ``l`` only (of one ``(l, j)`` in a fully relativistic file).  Its block is
+    diagonalised, ``D = U diag(d) U^T``, which turns ``sum_ij D_ij |beta_i><beta_j|`` into
+    ``sum_k d_k |beta'_k><beta'_k|`` with ``beta'_k = sum_i U_ik beta_i`` (the ONCVPSP files already come with a
+    diagonal ``D``, then ``U`` is the identity up to the order of equal ``d``).  A coupling with ``|d| <= tolerance`` is
+    dropped.
+
+    In a fully relativistic file the blocks are those of ``(l, j)`` and the radial function of a channel is multiplied
+    by ``sqrt(w_j)`` (:func:`j_weight`): the channels are the operator without its ``L.sigma`` part, an ordinary
+    separable one.  ``index`` runs over the channels of one ``l``, ``j = l - 1/2`` first.
     """
 
     mesh = upf.mesh
@@ -218,7 +290,7 @@ def kleinman_bylander_channels(upf: UpfPseudopotential, *, tolerance: float = 1.
     cross = 0.0
     for first, left in enumerate(projectors):
         for second, right in enumerate(projectors):
-            if left.angular_momentum != right.angular_momentum:
+            if (left.angular_momentum, left.total_angular_momentum) != (right.angular_momentum, right.total_angular_momentum):
                 cross = max(cross, abs(upf.dij[first, second]))
     if cross > 1.0e-10:
         raise ValueError(f"{upf.source}: PP_DIJ couples projectors of different angular momenta ({cross:.3e})")
@@ -226,30 +298,42 @@ def kleinman_bylander_channels(upf: UpfPseudopotential, *, tolerance: float = 1.
     safe = np.where(mesh > 0.0, mesh, 1.0)
     channels: list[KleinmanBylanderChannel] = []
     for angular_momentum in sorted({projector.angular_momentum for projector in projectors}):
-        members = [i for i, projector in enumerate(projectors) if projector.angular_momentum == angular_momentum]
-        block = upf.dij[np.ix_(members, members)]
-        couplings, rotation = np.linalg.eigh(0.5 * (block + block.T))
-        order = np.argsort(-np.abs(couplings))
+        totals = sorted(
+            {projector.total_angular_momentum for projector in projectors if projector.angular_momentum == angular_momentum},
+            key=lambda value: -1.0 if value is None else value,
+        )
         index = 0
-        for position in order:
-            coupling = float(couplings[position])
-            if abs(coupling) <= tolerance:
-                continue
-            combined = sum(rotation[k, position] * projectors[member].values for k, member in enumerate(members))
-            radial = np.asarray(combined, dtype=float) / safe
-            if mesh[0] == 0.0 and radial.size > 2:
-                radial[0] = 2.0 * radial[1] - radial[2]
-            channels.append(
-                KleinmanBylanderChannel(
-                    angular_momentum=angular_momentum,
-                    index=index,
-                    sign=1.0 if coupling > 0.0 else -1.0,
-                    coupling=coupling,
-                    cutoff_radius=max(projectors[member].cutoff_radius for member in members),
-                    values=np.sqrt(abs(coupling)) * radial,
+        for total in totals:
+            members = [
+                i
+                for i, projector in enumerate(projectors)
+                if projector.angular_momentum == angular_momentum and projector.total_angular_momentum == total
+            ]
+            weight = 1.0 if total is None else j_weight(angular_momentum, total)
+            block = upf.dij[np.ix_(members, members)]
+            couplings, rotation = np.linalg.eigh(0.5 * (block + block.T))
+            order = np.argsort(-np.abs(couplings))
+            for position in order:
+                coupling = float(couplings[position])
+                if abs(coupling) <= tolerance:
+                    continue
+                combined = sum(rotation[k, position] * projectors[member].values for k, member in enumerate(members))
+                radial = np.asarray(combined, dtype=float) / safe
+                if mesh[0] == 0.0 and radial.size > 2:
+                    radial[0] = 2.0 * radial[1] - radial[2]
+                channels.append(
+                    KleinmanBylanderChannel(
+                        angular_momentum=angular_momentum,
+                        index=index,
+                        sign=1.0 if coupling > 0.0 else -1.0,
+                        coupling=coupling,
+                        cutoff_radius=max(projectors[member].cutoff_radius for member in members),
+                        values=np.sqrt(weight * abs(coupling)) * radial,
+                        total_angular_momentum=total,
+                        weight=weight,
+                    )
                 )
-            )
-            index += 1
+                index += 1
     return tuple(channels)
 
 
@@ -289,6 +373,8 @@ class OncvPseudopotential(ParsecPseudopotential):
     """
 
     kb_channels: tuple[KleinmanBylanderChannel, ...] = ()
+    #: a fully relativistic file (``has_so``): ``kb_channels`` are its ``j``-weighted scalar projectors (module doc)
+    fully_relativistic: bool = False
 
     #: the projectors are tables of the file, not derived from semilocal potentials (``radial_derivatives``)
     projectors_are_tabulated = True
@@ -317,6 +403,41 @@ class OncvPseudopotential(ParsecPseudopotential):
 
     def projector_count(self, angular_momentum: int) -> int:
         return sum(1 for channel in self.kb_channels if channel.angular_momentum == angular_momentum)
+
+
+def _valence_states(upf: UpfPseudopotential) -> dict[int, tuple[np.ndarray, float]]:
+    """``l -> (u_l(r), occupation)`` of the valence state kept for each ``l``.
+
+    Scalar-relativistic file: the last state of the ``l`` in the file.  Fully relativistic file: the states of the
+    highest principal quantum number of the ``l`` (the last one in the file when ``PP_RELWFC`` gives none), averaged over
+    ``j`` with the weights ``w_j``, renormalised to the mean norm of the states, their occupations summed.
+    """
+
+    chosen: dict[int, list[UpfWavefunction]] = {}
+    for wavefunction in upf.wavefunctions:
+        group = chosen.setdefault(wavefunction.angular_momentum, [])
+        if wavefunction.total_angular_momentum is None:
+            group[:] = [wavefunction]
+            continue
+        principal = wavefunction.principal_quantum_number or 0
+        if group and (group[0].principal_quantum_number or 0) < principal:
+            group[:] = []
+        if not group or (group[0].principal_quantum_number or 0) == principal:
+            group.append(wavefunction)
+    states: dict[int, tuple[np.ndarray, float]] = {}
+    for angular_momentum, group in chosen.items():
+        if len(group) == 1 and group[0].total_angular_momentum is None:
+            states[angular_momentum] = (group[0].values, group[0].occupation)
+            continue
+        weights = np.array([j_weight(angular_momentum, state.total_angular_momentum) for state in group])
+        values = sum(weight * state.values for weight, state in zip(weights, group)) / weights.sum()
+        norms = np.array([np.trapezoid(state.values**2, upf.mesh) for state in group])
+        mean_norm = float(np.dot(weights, norms) / weights.sum())
+        norm = float(np.trapezoid(values**2, upf.mesh))
+        if norm > 0.0:
+            values = values * np.sqrt(mean_norm / norm)
+        states[angular_momentum] = (values, float(sum(state.occupation for state in group)))
+    return states
 
 
 def to_parsec_pseudopotential(
@@ -351,6 +472,8 @@ def to_parsec_pseudopotential(
             coupling=channel.coupling,
             cutoff_radius=channel.cutoff_radius,
             values=_resample(upf.mesh, channel.values, radii),
+            total_angular_momentum=channel.total_angular_momentum,
+            weight=channel.weight,
         )
         for channel in kleinman_bylander_channels(upf)
     )
@@ -364,9 +487,9 @@ def to_parsec_pseudopotential(
 
     waves: dict[int, np.ndarray] = {}
     occupations: dict[int, float] = {}
-    for wavefunction in upf.wavefunctions:
-        waves[wavefunction.angular_momentum] = _resample(upf.mesh, wavefunction.values, radii)
-        occupations[wavefunction.angular_momentum] = wavefunction.occupation
+    for angular_momentum, (values, occupation) in _valence_states(upf).items():
+        waves[angular_momentum] = _resample(upf.mesh, values, radii)
+        occupations[angular_momentum] = occupation
     cutoffs = {
         channel.angular_momentum: channel.cutoff_radius for channel in channels if channel.cutoff_radius > 0.0
     }
@@ -398,6 +521,7 @@ def to_parsec_pseudopotential(
         file_format="upf",
         local_channel=LOCAL_CHANNEL,
         kb_channels=channels,
+        fully_relativistic=upf.spin_orbit,
     )
 
 
@@ -414,6 +538,7 @@ __all__ = [
     "UpfPseudopotential",
     "UpfProjector",
     "UpfWavefunction",
+    "j_weight",
     "kleinman_bylander_channels",
     "parsec_logarithmic_grid",
     "read_upf",

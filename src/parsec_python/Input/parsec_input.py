@@ -3731,10 +3731,8 @@ def _parse_parsec_input(
         format_input: dict[str, object] = {}
         if pseudo_format == "upf":
             # PARSEC.py extension: a UPF file holds the valence charge density, and a local potential of its own
-            if spin_orbit:
-                raise UnsupportedParsecOptionError(
-                    f"Atom_Type {symbol}: SO_PSP is not supported for a upf pseudopotential (scalar-relativistic files only)"
-                )
+            # SO_PSP needs a fully relativistic file (PP_SPIN_ORB); the loader (V_ion.load_pseudopotentials) refuses a
+            # scalar-relativistic one
             read_vcd = True
             format_input = {"pseudopotential_format": "upf"}
         elif pseudo_format != "martins_new":

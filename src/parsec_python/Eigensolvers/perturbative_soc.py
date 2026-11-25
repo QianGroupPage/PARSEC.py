@@ -52,7 +52,8 @@ def complex_spherical_harmonics(
 
     Returned columns are ordered ``ml=-l,...,l``, matching ``pls.F90``'s
     ``do ml=-lj,lj`` loop.  Supports ``l=1`` and ``l=2``, PARSEC's spin-orbit
-    angular momenta.  Direction cosines are computed the same way as
+    angular momenta, and ``l=3`` for the f projectors of the fully relativistic
+    UPF files (:mod:`parsec_python.Eigensolvers.projector_soc`).  Direction cosines are computed the same way as
     :func:`~parsec_python.V_ion.ionic_potential.real_spherical_harmonics`
     (zero at the exact atomic center).
     """
@@ -79,7 +80,19 @@ def complex_spherical_harmonics(
         y2p1 = -np.sqrt(15.0 / (8.0 * np.pi)) * z * xpiy
         y2p2 = np.sqrt(15.0 / (32.0 * np.pi)) * xpiy * xpiy
         return np.column_stack((y2m2, y2m1, y20, y2p1, y2p2))
-    raise ValueError("spin-orbit complex harmonics support only l=1 and l=2")
+    if angular_momentum == 3:
+        xpiy = x + 1j * y
+        xmiy = x - 1j * y
+        five = 5.0 * z * z - 1.0
+        y3m3 = np.sqrt(35.0 / (64.0 * np.pi)) * xmiy**3
+        y3m2 = np.sqrt(105.0 / (32.0 * np.pi)) * xmiy * xmiy * z
+        y3m1 = np.sqrt(21.0 / (64.0 * np.pi)) * xmiy * five
+        y30 = np.sqrt(7.0 / (16.0 * np.pi)) * (5.0 * z**3 - 3.0 * z).astype(complex)
+        y3p1 = -np.sqrt(21.0 / (64.0 * np.pi)) * xpiy * five
+        y3p2 = np.sqrt(105.0 / (32.0 * np.pi)) * xpiy * xpiy * z
+        y3p3 = -np.sqrt(35.0 / (64.0 * np.pi)) * xpiy**3
+        return np.column_stack((y3m3, y3m2, y3m1, y30, y3p1, y3p2, y3p3))
+    raise ValueError("spin-orbit complex harmonics support only l=1, 2 and 3")
 
 
 @dataclass(frozen=True)
@@ -119,8 +132,15 @@ def build_spin_orbit_projectors(
     specifications: Mapping[str, SpeciesPotential],
     lattice_vectors: np.ndarray | None = None,
     k_point: np.ndarray | None = None,
+    *,
+    skip_projector_potentials: bool = False,
 ) -> list[AtomSpinOrbitProjectors]:
     """Build the complex-harmonic SOC projector pair for every SOC atom.
+
+    A species with a fully relativistic UPF potential has no ``V_ion``/``V_so`` pair
+    (:mod:`parsec_python.Eigensolvers.projector_soc` gives its projectors): such a species stops the call with a
+    ``NotImplementedError`` naming the routes that do not read it yet, or, with ``skip_projector_potentials``, is left
+    out (:func:`perturbative_spin_orbit_correction` takes it from the projector form).
 
     Only atoms whose species has ``SpeciesPotential.spin_orbit=True`` (and
     therefore, per :func:`~parsec_python.V_ion.load_pseudopotentials`'s
@@ -152,7 +172,7 @@ def build_spin_orbit_projectors(
     order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
     if order > 1:
         return _double_grid_spin_orbit_projectors(
-            grid, atoms, potentials, specifications, lattice_vectors, k_point, order
+            grid, atoms, potentials, specifications, lattice_vectors, k_point, order, skip_projector_potentials
         )
     sqrt_dv = np.sqrt(grid.volume_element)
     result: list[AtomSpinOrbitProjectors] = []
@@ -161,6 +181,8 @@ def build_spin_orbit_projectors(
         if not specification.spin_orbit:
             continue
         potential = potentials[atom.symbol]
+        if _refuse_projector_potential(atom.symbol, potential, skip_projector_potentials):
+            continue
         local_l = specification.local_angular_momentum
 
         support_radius = _projector_support_radius(potential)
@@ -254,8 +276,22 @@ def build_spin_orbit_projectors(
     return result
 
 
+def _refuse_projector_potential(symbol: str, potential, skip: bool) -> bool:
+    """``True``: leave the species out; ``False``: a PARSEC-form potential; otherwise the call stops."""
+
+    if not getattr(potential, "fully_relativistic", False):
+        return False
+    if skip:
+        return True
+    raise NotImplementedError(
+        f"species {symbol!r} has a fully relativistic UPF potential: its spin-orbit term (projectors of both j) is "
+        f"implemented for the perturbative correction of an isolated system only, not yet for the self-consistent, "
+        f"non-collinear, k-point or force routes"
+    )
+
+
 def _double_grid_spin_orbit_projectors(
-    grid, atoms, potentials, specifications, lattice_vectors, k_point, order: int
+    grid, atoms, potentials, specifications, lattice_vectors, k_point, order: int, skip_projector_potentials: bool = False
 ) -> list[AtomSpinOrbitProjectors]:
     """:func:`build_spin_orbit_projectors` on the double grid of order ``order``.
 
@@ -276,6 +312,8 @@ def _double_grid_spin_orbit_projectors(
         if not specification.spin_orbit:
             continue
         potential = potentials[atom.symbol]
+        if _refuse_projector_potential(atom.symbol, potential, skip_projector_potentials):
+            continue
         local_l = specification.local_angular_momentum
         support_radius = _projector_support_radius(potential)
         position = np.asarray(atom.position, dtype=np.float64)
@@ -516,33 +554,41 @@ def perturbative_spin_orbit_correction(
             "perturbative spin-orbit correction requires equal state counts "
             "in both spin channels"
         )
-    projectors = build_spin_orbit_projectors(grid, atoms, potentials, specifications)
-    if not projectors:
+    from .projector_soc import build_projector_spin_orbit, spin_orbit_matrix
+
+    projectors = build_spin_orbit_projectors(
+        grid, atoms, potentials, specifications, skip_projector_potentials=True
+    )
+    # species with a fully relativistic UPF potential: the projectors of both j (projector_soc)
+    relativistic = build_projector_spin_orbit(grid, atoms, potentials, specifications)
+    if not projectors and not relativistic:
         raise ValueError(
             "no atom has SpeciesPotential.spin_orbit=True with matching "
             "spin-orbit pseudopotential channels"
         )
-
-    dotio_up, dotso_up = _projector_overlaps(projectors, scf_result.wavefunctions_up)
-    dotio_down, dotso_down = _projector_overlaps(projectors, scf_result.wavefunctions_down)
 
     nmax = 2 * n_states
     h_spin = np.zeros((nmax, nmax), dtype=complex)
     h_spin[:n_states, :n_states] = np.diag(scf_result.eigenvalues_up.astype(complex))
     h_spin[n_states:, n_states:] = np.diag(scf_result.eigenvalues_down.astype(complex))
 
-    h_spin[:n_states, :n_states] += _lzsz_block(projectors, dotio_up, dotso_up, spin_sign=1)
-    h_spin[n_states:, n_states:] += _lzsz_block(
-        projectors, dotio_down, dotso_down, spin_sign=-1
-    )
-    # up-down block: lsxy(m=-1) maps a down input to an up-indexed row.
-    h_spin[:n_states, n_states:] += _lsxy_block(
-        projectors, dotio_down, dotso_down, dotio_up, dotso_up, spin_sign=-1
-    )
-    # down-up block: lsxy(m=+1) maps an up input to a down-indexed row.
-    h_spin[n_states:, :n_states] += _lsxy_block(
-        projectors, dotio_up, dotso_up, dotio_down, dotso_down, spin_sign=1
-    )
+    if projectors:
+        dotio_up, dotso_up = _projector_overlaps(projectors, scf_result.wavefunctions_up)
+        dotio_down, dotso_down = _projector_overlaps(projectors, scf_result.wavefunctions_down)
+        h_spin[:n_states, :n_states] += _lzsz_block(projectors, dotio_up, dotso_up, spin_sign=1)
+        h_spin[n_states:, n_states:] += _lzsz_block(
+            projectors, dotio_down, dotso_down, spin_sign=-1
+        )
+        # up-down block: lsxy(m=-1) maps a down input to an up-indexed row.
+        h_spin[:n_states, n_states:] += _lsxy_block(
+            projectors, dotio_down, dotso_down, dotio_up, dotso_up, spin_sign=-1
+        )
+        # down-up block: lsxy(m=+1) maps an up input to a down-indexed row.
+        h_spin[n_states:, :n_states] += _lsxy_block(
+            projectors, dotio_up, dotso_up, dotio_down, dotso_down, spin_sign=1
+        )
+    if relativistic:
+        h_spin += spin_orbit_matrix(relativistic, scf_result.wavefunctions_up, scf_result.wavefunctions_down)
 
     # Hermitize: pls.F90 builds each block independently via separate lzsz/
     # lsxy calls and never explicitly symmetrizes off-diagonal round-off

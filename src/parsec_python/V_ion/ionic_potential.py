@@ -179,12 +179,6 @@ def load_pseudopotentials(
         # A relativistic file also carries the minor (spin-orbit) components
         # of its p and d channels.  Without SO_PSP, pseudo.f90 reads only the
         # scalar components, which are what the scalar solvers use.
-        if specification.spin_orbit and getattr(potential, "fully_relativistic", False):
-            raise ValueError(
-                f"species {symbol!r} requests SO_PSP, but the spin-orbit term of the fully relativistic UPF file "
-                f"{specification.path} (PP_SPIN_ORB) is not implemented yet: such a file is read as its j-weighted "
-                f"scalar-relativistic operator, without SO_PSP"
-            )
         if specification.spin_orbit and not potential.has_spin_orbit_channels:
             raise ValueError(
                 f"species {symbol!r} requests SO_PSP, but {specification.path} "

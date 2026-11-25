@@ -79,7 +79,13 @@ def _relativistic_projectors() -> list[tuple[int, int, float]]:
 
 
 def _upf_text(
-    *, spin_orbit: bool = False, core: bool = True, dij: np.ndarray = _DIJ, element: str = "Xx", relbeta: bool = True
+    *,
+    spin_orbit: bool = False,
+    core: bool = True,
+    dij: np.ndarray = _DIJ,
+    element: str = "Xx",
+    relbeta: bool = True,
+    j_split: float = 0.0,
 ) -> str:
     size = _MESH.size
     if spin_orbit:
@@ -88,7 +94,10 @@ def _upf_text(
         for a, (source_a, l_a, j_a) in enumerate(entries):
             for b, (source_b, l_b, j_b) in enumerate(entries):
                 if (l_a, j_a) == (l_b, j_b):
-                    dij_used[a, b] = dij[source_a, source_b]
+                    # j_split: the couplings of j = l + 1/2 larger and those of j = l - 1/2 smaller by that fraction
+                    # (a spin-orbit splitting; 0: both j alike, the scalar limit)
+                    factor = 1.0 if l_a == 0 else (1.0 + j_split if j_a > l_a else 1.0 - j_split)
+                    dij_used[a, b] = factor * dij[source_a, source_b]
     else:
         entries = [(source, l, None) for source, l in enumerate(_BETA_L)]
         dij_used = dij
@@ -204,7 +213,8 @@ class FullyRelativisticUpfTests(unittest.TestCase):
         scalar = read_upf_pseudopotential(self.scalar)
         self.assertTrue(full.fully_relativistic)
         self.assertEqual(full.number_of_spin_orbit_channels, 0)
-        self.assertFalse(full.has_spin_orbit_channels)
+        self.assertTrue(full.has_spin_orbit_channels)  # SO_PSP has projectors to apply (Eigensolvers/projector_soc.py)
+        self.assertFalse(scalar.has_spin_orbit_channels)
         np.testing.assert_array_equal(full.channel_potentials[LOCAL_CHANNEL], scalar.channel_potentials[LOCAL_CHANNEL])
         self.assertEqual([full.projector_count(l) for l in (0, 1, 2)], [2, 4, 2])
         self.assertEqual(full.nonlocal_channels(LOCAL_CHANNEL)[:2], [(0, 0), (0, 1)])
@@ -224,17 +234,19 @@ class FullyRelativisticUpfTests(unittest.TestCase):
         self.assertEqual(full.channel_occupations[1], 6.0)
         self.assertEqual(full.channel_occupations[0], 2.0)
 
-    def test_so_psp_is_refused_with_a_message_and_the_file_loads_without_it(self) -> None:
+    def test_so_psp_loads_for_a_fully_relativistic_file_and_not_for_a_scalar_one(self) -> None:
         from parsec_python.V_ion import load_pseudopotentials
         from parsec_python.models import SpeciesPotential
 
-        plain = SpeciesPotential(self.path, -1, pseudopotential_format="upf", read_valence_density=True)
-        potential = load_pseudopotentials({"Xx": plain}, xc_functional="pbe")["Xx"]
-        self.assertTrue(potential.fully_relativistic)
-        with self.assertRaisesRegex(ValueError, "fully relativistic UPF.*not implemented"):
-            load_pseudopotentials(
-                {"Xx": SpeciesPotential(self.path, -1, pseudopotential_format="upf", spin_orbit=True)}, xc_functional="pbe"
+        for spin_orbit in (False, True):
+            specification = SpeciesPotential(
+                self.path, -1, pseudopotential_format="upf", read_valence_density=True, spin_orbit=spin_orbit
             )
+            potential = load_pseudopotentials({"Xx": specification}, xc_functional="pbe")["Xx"]
+            self.assertTrue(potential.fully_relativistic)
+        scalar = SpeciesPotential(self.scalar, -1, pseudopotential_format="upf", read_valence_density=True, spin_orbit=True)
+        with self.assertRaisesRegex(ValueError, "does not contain spin-orbit"):
+            load_pseudopotentials({"Xx": scalar}, xc_functional="pbe")
 
     def test_a_projector_without_its_label_is_refused(self) -> None:
         self.path.write_text(_upf_text(spin_orbit=True, relbeta=False), encoding="utf-8")

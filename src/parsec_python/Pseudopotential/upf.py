@@ -379,6 +379,15 @@ class OncvPseudopotential(ParsecPseudopotential):
     #: the projectors are tables of the file, not derived from semilocal potentials (``radial_derivatives``)
     projectors_are_tabulated = True
 
+    @property
+    def has_spin_orbit_channels(self) -> bool:
+        """A fully relativistic file with projectors of ``l >= 1``: ``SO_PSP`` has a spin-orbit term to apply
+        (:mod:`parsec_python.Eigensolvers.projector_soc`)."""
+
+        return self.fully_relativistic and any(
+            channel.angular_momentum >= 1 and channel.total_angular_momentum is not None for channel in self.kb_channels
+        )
+
     def nonlocal_channels(self, local_l: int) -> list[tuple[int, int]]:
         """``(l, index)`` of every separable projector, in the order of ``kb_channels``."""
 

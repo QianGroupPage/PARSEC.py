@@ -192,6 +192,21 @@ def compute_forces(
     """
 
     if hasattr(result, "spinors"):
+        from ..Eigensolvers.projector_soc import uses_projector_spin_orbit
+
+        specifications = system.input.pseudopotentials
+        if any(
+            specifications[atom.symbol].spin_orbit and uses_projector_spin_orbit(system.pseudopotentials[atom.symbol])
+            for atom in system.atoms
+        ):
+            # a fully relativistic UPF species has no Fortran counterpart (soforc.F90 differentiates the PARSEC form):
+            # the forces of Forces.spin_orbit and projector_spin_orbit, of the isolated cell
+            if getattr(system.input, "periodic_cell", None) is not None:
+                raise NotImplementedError(
+                    "the single-point forces of a periodic cell with a fully relativistic UPF species are not "
+                    "implemented through this route"
+                )
+            return compute_spinor_forces(system, result, symmetrize=symmetrize, operations=operations)
         from .spin_orbit_fortran import compute_spin_orbit_forces
 
         return compute_spin_orbit_forces(
@@ -376,7 +391,9 @@ def compute_spinor_forces(
         result.xc_potential,
     )
     gradients = build_nonlocal_projector_gradients(system.grid, atoms, system.pseudopotentials, specifications)
-    projectors = build_spin_orbit_projectors(system.grid, atoms, system.pseudopotentials, specifications)
+    projectors = build_spin_orbit_projectors(
+        system.grid, atoms, system.pseudopotentials, specifications, include_projector_potentials=True
+    )
     spin_orbit = (
         build_spin_orbit_force_operator(system.grid, atoms, system.pseudopotentials, specifications, projectors)
         if projectors

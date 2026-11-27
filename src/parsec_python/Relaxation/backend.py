@@ -435,7 +435,11 @@ def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicB
             )
         projectors = tuple(
             build_spin_orbit_projectors(
-                system.grid, system.atoms, system.pseudopotentials, system.input.pseudopotentials
+                system.grid,
+                system.atoms,
+                system.pseudopotentials,
+                system.input.pseudopotentials,
+                include_projector_potentials=True,
             )
         )
         if settings.noncollinear:
@@ -602,7 +606,11 @@ def spinor_backend(k_points=None, k_weights=None, potential_extrapolation: str =
             return driver(system, points, weights, callback=callback, compute_forces=True, warm_start=warm_start)
         projectors = tuple(
             build_spin_orbit_projectors(
-                system.grid, system.atoms, system.pseudopotentials, system.input.pseudopotentials
+                system.grid,
+                system.atoms,
+                system.pseudopotentials,
+                system.input.pseudopotentials,
+                include_projector_potentials=True,
             )
         )
         if scf.noncollinear:

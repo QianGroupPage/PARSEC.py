@@ -414,6 +414,75 @@ class SelfConsistentOperatorTests(_FullyRelativisticSetup):
             )
 
 
+class ForceTests(_FullyRelativisticSetup):
+    """The spin-orbit force of fixed spinors is the derivative of their energy ``sum f <psi|V_LS|psi>``."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.potential = load_pseudopotentials(cls.specification(), xc_functional="pbe")["Xx"]
+
+    def energy(self, grid, atoms, specification, spinors, occupations, lattice=None, k_point=None) -> float:
+        from parsec_python.Hamiltonian.spinor_operator import apply_spin_orbit
+
+        projectors = build_spin_orbit_projectors(
+            grid, atoms, {"Xx": self.potential}, specification, lattice, k_point, include_projector_potentials=True
+        )
+        applied = apply_spin_orbit(projectors, spinors)
+        return float(np.sum(occupations * np.real(np.sum(np.conj(spinors) * applied, axis=0))))
+
+    def check(self, grid, atoms, specification, lattice=None, k_point=None, step=1.0e-3) -> None:
+        from parsec_python.Forces.spin_orbit import build_spin_orbit_force_operator, spin_orbit_forces
+
+        rng = np.random.default_rng(4)
+        spinors = rng.normal(size=(2 * grid.size, 3)) + 1j * rng.normal(size=(2 * grid.size, 3))
+        spinors /= np.linalg.norm(spinors, axis=0)
+        occupations = np.array([1.0, 0.6, 0.2])
+        projectors = build_spin_orbit_projectors(
+            grid, atoms, {"Xx": self.potential}, specification, lattice, k_point, include_projector_potentials=True
+        )
+        operator = build_spin_orbit_force_operator(
+            grid, atoms, {"Xx": self.potential}, specification, projectors, lattice, k_point
+        )
+        forces = spin_orbit_forces(operator, spinors, occupations, len(atoms))
+        self.assertGreater(np.abs(forces).max(), 1e-4)
+        for index in range(len(atoms)):
+            for axis in range(3):
+                shift = np.zeros(3)
+                shift[axis] = step
+                plus = tuple(Atom(a.symbol, a.position + (shift if i == index else 0.0)) for i, a in enumerate(atoms))
+                minus = tuple(Atom(a.symbol, a.position - (shift if i == index else 0.0)) for i, a in enumerate(atoms))
+                numerical = -(
+                    self.energy(grid, plus, specification, spinors, occupations, lattice, k_point)
+                    - self.energy(grid, minus, specification, spinors, occupations, lattice, k_point)
+                ) / (2.0 * step)
+                self.assertAlmostEqual(forces[index, axis], numerical, delta=2e-3 * abs(numerical) + 2e-6)
+
+    def test_forces_of_an_isolated_cluster(self) -> None:
+        grid = build_cluster_grid(GridSettings(spacing=0.4, radius=5.0))
+        atoms = (Atom("Xx", np.array([0.3, -0.2, 0.1])), Atom("Xx", np.array([1.8, 0.7, -0.6])))
+        for spline in (False, True):
+            with self.subTest(spline=spline):
+                self.check(grid, atoms, self.specification(spline=spline))
+
+    def test_forces_of_a_periodic_cell_with_a_k_point(self) -> None:
+        cell = PeriodicCell(np.diag([6.0, 6.0, 6.5]))
+        grid = build_periodic_grid(cell, PeriodicGridSettings(spacing=0.5, expansion_order=6))
+        atoms = (Atom("Xx", np.array([0.7, 1.1, 0.4])), Atom("Xx", np.array([3.1, 2.2, 3.7])))
+        self.check(grid, atoms, self.specification(spline=True), cell.lattice_vectors, np.array([0.21, -0.13, 0.08]))
+
+    def test_the_double_grid_is_refused(self) -> None:
+        from parsec_python.Forces.spin_orbit import build_spin_orbit_force_operator
+
+        grid = build_cluster_grid(GridSettings(spacing=0.4, radius=5.0, double_grid_order=2))
+        atoms = (Atom("Xx", np.array([0.3, -0.2, 0.1])),)
+        projectors = build_spin_orbit_projectors(
+            grid, atoms, {"Xx": self.potential}, self.specification(), include_projector_potentials=True
+        )
+        with self.assertRaises(NotImplementedError):
+            build_spin_orbit_force_operator(grid, atoms, {"Xx": self.potential}, self.specification(), projectors)
+
+
 class MixedSpeciesTests(unittest.TestCase):
     def test_a_species_without_spin_orbit_projectors_is_left_to_the_old_builder(self) -> None:
         # a scalar UPF species with SO_PSP is refused by the loader

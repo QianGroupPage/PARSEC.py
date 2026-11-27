@@ -64,7 +64,7 @@ _COLUMN_OF_L = {1: 0, 2: 3}
 def complex_harmonics_with_gradients(
     angular_momentum: int, directions: np.ndarray, inverse_radius: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Complex harmonics ``Y_l^ml`` (``ml = -l..l``, Condon-Shortley) and their Cartesian gradients, ``l = 1, 2``.
+    """Complex harmonics ``Y_l^ml`` (``ml = -l..l``, Condon-Shortley) and their Cartesian gradients, ``l = 1, 2, 3``.
 
     ``directions`` holds ``d/|d|`` and ``inverse_radius`` holds ``1/|d|``; the values are those of
     :func:`parsec_python.Eigensolvers.perturbative_soc.complex_spherical_harmonics`.  Each harmonic is a polynomial
@@ -105,8 +105,33 @@ def complex_harmonics_with_gradients(
             (-b * z + zero, -1j * b * z, -b * xpiy),
             (2.0 * a * xpiy, 2j * a * xpiy, zero),
         ]
+    elif angular_momentum == 3:
+        a = np.sqrt(35.0 / (64.0 * np.pi))
+        b = np.sqrt(105.0 / (32.0 * np.pi))
+        c = np.sqrt(21.0 / (64.0 * np.pi))
+        d = np.sqrt(7.0 / (16.0 * np.pi))
+        xpiy, xmiy = x + 1j * y, x - 1j * y
+        five = 5.0 * z * z - 1.0
+        values = [
+            a * xmiy**3,
+            b * xmiy * xmiy * z,
+            c * xmiy * five,
+            d * (5.0 * z**3 - 3.0 * z) + zero,
+            -c * xpiy * five,
+            b * xpiy * xpiy * z,
+            -a * xpiy**3,
+        ]
+        slopes = [
+            (3.0 * a * xmiy**2, -3j * a * xmiy**2, zero),
+            (2.0 * b * xmiy * z, -2j * b * xmiy * z, b * xmiy * xmiy),
+            (c * five, -1j * c * five, 10.0 * c * xmiy * z),
+            (zero, zero, d * (15.0 * z * z - 3.0)),
+            (-c * five, -1j * c * five, -10.0 * c * xpiy * z),
+            (2.0 * b * xpiy * z, 2j * b * xpiy * z, b * xpiy * xpiy),
+            (-3.0 * a * xpiy**2, -3j * a * xpiy**2, zero),
+        ]
     else:
-        raise ValueError("spin-orbit complex harmonics support only l=1 and l=2")
+        raise ValueError("spin-orbit complex harmonics support only l=1, 2 and 3")
     harmonics = np.column_stack(values)
     inverse = np.asarray(inverse_radius, dtype=np.float64)
     gradients = np.empty((unit.shape[0], len(values), 3), dtype=complex)
@@ -159,7 +184,9 @@ def build_spin_orbit_projector_gradients(
     """
     from ..Eigensolvers.projector_soc import require_semilocal_spin_orbit
 
-    require_semilocal_spin_orbit(atoms, potentials, specifications, "the spin-orbit force")
+    require_semilocal_spin_orbit(
+        [atoms[entry.atom_index] for entry in projectors], potentials, specifications, "the spin-orbit force"
+    )
 
     sqrt_dv = np.sqrt(grid.volume_element)
     result: list[AtomSpinOrbitGradients] = []
@@ -245,6 +272,15 @@ def _stack(blocks: list[sp.csr_matrix], grid_size: int) -> sp.csr_matrix:
     return sp.csr_matrix(sp.vstack(blocks, format="csr"), dtype=complex)
 
 
+@dataclass(frozen=True)
+class MixedSpinOrbitForceOperator:
+    """The force operators of a calculation with species of both kinds: the PARSEC-form spin-orbit atoms
+    (``semilocal``) and the fully relativistic UPF ones (``projector``, :mod:`parsec_python.Forces.projector_spin_orbit`)."""
+
+    semilocal: SpinOrbitForceOperator | None
+    projector: object | None
+
+
 def build_spin_orbit_force_operator(
     grid,
     atoms: Sequence[Atom],
@@ -254,7 +290,29 @@ def build_spin_orbit_force_operator(
     lattice_vectors: np.ndarray | None = None,
     k_point: np.ndarray | None = None,
 ) -> SpinOrbitForceOperator:
-    """Sparse projectors and gradients of ``projectors`` (see :func:`build_spin_orbit_projector_gradients`)."""
+    """Sparse projectors and gradients of ``projectors`` (see :func:`build_spin_orbit_projector_gradients`).
+
+    ``projectors`` may hold :class:`~parsec_python.Eigensolvers.projector_soc.AtomProjectorSpinOrbit` entries (fully
+    relativistic UPF species); the result is then a :class:`MixedSpinOrbitForceOperator`.
+    """
+
+    from ..Eigensolvers.projector_soc import AtomProjectorSpinOrbit
+
+    relativistic = [entry for entry in projectors if isinstance(entry, AtomProjectorSpinOrbit)]
+    if relativistic:
+        from .projector_spin_orbit import build_projector_spin_orbit_force_operator
+
+        own = [entry for entry in projectors if not isinstance(entry, AtomProjectorSpinOrbit)]
+        return MixedSpinOrbitForceOperator(
+            semilocal=build_spin_orbit_force_operator(
+                grid, atoms, potentials, specifications, own, lattice_vectors, k_point
+            )
+            if own
+            else None,
+            projector=build_projector_spin_orbit_force_operator(
+                grid, atoms, potentials, specifications, relativistic, lattice_vectors, k_point
+            ),
+        )
 
     gradients = build_spin_orbit_projector_gradients(
         grid, atoms, potentials, specifications, projectors, lattice_vectors, k_point
@@ -333,6 +391,19 @@ def spin_orbit_forces(
     ``sparse`` is its sparse module.
     """
 
+    if isinstance(operator, MixedSpinOrbitForceOperator):
+        from .projector_spin_orbit import projector_spin_orbit_forces
+
+        total = np.zeros((atom_count, 3), dtype=np.float64)
+        if operator.semilocal is not None:
+            total += spin_orbit_forces(
+                operator.semilocal, spinors, weights, atom_count, xp=xp, sparse=sparse, block_bytes=block_bytes
+            )
+        if operator.projector is not None:
+            total += projector_spin_orbit_forces(
+                operator.projector, spinors, weights, atom_count, xp=xp, sparse=sparse, block_bytes=block_bytes
+            )
+        return total
     weights = np.asarray(weights, dtype=np.float64)
     forces = np.zeros((atom_count, 3), dtype=np.float64)
     occupied = np.flatnonzero(weights != 0.0)
@@ -398,6 +469,7 @@ def spinor_nonlocal_forces(
 
 __all__ = [
     "AtomSpinOrbitGradients",
+    "MixedSpinOrbitForceOperator",
     "SpinOrbitForceOperator",
     "build_spin_orbit_force_operator",
     "build_spin_orbit_projector_gradients",

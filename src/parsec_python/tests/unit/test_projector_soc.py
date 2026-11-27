@@ -29,6 +29,7 @@ from parsec_python.Eigensolvers.perturbative_soc import (
     perturbative_spin_orbit_correction,
 )
 from parsec_python.Eigensolvers.projector_soc import (
+    AtomProjectorSpinOrbit,
     angular_spin_matrix,
     build_projector_spin_orbit,
     spin_orbit_channels,
@@ -338,6 +339,79 @@ class GridTests(_FullyRelativisticSetup):
             self.assertAlmostEqual(np.mean(high) - np.mean(low), expected, delta=2e-2 * abs(expected) + 1e-6)
             # trace: the spin-orbit term of the whole shell vanishes
             self.assertAlmostEqual(np.sum(values), 0.0, delta=1e-8 * (1 + abs(expected)))
+
+
+class SelfConsistentOperatorTests(_FullyRelativisticSetup):
+    """The matrix-free ``H_SO psi`` of the spinor Hamiltonians (Hamiltonian/spinor_operator.apply_spin_orbit)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.potential = load_pseudopotentials(cls.specification(), xc_functional="pbe")["Xx"]
+        cls.grid = build_cluster_grid(GridSettings(spacing=0.4, radius=6.0))
+        cls.atoms = (Atom("Xx", np.array([0.2, -0.3, 0.1])), Atom("Xx", np.array([1.9, 0.6, -0.8])))
+
+    def projectors(self):
+        return build_spin_orbit_projectors(
+            self.grid, self.atoms, {"Xx": self.potential}, self.specification(), include_projector_potentials=True
+        )
+
+    def test_the_builder_includes_the_species_only_on_request(self) -> None:
+        projectors = self.projectors()
+        self.assertEqual([type(p) for p in projectors], [AtomProjectorSpinOrbit] * 2)
+        self.assertEqual([p.atom_index for p in projectors], [0, 1])
+        with self.assertRaises(NotImplementedError):
+            build_spin_orbit_projectors(self.grid, self.atoms, {"Xx": self.potential}, self.specification())
+
+    def test_the_operator_is_the_matrix_of_the_perturbative_correction(self) -> None:
+        from parsec_python.Hamiltonian.spinor_operator import apply_spin_orbit
+
+        projectors = self.projectors()
+        rng = np.random.default_rng(5)
+        size = self.grid.size
+        states = rng.normal(size=(size, 3)) + 1j * rng.normal(size=(size, 3))
+        up = np.vstack([states, np.zeros_like(states)])
+        down = np.vstack([np.zeros_like(states), states])
+        basis = np.hstack([up, down])
+        applied = apply_spin_orbit(projectors, basis)
+        matrix = basis.conj().T @ applied
+        np.testing.assert_allclose(matrix, spin_orbit_matrix(projectors, states, states), atol=1e-9)
+        np.testing.assert_allclose(matrix, matrix.conj().T, atol=1e-9)
+        # linear and Hermitian on arbitrary spinors
+        other = rng.normal(size=(2 * size, 2)) + 1j * rng.normal(size=(2 * size, 2))
+        np.testing.assert_allclose(
+            other.conj().T @ apply_spin_orbit(projectors, basis[:, :2]),
+            apply_spin_orbit(projectors, other).conj().T @ basis[:, :2],
+            atol=1e-9,
+        )
+
+    def test_the_spinor_hamiltonian_with_the_species_is_hermitian(self) -> None:
+        from scipy.sparse import identity
+
+        from parsec_python.Hamiltonian.spinor_operator import SpinorKohnShamHamiltonian
+        from parsec_python.V_ion import NonlocalProjectorOperator
+        import scipy.sparse as sp
+
+        size = self.grid.size
+        scalar = NonlocalProjectorOperator(projectors=sp.csc_matrix((size, 0)), signs=np.zeros(0), labels=())
+        hamiltonian = SpinorKohnShamHamiltonian(
+            negative_laplacian=identity(size, format="csr"),
+            effective_potential=np.linspace(-1.0, 0.5, size),
+            nonlocal_operator=scalar,
+            soc_projectors=tuple(self.projectors()),
+        )
+        rng = np.random.default_rng(8)
+        a = rng.normal(size=(2 * size, 2)) + 1j * rng.normal(size=(2 * size, 2))
+        b = rng.normal(size=(2 * size, 2)) + 1j * rng.normal(size=(2 * size, 2))
+        np.testing.assert_allclose(a.conj().T @ hamiltonian.apply(b), (b.conj().T @ hamiltonian.apply(a)).conj().T, atol=1e-8)
+
+    def test_the_force_builders_refuse_the_species(self) -> None:
+        from parsec_python.Forces.spin_orbit import build_spin_orbit_projector_gradients
+
+        with self.assertRaisesRegex(NotImplementedError, "spin-orbit force"):
+            build_spin_orbit_projector_gradients(
+                self.grid, self.atoms, {"Xx": self.potential}, self.specification(), self.projectors()
+            )
 
 
 class MixedSpeciesTests(unittest.TestCase):

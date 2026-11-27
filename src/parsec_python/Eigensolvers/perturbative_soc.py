@@ -134,13 +134,19 @@ def build_spin_orbit_projectors(
     k_point: np.ndarray | None = None,
     *,
     skip_projector_potentials: bool = False,
+    include_projector_potentials: bool = False,
 ) -> list[AtomSpinOrbitProjectors]:
     """Build the complex-harmonic SOC projector pair for every SOC atom.
 
     A species with a fully relativistic UPF potential has no ``V_ion``/``V_so`` pair
     (:mod:`parsec_python.Eigensolvers.projector_soc` gives its projectors): such a species stops the call with a
     ``NotImplementedError`` naming the routes that do not read it yet, or, with ``skip_projector_potentials``, is left
-    out (:func:`perturbative_spin_orbit_correction` takes it from the projector form).
+    out (:func:`perturbative_spin_orbit_correction` takes it from the projector form).  With
+    ``include_projector_potentials`` the list holds
+    :class:`~parsec_python.Eigensolvers.projector_soc.AtomProjectorSpinOrbit` entries for such species, in the order of
+    the atoms, next to the ``AtomSpinOrbitProjectors`` of the others: what the host Hamiltonians
+    (:func:`~parsec_python.Hamiltonian.spinor_operator.apply_spin_orbit`) take; the routes that read the
+    ``v_ion``/``v_so`` columns (forces, devices) do not, and keep the refusal.
 
     Only atoms whose species has ``SpeciesPotential.spin_orbit=True`` (and
     therefore, per :func:`~parsec_python.V_ion.load_pseudopotentials`'s
@@ -169,6 +175,14 @@ def build_spin_orbit_projectors(
     (``nonloc.F90:575-612``: the same fine points and weights ``fdouble``
     for ``v_ion`` and ``v_so``; :mod:`parsec_python.V_ion.double_grid`).
     """
+    if include_projector_potentials:
+        from .projector_soc import build_projector_spin_orbit
+
+        own = build_spin_orbit_projectors(
+            grid, atoms, potentials, specifications, lattice_vectors, k_point, skip_projector_potentials=True
+        )
+        relativistic = build_projector_spin_orbit(grid, atoms, potentials, specifications, lattice_vectors, k_point)
+        return sorted([*own, *relativistic], key=lambda entry: entry.atom_index)
     order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
     if order > 1:
         return _double_grid_spin_orbit_projectors(

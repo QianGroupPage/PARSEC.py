@@ -157,6 +157,9 @@ def build_spin_orbit_projector_gradients(
     the same arguments, and the rows must come out equal).  Within ``_PROJECTOR_GRADIENT_FLOOR`` of an atom the
     gradient is evaluated at that distance, as for the scalar projectors.
     """
+    from ..Eigensolvers.projector_soc import require_semilocal_spin_orbit
+
+    require_semilocal_spin_orbit(atoms, potentials, specifications, "the spin-orbit force")
 
     sqrt_dv = np.sqrt(grid.volume_element)
     result: list[AtomSpinOrbitGradients] = []

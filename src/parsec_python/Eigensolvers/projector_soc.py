@@ -111,6 +111,21 @@ def spin_orbit_channels(potential: ParsecPseudopotential) -> tuple[SpinOrbitChan
     return tuple(channels)
 
 
+def require_semilocal_spin_orbit(atoms, potentials, specifications, what: str) -> None:
+    """Stop where a route reads the PARSEC-form ``v_ion``/``v_so`` columns and an atom has projector-form spin-orbit.
+
+    The forces and the devices take the 16 columns of :class:`~parsec_python.Eigensolvers.perturbative_soc.AtomSpinOrbitProjectors`;
+    for a fully relativistic UPF species they would find no channels and leave the spin-orbit term out without a word.
+    """
+
+    for atom in atoms:
+        if specifications[atom.symbol].spin_orbit and uses_projector_spin_orbit(potentials[atom.symbol]):
+            raise NotImplementedError(
+                f"{what} is not implemented for species {atom.symbol!r}, whose spin-orbit term comes from the "
+                f"projectors of a fully relativistic UPF file (Eigensolvers/projector_soc.py)"
+            )
+
+
 def has_spin_orbit_projectors(potential: ParsecPseudopotential) -> bool:
     return bool(spin_orbit_channels(potential))
 
@@ -300,6 +315,7 @@ __all__ = [
     "angular_spin_matrix",
     "build_projector_spin_orbit",
     "has_spin_orbit_projectors",
+    "require_semilocal_spin_orbit",
     "projector_overlaps",
     "spin_orbit_channels",
     "spin_orbit_coefficients",

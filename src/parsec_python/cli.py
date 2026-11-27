@@ -1631,6 +1631,7 @@ def _run_extended_drivers(
                     system.atoms,
                     system.pseudopotentials,
                     translation.problem.pseudopotentials,
+                    include_projector_potentials=True,
                 )
             )
             spinor_driver = (

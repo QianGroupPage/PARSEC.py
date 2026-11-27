@@ -175,6 +175,9 @@ def build_spin_orbit_projector_gradients(
     With ``grid.settings.double_grid_order > 1`` the gradients are those of
     the double-grid projectors (:func:`_double_grid_spin_orbit_projector_gradients`).
     """
+    from ..Eigensolvers.projector_soc import require_semilocal_spin_orbit
+
+    require_semilocal_spin_orbit(atoms, potentials, specifications, "the spin-orbit force")
 
     order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
     if order > 1:

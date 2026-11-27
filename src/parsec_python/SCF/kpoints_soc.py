@@ -246,6 +246,7 @@ def _k_point_operators(
                 specifications,
                 lattice_vectors,
                 k_point=k_point,
+                include_projector_potentials=True,
             )
         )
         operators.append((nonlocal_operator_k, soc_projectors_k))

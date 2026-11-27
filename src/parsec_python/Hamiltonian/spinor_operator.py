@@ -58,6 +58,7 @@ from ..Eigensolvers.perturbative_soc import (
     AtomSpinOrbitProjectors,
     _projector_overlaps,
 )
+from ..Eigensolvers.projector_soc import AtomProjectorSpinOrbit
 from ..V_ion import NonlocalProjectorOperator
 
 
@@ -192,7 +193,9 @@ def apply_spin_orbit(
     products, and the result is scattered back once per atom.
 
     ``spinor`` has shape ``(2*n_grid, n_vectors)`` (complex); the result has
-    the same shape.
+    the same shape.  An entry of ``projectors`` may be an
+    :class:`~parsec_python.Eigensolvers.projector_soc.AtomProjectorSpinOrbit` (a fully relativistic UPF species):
+    its term is ``Phi M Phi^H`` with the columns and the coefficient matrix of that class.
     """
     block = np.asarray(spinor, dtype=complex)
     n_grid = block.shape[0] // 2
@@ -201,6 +204,16 @@ def apply_spin_orbit(
         rows = atom.support_rows
         # (2, n_support, n_vectors): spin-up then spin-down rows of the support.
         gathered = np.stack((block[rows], block[rows + n_grid]))
+        if isinstance(atom, AtomProjectorSpinOrbit):
+            # a fully relativistic UPF species: V_LS = Phi M Phi^H on the (spin, column) space
+            count = atom.column_count
+            columns = atom.projectors
+            overlaps = np.matmul(columns.conj().T, gathered)  # (2, N, n_vectors)
+            coefficients = (atom.coefficients @ overlaps.reshape(2 * count, -1)).reshape(2, count, -1)
+            contribution = np.matmul(columns, coefficients)  # (2, n_support, n_vectors)
+            output[rows] += contribution[0]
+            output[rows + n_grid] += contribution[1]
+            continue
         overlaps = atom.stacked_conj_transpose @ gathered  # (2, 16, n_vectors)
         coefficients = spin_orbit_coefficients(atom, overlaps)
         contribution = atom.stacked @ coefficients  # (2, n_support, n_vectors)

@@ -583,6 +583,12 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
     separable = np.zeros((count, 3))
     spin_orbit = np.zeros((count, 3))
     slopes = None if lattice is None else radial_slope_setting()
+    from ..Eigensolvers.projector_soc import uses_projector_spin_orbit
+
+    relativistic = any(
+        specifications[atom.symbol].spin_orbit and uses_projector_spin_orbit(system.pseudopotentials[atom.symbol])
+        for atom in atoms
+    )
     for k_point, weight, spinors, occupations in _spinor_blocks(result):
         if lattice is None:
             operator = system.nonlocal_operator
@@ -603,6 +609,24 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
         separable += spinor_nonlocal_forces(
             operator, gradients, spinors, occupations, count, weight=weight
         )
+        if relativistic:
+            # a fully relativistic UPF species (alone or beside PARSEC-form ones) has no soforc.F90 counterpart: the
+            # force operator of Forces.spin_orbit differentiates the same bilinear form for every species
+            from .spin_orbit import build_spin_orbit_force_operator
+            from .spin_orbit import spin_orbit_forces as operator_spin_orbit_forces
+
+            soc_projectors = build_spin_orbit_projectors(
+                system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point,
+                include_projector_potentials=True,
+            )
+            if soc_projectors:
+                operator_so = build_spin_orbit_force_operator(
+                    system.grid, atoms, system.pseudopotentials, specifications, soc_projectors, lattice, k_point
+                )
+                spin_orbit += operator_spin_orbit_forces(
+                    operator_so, spinors, weight * np.asarray(occupations, dtype=np.float64), count
+                )
+            continue
         soc_projectors = build_spin_orbit_projectors(
             system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
         )

@@ -471,16 +471,17 @@ class ForceTests(_FullyRelativisticSetup):
         atoms = (Atom("Xx", np.array([0.7, 1.1, 0.4])), Atom("Xx", np.array([3.1, 2.2, 3.7])))
         self.check(grid, atoms, self.specification(spline=True), cell.lattice_vectors, np.array([0.21, -0.13, 0.08]))
 
-    def test_the_double_grid_is_refused(self) -> None:
-        from parsec_python.Forces.spin_orbit import build_spin_orbit_force_operator
-
+    def test_forces_on_the_double_grid(self) -> None:
+        # the cluster and a periodic cell with a k-point; the columns sum the fine samples of each coarse point
+        atoms = (Atom("Xx", np.array([0.3, -0.2, 0.1])), Atom("Xx", np.array([1.8, 0.7, -0.6])))
         grid = build_cluster_grid(GridSettings(spacing=0.4, radius=5.0, double_grid_order=2))
-        atoms = (Atom("Xx", np.array([0.3, -0.2, 0.1])),)
-        projectors = build_spin_orbit_projectors(
-            grid, atoms, {"Xx": self.potential}, self.specification(), include_projector_potentials=True
-        )
-        with self.assertRaises(NotImplementedError):
-            build_spin_orbit_force_operator(grid, atoms, {"Xx": self.potential}, self.specification(), projectors)
+        for spline in (False, True):
+            with self.subTest(spline=spline):
+                self.check(grid, atoms, self.specification(spline=spline))
+        cell = PeriodicCell(np.diag([6.0, 6.0, 6.5]))
+        grid = build_periodic_grid(cell, PeriodicGridSettings(spacing=0.5, expansion_order=6, double_grid_order=2))
+        atoms = (Atom("Xx", np.array([0.7, 1.1, 0.4])), Atom("Xx", np.array([3.1, 2.2, 3.7])))
+        self.check(grid, atoms, self.specification(spline=True), cell.lattice_vectors, np.array([0.21, -0.13, 0.08]))
 
 
 class MixedSpeciesTests(unittest.TestCase):

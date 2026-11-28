@@ -54,14 +54,15 @@ def build_projector_spin_orbit_gradients(
 
     ``projectors`` are those columns: the images, support radius, Bloch phase and radial interpolation are rebuilt from the
     same arguments and the rows must come out equal.  Within ``_PROJECTOR_GRADIENT_FLOOR`` of an atom the gradient is
-    evaluated at that distance, as for the scalar projectors.
+    evaluated at that distance, as for the scalar projectors.  With ``Double_Grid_Order`` above 1 each coarse point
+    sums the gradients of its fine samples with the weights of the columns (the support, which coarse points have a fine
+    point inside the cutoff, is held fixed: the radial tables vanish there).
     """
 
-    if int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1) > 1:
-        raise NotImplementedError(
-            "the spin-orbit forces of a fully relativistic UPF potential are implemented on the single grid "
-            "(Double_Grid_Order 1)"
-        )
+    from ..V_ion.double_grid import double_grid_support
+
+    order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
+    spacing = float(getattr(grid, "spacing", 0.0))
     sqrt_dv = np.sqrt(grid.volume_element)
     k_vector = None if k_point is None else np.asarray(k_point, dtype=float)
     result: list[AtomProjectorGradients] = []
@@ -101,7 +102,14 @@ def build_projector_spin_orbit_gradients(
         components = np.zeros((3, rows_union.size, atom_projectors.column_count), dtype=complex)
         seen: list[np.ndarray] = []
         for translation in translations:
-            rows, relative, distance = _ionic._support_finder(grid, position + translation, support_radius)
+            if order > 1:
+                support = double_grid_support(grid.coordinates, position + translation, support_radius, order, spacing)
+                rows = support.rows
+                fine = support.radius.shape[1]
+                relative, distance, weights = support.relative.reshape(-1, 3), support.radius.reshape(-1), support.weights
+            else:
+                rows, relative, distance = _ionic._support_finder(grid, position + translation, support_radius)
+                weights = None
             if not rows.size:
                 continue
             seen.append(rows)
@@ -126,9 +134,10 @@ def build_projector_spin_orbit_gradients(
                 else:
                     value = np.interp(clamped, potential.radii, table, left=table[0], right=0.0)
                     slope = np.interp(clamped, potential.radii, slope_table, right=0.0)
-                gradient = scale_rows[:, None, None] * (
-                    value[:, None, None] * harmonic_gradients + (slope[:, None] * harmonics)[:, :, None] * unit[:, None, :]
-                )
+                gradient = value[:, None, None] * harmonic_gradients + (slope[:, None] * harmonics)[:, :, None] * unit[:, None, :]
+                if weights is not None:
+                    gradient = np.einsum("pf,pfmc->pmc", weights, gradient.reshape(rows.size, fine, width, 3))
+                gradient = scale_rows[:, None, None] * gradient
                 for axis in range(3):
                     components[axis, local_rows, start : start + width] += gradient[:, :, axis]
                 start += width

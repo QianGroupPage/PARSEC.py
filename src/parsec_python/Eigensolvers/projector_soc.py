@@ -114,7 +114,7 @@ def spin_orbit_channels(potential: ParsecPseudopotential) -> tuple[SpinOrbitChan
 def require_semilocal_spin_orbit(atoms, potentials, specifications, what: str) -> None:
     """Stop where a route reads the PARSEC-form ``v_ion``/``v_so`` columns and an atom has projector-form spin-orbit.
 
-    The forces and the devices take the 16 columns of :class:`~parsec_python.Eigensolvers.perturbative_soc.AtomSpinOrbitProjectors`;
+    The Fortran-derived forces take the 16 columns of :class:`~parsec_python.Eigensolvers.perturbative_soc.AtomSpinOrbitProjectors`;
     for a fully relativistic UPF species they would find no channels and leave the spin-orbit term out without a word.
     """
 

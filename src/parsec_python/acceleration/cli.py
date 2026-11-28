@@ -1943,6 +1943,7 @@ def _run(
                         system.atoms,
                         system.pseudopotentials,
                         translation.problem.pseudopotentials,
+                        include_projector_potentials=True,
                     )
                 )
                 result = run_self_consistent_soc(

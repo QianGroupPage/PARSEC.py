@@ -137,6 +137,27 @@ class _BatchedSOC:
     sign: Any  # (atoms, 8, 1) real: KB sign per harmonic
     atoms: int
     real: bool  # forward/adjoint are real: apply them to the real view
+    # The atoms of fully relativistic UPF species (``AtomProjectorSpinOrbit``), a ``_BatchedProjectorSOC``;
+    # ``atoms`` counts only the PARSEC-form ones (zero: forward, adjoint and sign are None).
+    projector: Any = None
+
+
+@dataclass
+class _BatchedProjectorSOC:
+    """``V_LS = Phi M Phi^H`` of every projector-form atom: one pair of sparse matrices and ``M``.
+
+    ``forward`` is ``(n, T)`` with the ``N_a`` columns of each atom side by side (``T = sum N_a``),
+    ``adjoint`` its conjugate transpose; ``coefficients`` is ``(2T, 2T)``, block diagonal over the atoms,
+    with the index ``spin * T + column`` (the coefficient matrices of the atoms, ``sigma * N_a + c``, moved to
+    their columns).  Overlaps of the up and the down block, ``M`` on both, and the columns back: three
+    products per application, whatever the number of atoms.
+    """
+
+    forward: Any
+    adjoint: Any
+    coefficients: Any  # complex sparse (2T, 2T)
+    columns: int  # T
+    real: bool  # forward/adjoint are real: apply them to the real view
 
 
 class DeviceBlochOperator:
@@ -441,6 +462,35 @@ class DeviceBlochOperator:
         return result
 
     def _spin_orbit(self, block):
+        """The spin-orbit term on the stacked spinor block (see ``apply_spin_orbit``)."""
+        soc = self.soc
+        if soc.atoms and soc.projector is not None:
+            return self._semilocal_spin_orbit(block) + self._projector_spin_orbit(block)
+        if soc.projector is not None:
+            return self._projector_spin_orbit(block)
+        return self._semilocal_spin_orbit(block)
+
+    def _projector_spin_orbit(self, block):
+        """``Phi M Phi^H`` of the fully relativistic UPF species on the stacked spinor block."""
+        xp = self.xp
+        n = self.grid_size
+        vectors = block.shape[1]
+        part = self.soc.projector
+        both = xp.concatenate((block[:n], block[n:]), axis=1)  # (n, 2*vectors): [up | down]
+        overlaps = self._real_product(part.adjoint, both) if part.real else part.adjoint @ both  # (T, 2*vectors)
+        if self.allsum is not None:
+            overlaps = self.allsum(overlaps)
+        stacked = xp.concatenate((overlaps[:, :vectors], overlaps[:, vectors:]), axis=0)  # (2T, vectors)
+        coefficients = part.coefficients @ stacked
+        coefficients = xp.ascontiguousarray(
+            xp.concatenate((coefficients[: part.columns], coefficients[part.columns :]), axis=1)
+        )
+        contribution = (
+            self._real_product(part.forward, coefficients) if part.real else part.forward @ coefficients
+        )  # (n, 2*vectors)
+        return xp.concatenate((contribution[:, :vectors], contribution[:, vectors:]), axis=0)
+
+    def _semilocal_spin_orbit(self, block):
         """``lzsz + lsxy`` on the stacked spinor block (see ``apply_spin_orbit``)."""
         xp = self.xp
         n = self.grid_size
@@ -863,40 +913,104 @@ class DeviceBlochConverter:
         return laplacian, k_gradient, diagonal, forward, adjoint, signs, projector_real
 
     def _soc_parts(self, soc_projectors, grid_size: int) -> "_BatchedSOC | None":
-        """All atoms' spin-orbit projectors as one pair of sparse matrices (cached)."""
+        """All atoms' spin-orbit projectors as sparse matrices (cached).
+
+        The atoms of the PARSEC form (``AtomSpinOrbitProjectors``) become one pair of matrices with 16 columns
+        each; those of fully relativistic UPF species (``AtomProjectorSpinOrbit``) another pair with their
+        columns and the coefficient matrix of ``V_LS``.
+        """
         if not len(soc_projectors):
             return None
         backend = self.backend
 
         def build():
-            rows, cols, data, signs = [], [], [], []
-            for index, atom in enumerate(soc_projectors):
-                support = np.asarray(atom.support_rows, dtype=np.int64)
-                stacked = np.asarray(atom.stacked)
-                rows.append(np.repeat(support, 16))
-                cols.append(np.tile(np.arange(16) + 16 * index, support.size))
-                data.append(stacked.reshape(-1))
-                signs.append(
-                    np.where(np.asarray([1, 1, 1, 2, 2, 2, 2, 2]) == 1, atom.sign[0], atom.sign[1])
+            from ...Eigensolvers.projector_soc import AtomProjectorSpinOrbit
+
+            semilocal = [atom for atom in soc_projectors if not isinstance(atom, AtomProjectorSpinOrbit)]
+            relativistic = [atom for atom in soc_projectors if isinstance(atom, AtomProjectorSpinOrbit)]
+            forward = adjoint = sign = None
+            real = True
+            if semilocal:
+                rows, cols, data, signs = [], [], [], []
+                for index, atom in enumerate(semilocal):
+                    support = np.asarray(atom.support_rows, dtype=np.int64)
+                    stacked = np.asarray(atom.stacked)
+                    rows.append(np.repeat(support, 16))
+                    cols.append(np.tile(np.arange(16) + 16 * index, support.size))
+                    data.append(stacked.reshape(-1))
+                    signs.append(
+                        np.where(np.asarray([1, 1, 1, 2, 2, 2, 2, 2]) == 1, atom.sign[0], atom.sign[1])
+                    )
+                values = np.concatenate(data)
+                real = not np.iscomplexobj(values) or bool(np.all(values.imag == 0))
+                dtype = np.float64 if real else np.complex128
+                host = self._rows(
+                    sp.coo_matrix(
+                        (values.real if real else values, (np.concatenate(rows), np.concatenate(cols))),
+                        shape=(grid_size, 16 * len(semilocal)),
+                    ).tocsr()
                 )
-            values = np.concatenate(data)
-            real = not np.iscomplexobj(values) or bool(np.all(values.imag == 0))
-            dtype = np.float64 if real else np.complex128
-            forward = self._rows(
-                sp.coo_matrix(
-                    (values.real if real else values, (np.concatenate(rows), np.concatenate(cols))),
-                    shape=(grid_size, 16 * len(soc_projectors)),
-                ).tocsr()
-            )
+                forward = backend.matrix(host, dtype=dtype)
+                adjoint = backend.matrix(host.conj().T, dtype=dtype)
+                sign = backend.asarray(np.asarray(signs, dtype=np.float64)[:, :, None])
             return _BatchedSOC(
-                forward=backend.matrix(forward, dtype=dtype),
-                adjoint=backend.matrix(forward.conj().T, dtype=dtype),
-                sign=backend.asarray(np.asarray(signs, dtype=np.float64)[:, :, None]),
-                atoms=len(soc_projectors),
+                forward=forward,
+                adjoint=adjoint,
+                sign=sign,
+                atoms=len(semilocal),
                 real=real,
+                projector=self._projector_soc_parts(relativistic, grid_size),
             )
 
         return self._cached(soc_projectors, build)
+
+    def _projector_soc_parts(self, atoms, grid_size: int) -> "_BatchedProjectorSOC | None":
+        """The columns of the projector-form atoms side by side and the block-diagonal ``M``."""
+        if not atoms:
+            return None
+        backend = self.backend
+        total = sum(int(atom.column_count) for atom in atoms)
+        rows, cols, data = [], [], []
+        m_rows, m_cols, m_data = [], [], []
+        offset = 0
+        for atom in atoms:
+            count = int(atom.column_count)
+            support = np.asarray(atom.support_rows, dtype=np.int64)
+            columns = np.asarray(atom.projectors)
+            rows.append(np.repeat(support, count))
+            cols.append(np.tile(np.arange(count) + offset, support.size))
+            data.append(columns.reshape(-1))
+            matrix = np.asarray(atom.coefficients)
+            for spin_out in range(2):
+                for spin_in in range(2):
+                    block = matrix[
+                        spin_out * count : (spin_out + 1) * count, spin_in * count : (spin_in + 1) * count
+                    ]
+                    local_rows, local_cols = np.nonzero(block)
+                    m_rows.append(spin_out * total + offset + local_rows)
+                    m_cols.append(spin_in * total + offset + local_cols)
+                    m_data.append(block[local_rows, local_cols])
+            offset += count
+        values = np.concatenate(data)
+        real = not np.iscomplexobj(values) or bool(np.all(values.imag == 0))
+        dtype = np.float64 if real else np.complex128
+        host = self._rows(
+            sp.coo_matrix(
+                (values.real if real else values, (np.concatenate(rows), np.concatenate(cols))),
+                shape=(grid_size, total),
+            ).tocsr()
+        )
+        coefficients = sp.coo_matrix(
+            (np.concatenate(m_data).astype(np.complex128), (np.concatenate(m_rows), np.concatenate(m_cols))),
+            shape=(2 * total, 2 * total),
+        ).tocsr()
+        return _BatchedProjectorSOC(
+            forward=backend.matrix(host, dtype=dtype),
+            adjoint=backend.matrix(host.conj().T, dtype=dtype),
+            coefficients=backend.matrix(coefficients, dtype=np.complex128),
+            columns=total,
+            real=real,
+        )
 
     def _hubbard_parts(self, term):
         """Device ``(P_k, P_k^H, D)`` of an LDA+U term (``HubbardOperator``).

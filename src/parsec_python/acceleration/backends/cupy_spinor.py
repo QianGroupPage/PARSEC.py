@@ -44,6 +44,7 @@ from parsec_python.Eigensolvers.perturbative_soc import (
     _LM_TO_ML,
     AtomSpinOrbitProjectors,
 )
+from parsec_python.Eigensolvers.projector_soc import AtomProjectorSpinOrbit
 from parsec_python.V_ion import NonlocalProjectorOperator
 
 from .cupy import require_cupy
@@ -58,6 +59,36 @@ class _DeviceSOCProjector:
         self.v_ion = cp.asarray(np.asarray(atom.v_ion, dtype=np.complex128))
         self.v_so = cp.asarray(np.asarray(atom.v_so, dtype=np.complex128))
         self.sign = tuple(float(value) for value in atom.sign)
+
+
+class _DeviceProjectorSOC:
+    """One fully relativistic UPF atom's columns and coefficient matrix on the device (``V_LS = Phi M Phi^H``)."""
+
+    def __init__(self, cp, atom: AtomProjectorSpinOrbit) -> None:
+        self.atom_index = atom.atom_index
+        self.support_rows = cp.asarray(np.asarray(atom.support_rows, dtype=np.int64))
+        self.projectors = cp.asarray(np.asarray(atom.projectors, dtype=np.complex128))
+        self.coefficients = cp.asarray(np.asarray(atom.coefficients, dtype=np.complex128))
+        self.column_count = int(atom.column_count)
+
+
+def apply_projector_spin_orbit(cp, atoms: Sequence[_DeviceProjectorSOC], up, down):
+    """Device counterpart of the ``AtomProjectorSpinOrbit`` branch of
+    :func:`parsec_python.Hamiltonian.spinor_operator.apply_spin_orbit`: the pair ``(V_LS psi)_up, (V_LS psi)_down``
+    of the blocks ``up`` and ``down`` (``(n, vectors)`` each)."""
+
+    out_up = cp.zeros_like(up)
+    out_down = cp.zeros_like(down)
+    for atom in atoms:
+        count = atom.column_count
+        rows = atom.support_rows
+        overlaps = cp.concatenate(
+            (atom.projectors.conj().T @ up[rows, :], atom.projectors.conj().T @ down[rows, :]), axis=0
+        )  # (2N, vectors)
+        coefficients = atom.coefficients @ overlaps
+        out_up[rows, :] += atom.projectors @ coefficients[:count]
+        out_down[rows, :] += atom.projectors @ coefficients[count:]
+    return out_up, out_down
 
 
 def _as_block(cp, vectors):
@@ -156,7 +187,7 @@ class CuPySpinorHamiltonian:
         negative_laplacian: sp.spmatrix,
         effective_potential: np.ndarray,
         nonlocal_operator: NonlocalProjectorOperator,
-        soc_projectors: Sequence[AtomSpinOrbitProjectors],
+        soc_projectors: Sequence[AtomSpinOrbitProjectors | AtomProjectorSpinOrbit],
     ) -> None:
         cp, cpsparse = require_cupy()
         self._cp = cp
@@ -184,7 +215,13 @@ class CuPySpinorHamiltonian:
         )
         self._grid_size = size
         self._soc_projectors = tuple(
-            _DeviceSOCProjector(cp, atom) for atom in soc_projectors
+            _DeviceSOCProjector(cp, atom)
+            for atom in soc_projectors
+            if not isinstance(atom, AtomProjectorSpinOrbit)
+        )
+        # fully relativistic UPF species: Phi M Phi^H instead of the pair v_ion / v_so
+        self._projector_soc = tuple(
+            _DeviceProjectorSOC(cp, atom) for atom in soc_projectors if isinstance(atom, AtomProjectorSpinOrbit)
         )
 
     @property
@@ -228,6 +265,11 @@ class CuPySpinorHamiltonian:
             q_up = q_up + apply_lsxy(cp, self._soc_projectors, psi_down, -1)
             q_down = q_down + apply_lzsz(cp, self._soc_projectors, psi_down, -1)
             q_down = q_down + apply_lsxy(cp, self._soc_projectors, psi_up, 1)
+
+        if self._projector_soc:
+            extra_up, extra_down = apply_projector_spin_orbit(cp, self._projector_soc, psi_up, psi_down)
+            q_up = q_up + extra_up
+            q_down = q_down + extra_down
 
         result = cp.concatenate([q_up, q_down], axis=0)
         return result[:, 0] if was_1d else result

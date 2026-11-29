@@ -299,8 +299,8 @@ def _refuse_projector_potential(symbol: str, potential, skip: bool) -> bool:
         return True
     raise NotImplementedError(
         f"species {symbol!r} has a fully relativistic UPF potential: its spin-orbit term (projectors of both j) is "
-        f"implemented for the perturbative correction of an isolated system only, not yet for the self-consistent, "
-        f"non-collinear, k-point or force routes"
+        f"not the v_ion / v_so pair this caller reads; build the projectors with include_projector_potentials=True "
+        f"(the perturbative, self-consistent, non-collinear, k-point and force routes of this program do)"
     )
 
 
@@ -546,49 +546,30 @@ class PerturbativeSpinOrbitResult:
     SOC-split spinor eigenstate, matching ``elec_st%magmom``."""
 
 
-def perturbative_spin_orbit_correction(
-    grid: RealSpaceGrid,
-    scf_result: SpinPolarizedSinglePointResult,
-    atoms: Sequence[Atom],
-    potentials: Mapping[str, ParsecPseudopotential],
-    specifications: Mapping[str, SpeciesPotential],
+def _spin_orbit_split(
+    projectors: Sequence[AtomSpinOrbitProjectors],
+    relativistic: Sequence,
+    eigenvalues_up: np.ndarray,
+    eigenvalues_down: np.ndarray,
+    wavefunctions_up: np.ndarray,
+    wavefunctions_down: np.ndarray,
 ) -> PerturbativeSpinOrbitResult:
-    """Diagonalize PARSEC's perturbative spin-orbit ``2N x 2N`` matrix.
+    """Diagonalize ``diag(eps_up, eps_down) + <psi sigma|V_SO|psi sigma'>`` of one set of scalar states.
 
-    ``scf_result`` must come from a converged
-    :func:`~parsec_python.SCF.spin_polarized.run_scf_spin_polarized` call on
-    the same ``atoms``/``potentials``/``specifications``.  Both channels must
-    supply the same number of states (``scf_result.eigenvalues_up.size ==
-    scf_result.eigenvalues_down.size``), matching ``pls.F90``'s single
-    ``elec_st%nstate`` per channel.
+    The wavefunctions are complex ``u_nk`` of one k-point (its projectors carry the Bloch phases), or the real
+    orbitals of an isolated system.
     """
-    n_states = scf_result.eigenvalues_up.size
-    if scf_result.eigenvalues_down.size != n_states:
-        raise ValueError(
-            "perturbative spin-orbit correction requires equal state counts "
-            "in both spin channels"
-        )
-    from .projector_soc import build_projector_spin_orbit, spin_orbit_matrix
+    from .projector_soc import spin_orbit_matrix
 
-    projectors = build_spin_orbit_projectors(
-        grid, atoms, potentials, specifications, skip_projector_potentials=True
-    )
-    # species with a fully relativistic UPF potential: the projectors of both j (projector_soc)
-    relativistic = build_projector_spin_orbit(grid, atoms, potentials, specifications)
-    if not projectors and not relativistic:
-        raise ValueError(
-            "no atom has SpeciesPotential.spin_orbit=True with matching "
-            "spin-orbit pseudopotential channels"
-        )
-
+    n_states = eigenvalues_up.size
     nmax = 2 * n_states
     h_spin = np.zeros((nmax, nmax), dtype=complex)
-    h_spin[:n_states, :n_states] = np.diag(scf_result.eigenvalues_up.astype(complex))
-    h_spin[n_states:, n_states:] = np.diag(scf_result.eigenvalues_down.astype(complex))
+    h_spin[:n_states, :n_states] = np.diag(eigenvalues_up.astype(complex))
+    h_spin[n_states:, n_states:] = np.diag(eigenvalues_down.astype(complex))
 
     if projectors:
-        dotio_up, dotso_up = _projector_overlaps(projectors, scf_result.wavefunctions_up)
-        dotio_down, dotso_down = _projector_overlaps(projectors, scf_result.wavefunctions_down)
+        dotio_up, dotso_up = _projector_overlaps(projectors, wavefunctions_up)
+        dotio_down, dotso_down = _projector_overlaps(projectors, wavefunctions_down)
         h_spin[:n_states, :n_states] += _lzsz_block(projectors, dotio_up, dotso_up, spin_sign=1)
         h_spin[n_states:, n_states:] += _lzsz_block(
             projectors, dotio_down, dotso_down, spin_sign=-1
@@ -602,7 +583,11 @@ def perturbative_spin_orbit_correction(
             projectors, dotio_up, dotso_up, dotio_down, dotso_down, spin_sign=1
         )
     if relativistic:
-        h_spin += spin_orbit_matrix(relativistic, scf_result.wavefunctions_up, scf_result.wavefunctions_down)
+        # pls.F90 puts the complex conjugate of <psi_i|V_SO|psi_j> in h_spin(i, j) (lzsz and lsxy above): the matrix
+        # of the transposed operator, which has the same levels and <S_z> as the operator's own.  The fully
+        # relativistic part is the operator's matrix as it is, so it is conjugated to share the convention: without
+        # it a cell with species of both forms would add a matrix to its transpose.
+        h_spin += spin_orbit_matrix(relativistic, wavefunctions_up, wavefunctions_down).conj()
 
     # Hermitize: pls.F90 builds each block independently via separate lzsz/
     # lsxy calls and never explicitly symmetrizes off-diagonal round-off
@@ -625,8 +610,104 @@ def perturbative_spin_orbit_correction(
     )
 
 
+def perturbative_spin_orbit_correction(
+    grid: RealSpaceGrid,
+    scf_result: SpinPolarizedSinglePointResult,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+) -> PerturbativeSpinOrbitResult:
+    """Diagonalize PARSEC's perturbative spin-orbit ``2N x 2N`` matrix.
+
+    ``scf_result`` must come from a converged
+    :func:`~parsec_python.SCF.spin_polarized.run_scf_spin_polarized` call on
+    the same ``atoms``/``potentials``/``specifications``.  Both channels must
+    supply the same number of states (``scf_result.eigenvalues_up.size ==
+    scf_result.eigenvalues_down.size``), matching ``pls.F90``'s single
+    ``elec_st%nstate`` per channel.
+    """
+    n_states = scf_result.eigenvalues_up.size
+    if scf_result.eigenvalues_down.size != n_states:
+        raise ValueError(
+            "perturbative spin-orbit correction requires equal state counts "
+            "in both spin channels"
+        )
+    projectors, relativistic = _correction_projectors(grid, atoms, potentials, specifications)
+    return _spin_orbit_split(
+        projectors,
+        relativistic,
+        scf_result.eigenvalues_up,
+        scf_result.eigenvalues_down,
+        scf_result.wavefunctions_up,
+        scf_result.wavefunctions_down,
+    )
+
+
+def _correction_projectors(grid, atoms, potentials, specifications, lattice_vectors=None, k_point=None):
+    """The PARSEC-form and the fully relativistic spin-orbit projectors of the correction (at ``k_point``)."""
+    from .projector_soc import build_projector_spin_orbit
+
+    projectors = build_spin_orbit_projectors(
+        grid, atoms, potentials, specifications, lattice_vectors, k_point, skip_projector_potentials=True
+    )
+    # species with a fully relativistic UPF potential: the projectors of both j (projector_soc)
+    relativistic = build_projector_spin_orbit(grid, atoms, potentials, specifications, lattice_vectors, k_point)
+    if not projectors and not relativistic:
+        raise ValueError(
+            "no atom has SpeciesPotential.spin_orbit=True with matching "
+            "spin-orbit pseudopotential channels"
+        )
+    return projectors, relativistic
+
+
+def perturbative_spin_orbit_correction_kpoints(
+    grid: RealSpaceGrid,
+    scf_result: SpinPolarizedSinglePointResult,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+    lattice_vectors: np.ndarray,
+) -> tuple[PerturbativeSpinOrbitResult, ...]:
+    """The perturbative spin-orbit split of a periodic cell, one :class:`PerturbativeSpinOrbitResult` per k-point.
+
+    ``scf_result`` comes from :func:`~parsec_python.SCF.kpoints.run_scf_kpoints_spin_polarized` with
+    ``keep_wavefunctions=True`` (its ``k_wavefunctions`` hold the ``u_nk`` of both channels; the eigenvalues are
+    pooled k-major).  The projectors of every k-point carry the Bloch phases of the images of the atoms, and the
+    ``2N x 2N`` matrix of the states of that k-point is diagonalized as in the isolated case.
+    """
+    if scf_result.k_points is None or scf_result.k_wavefunctions is None:
+        raise ValueError(
+            "the perturbative spin-orbit correction of a periodic cell needs the orbitals of every k-point "
+            "(keep_wavefunctions=True)"
+        )
+    k_points = np.asarray(scf_result.k_points, dtype=float)
+    n_k = k_points.shape[0]
+    n_states = scf_result.eigenvalues_up.size // n_k
+    if scf_result.eigenvalues_down.size != n_states * n_k:
+        raise ValueError("perturbative spin-orbit correction requires equal state counts in both spin channels")
+    up_by_k, down_by_k = scf_result.k_wavefunctions
+    results = []
+    for index in range(n_k):
+        window = slice(index * n_states, (index + 1) * n_states)
+        projectors, relativistic = _correction_projectors(
+            grid, atoms, potentials, specifications, lattice_vectors, k_points[index]
+        )
+        results.append(
+            _spin_orbit_split(
+                projectors,
+                relativistic,
+                np.asarray(scf_result.eigenvalues_up)[window],
+                np.asarray(scf_result.eigenvalues_down)[window],
+                np.asarray(up_by_k[index]),
+                np.asarray(down_by_k[index]),
+            )
+        )
+    return tuple(results)
+
+
 __all__ = [
     "AtomSpinOrbitProjectors",
+    "perturbative_spin_orbit_correction_kpoints",
     "PerturbativeSpinOrbitResult",
     "build_spin_orbit_projectors",
     "complex_spherical_harmonics",

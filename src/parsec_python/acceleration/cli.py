@@ -1442,11 +1442,14 @@ def _run(
             or problem.has_kpoint_sampling
             or problem.bands is not None
             # the non-collinear driver hands its eigenproblem to the k-point device workers, also
-            # for an isolated system
+            # for an isolated system; the isolated spin-orbit loops (also with collinear spin, and
+            # through their forces, relaxation and molecular dynamics) take the device of that
+            # solver themselves (parsec_python.SCF.spinor_device)
             or problem.scf.noncollinear
+            or problem.scf.self_consistent_spin_orbit
         )
         if resources.device == "gpu" and not reference_uses_gpu:
-            # Only the k-point drivers, band paths and the non-collinear driver of the reference
+            # Only the k-point drivers, band paths and the spinor drivers of the reference
             # solver have a GPU path; anything else would run on the CPU under a request for the GPU.
             print(
                 f"Input error: {features} cannot run on the GPU here (the accelerated "
@@ -1472,7 +1475,7 @@ def _run(
                 f"NOTE: {features} is not implemented on the accelerated path; "
                 "running the reference parsec_python.cli solver instead"
                 + (
-                    " (its k-point eigensolvers, the exchange of a periodic hybrid and the force sums of a periodic "
+                    " (its k-point and spinor eigensolvers, the exchange of a periodic hybrid and the force sums of a periodic "
                     "cell use the GPUs when CuPy and a device are available; the output names the device)"
                     if reference_uses_gpu and resources.device != "cpu"
                     else ""

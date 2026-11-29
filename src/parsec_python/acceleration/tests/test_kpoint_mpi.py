@@ -32,6 +32,7 @@ try:  # pragma: no cover - environment dependent
 except ImportError:  # pragma: no cover
     HAVE_MPI = False
 
+from parsec_python.acceleration.tests import fr_fixtures
 from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
 
 _SRC = Path(__file__).resolve().parents[3]
@@ -70,7 +71,17 @@ class DistributedOperatorTests(unittest.TestCase):
             with self.subTest(ranks=ranks, direct=direct):
                 process = _mpirun(ranks, "operators", environment_extra={"PARSEC_MPI_CUDA_AWARE": direct})
                 self.assertEqual(process.returncode, 0, process.stdout[-1500:] + process.stderr[-2500:])
-                for name in ("scalar k-point", "spinor field + soc", "spinor delta + soc", "isolated non-collinear"):
+                for name in (
+                    "scalar k-point",
+                    "spinor field + soc",
+                    "spinor delta + soc",
+                    "isolated non-collinear",
+                    # the species of a fully relativistic UPF file (Phi M Phi^H), alone and beside the PARSEC form
+                    "spinor field + fully relativistic soc",
+                    "spinor delta + fully relativistic soc",
+                    "spinor field + both forms of soc",
+                    "isolated fully relativistic soc",
+                ):
                     self.assertIn(f"ok {name}", process.stdout)
 
 
@@ -133,7 +144,7 @@ class DistributedCommandLineTests(unittest.TestCase):
             )
             self.assertEqual(process.returncode, 0, process.stdout[-1500:] + process.stderr[-2500:])
             files = sorted(path.name for path in directory.iterdir())
-            self.assertEqual(files, ["Au_POTRE.DAT", "parsec.in", "parsec.out", "parsec_python_results.npz"])
+            self.assertEqual(files, ["Au_POTRE.DAT", "parsec.dat", "parsec.in", "parsec.out", "parsec_python_results.npz"])
             log = (directory / "parsec.out").read_text(encoding="utf-8")
             self.assertIn("Self-consistency convergence achieved.", log)
             self.assertIn("Eigensolver residual max", log)
@@ -166,6 +177,18 @@ class DistributedSCFTests(unittest.TestCase):
                 self.assertEqual(distributed[name]["ranks"], 3)
                 self.assertAlmostEqual(distributed[name]["energy"], serial.energies.total, delta=5.0e-4)
                 self.assertAlmostEqual(distributed[name]["fermi"], serial.fermi_level, delta=3.0e-3)
+
+    def test_a_fully_relativistic_species_reproduces_the_serial_energy(self) -> None:
+        driver, flags = fr_fixtures.DRIVERS["soc_fr"]
+        environment = {"PARSEC_KPOINT_BACKEND": "numpy-device", "PARSEC_KPOINT_WORKERS": "1"}
+        with mock.patch.dict(os.environ, environment):
+            serial = driver(fr_fixtures.system(criterion=_CRITERION, **flags), fr_fixtures.K, fr_fixtures.WEIGHTS)
+        distributed = _results(_mpirun(3, "scf", "soc_fr", str(_CRITERION)))["soc_fr"]
+        self.assertTrue(serial.converged)
+        self.assertTrue(distributed["converged"])
+        self.assertEqual(distributed["ranks"], 3)
+        self.assertAlmostEqual(distributed["energy"], serial.energies.total, delta=5.0e-4)
+        self.assertAlmostEqual(distributed["fermi"], serial.fermi_level, delta=3.0e-3)
 
     def test_one_rank_is_the_serial_solver_through_the_mpi_code(self) -> None:
         single = _results(_mpirun(1, "scf", "noncollinear", str(_CRITERION)))["noncollinear"]

@@ -75,6 +75,12 @@ from .SCF.kpoint_parallel import install as _install_kpoint_parallelism  # noqa:
 
 _install_kpoint_parallelism()
 
+# The isolated spinor loops (self-consistent spin-orbit coupling, alone or with collinear spin) run their eigenproblems
+# on the device of the k-point solver.
+from .SCF.self_consistent_soc import install as _install_spinor_device  # noqa: E402
+
+_install_spinor_device()
+
 # The Fock loop of a periodic hybrid with k-points runs its exchange on the
 # devices of the k-point pool (SCF/hybrid_periodic.py) when that pool does.
 from .SCF.hybrid_periodic import install as _install_device_bloch_exchange  # noqa: E402

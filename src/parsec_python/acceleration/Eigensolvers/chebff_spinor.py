@@ -863,6 +863,27 @@ def spinor_density_on_device(xp, spinors, occupations: np.ndarray, volume_elemen
     return np.asarray(_to_host(xp, density), dtype=np.float64) / volume_element
 
 
+def spinor_spin_densities_on_device(xp, spinors, occupations: np.ndarray, volume_element: float):
+    """``(rho_up, rho_down)``: the density of each spinor component, formed where the spinors are.
+
+    The device form of :func:`parsec_python.SCF.self_consistent_soc_spin_polarized.spinor_spin_densities`; only the
+    two grid-length densities come back to the host.
+    """
+    dimension = int(spinors.shape[0])
+    n = dimension // 2
+    occupations = np.asarray(occupations, dtype=np.float64)
+    total = xp.zeros(dimension, dtype=xp.float64)
+    chunk = _filter_columns()
+    for c0 in range(0, occupations.size, chunk):
+        c1 = min(c0 + chunk, occupations.size)
+        if not np.any(occupations[c0:c1]):
+            continue
+        block = spinors[:, c0:c1]
+        total += (block.real * block.real + block.imag * block.imag) @ xp.asarray(occupations[c0:c1])
+    host = np.asarray(_to_host(xp, total), dtype=np.float64) / volume_element
+    return host[:n], host[n:]
+
+
 __all__ = [
     "ChebFFSpinorResult",
     "ChebFFSpinorState",
@@ -872,4 +893,5 @@ __all__ = [
     "run_chebff_spinor",
     "solve_spinor_eigval",
     "spinor_density_on_device",
+    "spinor_spin_densities_on_device",
 ]

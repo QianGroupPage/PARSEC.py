@@ -238,6 +238,7 @@ def run_self_consistent_soc(
     synchronize: Callable[[], None] | None = None,
     to_host: Callable[[object], np.ndarray] | None = None,
     warm_start=None,
+    keep_eigensolver_state: bool = False,
 ) -> SelfConsistentSOCResult:
     """Run self-consistent-SOC PARSEC-style potential mixing.
 
@@ -292,11 +293,31 @@ def run_self_consistent_soc(
     reads them where they are), unless ``iteration_state_callback`` asks for
     them.  The seconds per stage are returned in ``result.timings``.  A
     device run keeps no ``eigensolver_state`` in its result (its subspace
-    would hold device memory).
+    would hold device memory) unless ``keep_eigensolver_state``, which the
+    loops of an ionic run ask for.
+
+    Called without any of those callables, the loop asks
+    :func:`~parsec_python.SCF.spinor_device.spinor_device_hooks` whether the
+    acceleration package runs this calculation on a device, and takes them from it.
     """
     from .single_point import refuse_hubbard_and_dispersion
+    from .spinor_device import spinor_device_hooks
 
     refuse_hubbard_and_dispersion(system, "run_self_consistent_soc", dispersion=False)
+    if (
+        eigenproblem_solver is None
+        and spinor_hamiltonian_builder is None
+        and orbital_density_builder is None
+        and to_host is None
+    ):
+        hooks = spinor_device_hooks(system)
+        if hooks is not None:
+            eigenproblem_solver = hooks.eigenproblem_solver
+            spinor_hamiltonian_builder = hooks.spinor_hamiltonian_builder
+            orbital_density_builder = hooks.orbital_density_builder
+            synchronize = hooks.synchronize if synchronize is None else synchronize
+            to_host = hooks.to_host
+            keep_eigensolver_state = keep_eigensolver_state or hooks.keep_eigensolver_state
     settings = system.input.scf
     timer = _StageTimer(synchronize)
     number_of_states = _number_of_states(system)
@@ -532,7 +553,7 @@ def run_self_consistent_soc(
         # pot%vnew and the spinors: where the next structure of an ionic loop
         # starts.
         next_potential=input_potential,
-        eigensolver_state=eigval_state if to_host is None else None,
+        eigensolver_state=eigval_state if to_host is None or keep_eigensolver_state else None,
         input_effective_potential=used_potential,
         output_effective_potential=output_potential,
         next_effective_potential=input_potential,

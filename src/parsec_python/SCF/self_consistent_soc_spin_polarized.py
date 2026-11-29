@@ -178,8 +178,20 @@ def run_self_consistent_soc_spin_polarized(
     iteration_state_callback: Callable[[object], None] | None = None,
     initial_eigensolver_state: object | None = None,
     warm_start=None,
+    eigenproblem_solver: Callable[..., object] | None = None,
+    spinor_hamiltonian_builder: Callable[..., object] | None = None,
+    spin_density_builder: Callable[..., tuple] | None = None,
+    to_host: Callable[[object], np.ndarray] | None = None,
+    keep_eigensolver_state: bool = False,
 ) -> SelfConsistentSOCResult:
     """Run self-consistent SOC combined with collinear spin polarization.
+
+    ``eigenproblem_solver``, ``spinor_hamiltonian_builder`` (called with ``xc_delta=``), ``spin_density_builder``
+    (``(spinors, occupations, volume_element) -> (rho_up, rho_down)``) and ``to_host`` are the
+    device pieces of :func:`~parsec_python.SCF.self_consistent_soc.run_self_consistent_soc`; without any of them the
+    loop asks :func:`~parsec_python.SCF.spinor_device.spinor_device_hooks` for them.  The orbitals stay on the device
+    through the iterations and come to the host once at the end (every iteration for
+    ``iteration_state_callback``); ``keep_eigensolver_state`` keeps the device subspace in the result.
 
     ``warm_start`` (:class:`~parsec_python.SCF.single_point.SCFWarmStart`, whose ``input_potential`` is the pair
     ``(V_up, V_down)``) continues from the loop of the previous structure of a relaxation or dynamics run: its mixed
@@ -199,10 +211,26 @@ def run_self_consistent_soc_spin_polarized(
     iteration (``Save_Intermediate_*``, parsec.F90:1381-1402).
     """
     from .single_point import refuse_hubbard_and_dispersion
+    from .spinor_device import spinor_device_hooks
 
     refuse_hubbard_and_dispersion(
         system, "run_self_consistent_soc_spin_polarized", dispersion=False
     )
+    if (
+        eigenproblem_solver is None
+        and spinor_hamiltonian_builder is None
+        and spin_density_builder is None
+        and to_host is None
+    ):
+        hooks = spinor_device_hooks(system)
+        if hooks is not None:
+            eigenproblem_solver = hooks.eigenproblem_solver
+            spinor_hamiltonian_builder = hooks.spinor_hamiltonian_builder
+            spin_density_builder = hooks.spin_density_builder
+            to_host = hooks.to_host
+            keep_eigensolver_state = keep_eigensolver_state or hooks.keep_eigensolver_state
+    solve_eigenproblem = solve_eigval if eigenproblem_solver is None else eigenproblem_solver
+    build_spin_densities = spinor_spin_densities if spin_density_builder is None else spin_density_builder
     settings = system.input.scf
     if not settings.spin_polarized:
         raise ValueError(
@@ -275,22 +303,31 @@ def run_self_consistent_soc_spin_polarized(
         xc_delta = 0.5 * (input_potential_up - input_potential_down)
 
         scalar_hamiltonian = system.hamiltonian(effective_potential_avg)
-        hamiltonian = SpinorKohnShamHamiltonian(
-            scalar_hamiltonian.negative_laplacian,
-            scalar_hamiltonian.effective_potential,
-            scalar_hamiltonian.nonlocal_operator,
-            soc_projectors,
-            xc_delta=xc_delta,
+        if spinor_hamiltonian_builder is None:
+            hamiltonian = SpinorKohnShamHamiltonian(
+                scalar_hamiltonian.negative_laplacian,
+                scalar_hamiltonian.effective_potential,
+                scalar_hamiltonian.nonlocal_operator,
+                soc_projectors,
+                xc_delta=xc_delta,
+            )
+        else:
+            hamiltonian = spinor_hamiltonian_builder(scalar_hamiltonian, soc_projectors, xc_delta=xc_delta)
+        operator = (
+            hamiltonian.as_eigensolver_operator()
+            if hasattr(hamiltonian, "as_eigensolver_operator")
+            else hamiltonian.as_linear_operator()
         )
-        solution = solve_eigval(
-            hamiltonian.as_linear_operator(),
+        spinors = None  # the orbitals of the iteration before are not needed again
+        solution = solve_eigenproblem(
+            operator,
             number_of_states,
             settings=eigval_settings,
             state=eigval_state,
         )
         eigval_state = solution.state
         eigenvalues = np.asarray(solution.eigenvalues, dtype=float)
-        spinors = np.asarray(solution.vectors)
+        spinors = solution.vectors if to_host is not None else np.asarray(solution.vectors)
 
         occupation_result = fermi_occupations(
             eigenvalues,
@@ -301,7 +338,7 @@ def run_self_consistent_soc_spin_polarized(
         occupations = occupation_result.occupations
         fermi_level = occupation_result.fermi_level
 
-        density_up_out, density_down_out = spinor_spin_densities(
+        density_up_out, density_down_out = build_spin_densities(
             spinors, occupations, system.grid.volume_element
         )
         symmetrization = ()
@@ -388,7 +425,7 @@ def run_self_consistent_soc_spin_polarized(
                     iteration=iteration,
                     eigenvalues=eigenvalues,
                     occupations=occupations,
-                    spinors=spinors,
+                    spinors=spinors if to_host is None else np.asarray(to_host(spinors)),
                     parsec_dat_fields={
                         "kind": 2,
                         "potentials": (
@@ -414,6 +451,8 @@ def run_self_consistent_soc_spin_polarized(
     if dispersion_wanted(settings, converged):
         # efvdw.f90 after a converged loop: the TS correction of the density.
         dispersion, energies = dispersion_after_convergence(system, density_up_out + density_down_out, energies)
+    if to_host is not None:
+        spinors = np.asarray(to_host(spinors))
     return SelfConsistentSOCResult(
         converged=converged,
         iterations=iteration,
@@ -448,7 +487,7 @@ def run_self_consistent_soc_spin_polarized(
         output_effective_potential=0.5 * (output_potential_up + output_potential_down),
         next_effective_potential=(input_potential_up, input_potential_down),
         hartree_potential=hartree_potential,
-        eigensolver_state=eigval_state,
+        eigensolver_state=eigval_state if to_host is None or keep_eigensolver_state else None,
     )
 
 

@@ -4050,13 +4050,12 @@ def _parse_parsec_input(
         and any(specification.spin_orbit for specification in specifications.values())
         and not self_consistent_spin_orbit
         and not noncollinear
+        and not spin_polarized
     ):
         raise UnsupportedParsecOptionError(
-            "SO_PSP=true with a periodic Boundary_Conditions is only supported "
-            "together with SO_from_scratch/SCF_SO=true (self-consistent SOC, "
-            "run_self_consistent_soc_kpoints); the default perturbative "
-            "spin-orbit correction does not yet handle periodic k-point "
-            "sampling"
+            "SO_PSP=true with a periodic Boundary_Conditions needs either SO_from_scratch/SCF_SO=true "
+            "(self-consistent SOC) or Spin_Polarization (PARSEC's perturbative spin-orbit correction of the "
+            "collinear ground state, one 2N x 2N matrix per k-point)"
         )
     # Double_Grid_Order > 1 with SO_PSP: the spin-orbit projectors are averaged
     # over the double grid as well (nonloc.F90; Eigensolvers/perturbative_soc.py),

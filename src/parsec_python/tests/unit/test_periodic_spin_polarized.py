@@ -142,14 +142,49 @@ class PeriodicSpinPolarizedCliTests(unittest.TestCase):
         self.assertTrue(bool(archive["converged"]))
         self.assertAlmostEqual(float(archive["magnetic_moment"]), 1.0, places=1)
 
-    def test_periodic_plus_soc_is_rejected(self) -> None:
+    def test_periodic_so_psp_without_spin_polarization_is_rejected(self) -> None:
+        # the perturbative correction is applied to the collinear ground state: without it (and without
+        # SO_from_scratch) a periodic SO_PSP species has no calculation to run
         text = _BASE_PERIODIC_INPUT.replace(
             "Atom_Type: Au\n", "Atom_Type: Au\nSO_PSP: .true.\n"
-        )
+        ).replace("Spin_Polarization: .true.\n", "")
         input_path = self.directory / "parsec.in"
         input_path.write_text(text, encoding="utf-8")
         exit_code = cli_main([str(input_path), "--dry-run"])
         self.assertEqual(exit_code, 2)
+
+    def test_periodic_so_psp_runs_the_perturbative_correction_at_gamma(self) -> None:
+        text = _BASE_PERIODIC_INPUT.replace("Atom_Type: Au\n", "Atom_Type: Au\nSO_PSP: .true.\n")
+        input_path = self.directory / "parsec.in"
+        input_path.write_text(text, encoding="utf-8")
+        self.assertEqual(cli_main([str(input_path), "--quiet"]), 0)
+        log_text = (self.directory / "parsec.out").read_text(encoding="utf-8")
+        self.assertIn("Perturbative spin-orbit correction", log_text)
+        self.assertIn("k-point    1 of    1", log_text)
+        archive = read_archive(self.directory / "parsec_python_results.npz")
+        # one result per k-point, 2N spinor levels each
+        self.assertEqual(np.asarray(archive["soc_eigenvalues_ry"]).shape, (1, 20))
+        self.assertEqual(np.asarray(archive["soc_magnetic_moment"]).shape, (1, 20))
+        scalar = np.sort(
+            np.concatenate([archive["eigenvalues_up_ry"], archive["eigenvalues_down_ry"]])
+        )
+        shift = np.asarray(archive["soc_eigenvalues_ry"])[0] - scalar
+        self.assertGreater(np.abs(shift).max(), 1.0e-4)  # the spin-orbit term splits the d levels
+
+    def test_periodic_so_psp_reports_every_k_point(self) -> None:
+        text = _BASE_PERIODIC_INPUT.replace(
+            "Atom_Type: Au\n", "Atom_Type: Au\nSO_PSP: .true.\n"
+        ).replace(
+            "Atom_Types_Num: 1\n",
+            "Kpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n2 1 1\nend Monkhorst_Pack_Grid\n\nAtom_Types_Num: 1\n",
+        )
+        input_path = self.directory / "parsec.in"
+        input_path.write_text(text, encoding="utf-8")
+        self.assertEqual(cli_main([str(input_path), "--quiet"]), 0)
+        log_text = (self.directory / "parsec.out").read_text(encoding="utf-8")
+        self.assertIn("k-point    2 of    2", log_text)
+        archive = read_archive(self.directory / "parsec_python_results.npz")
+        self.assertEqual(np.asarray(archive["soc_eigenvalues_ry"]).shape, (2, 20))
 
 
 if __name__ == "__main__":

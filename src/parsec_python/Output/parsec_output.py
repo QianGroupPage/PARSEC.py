@@ -3370,30 +3370,41 @@ class ParsecTextReporter:
             " =================================================================",
         ]
 
-    def spin_orbit_correction(self, result: "PerturbativeSpinOrbitResult") -> None:
+    def spin_orbit_correction(self, result, k_points=None) -> None:
         """Report PARSEC's ``pls.F90``-style perturbative spin-orbit split.
 
         Diagonalizing the small ``2N x 2N`` spin-mixing matrix replaces the
         two independent spin channels above with ``2N`` SOC-split spinor
         eigenstates; ``magnetic_moment`` here is each spinor's own
-        ``<S_z>``, not a single system-wide total.
+        ``<S_z>``, not a single system-wide total.  A periodic cell has one
+        result per k-point (``result`` a tuple, ``k_points`` the Cartesian
+        points in bohr^-1), each reported under its point.
         """
+        per_k = isinstance(result, (tuple, list))
+        results = tuple(result) if per_k else (result,)
         lines = [
             " Perturbative spin-orbit correction (pls.F90-style)",
             " ---------------------------------------------------",
             "",
-            "   State   Eigenvalue [Ry]      Eigenvalue [eV]   <S_z>",
-            "",
         ]
-        for index, (eigenvalue, moment) in enumerate(
-            zip(result.eigenvalues, result.magnetic_moment), start=1
-        ):
-            lines.append(
-                f"{index:5d}   {eigenvalue:18.10f}"
-                f"   {eigenvalue * RYDBERG_TO_EV:18.10f}"
-                f" {moment:9.4f}"
-            )
-        lines.append("")
+        for number, part in enumerate(results):
+            if per_k:
+                point = (
+                    ""
+                    if k_points is None
+                    else "   (" + ", ".join(f"{value:10.6f}" for value in k_points[number]) + ") [bohr^-1]"
+                )
+                lines.extend([f" k-point {number + 1:4d} of {len(results):4d}{point}", ""])
+            lines.extend(["   State   Eigenvalue [Ry]      Eigenvalue [eV]   <S_z>", ""])
+            for index, (eigenvalue, moment) in enumerate(
+                zip(part.eigenvalues, part.magnetic_moment), start=1
+            ):
+                lines.append(
+                    f"{index:5d}   {eigenvalue:18.10f}"
+                    f"   {eigenvalue * RYDBERG_TO_EV:18.10f}"
+                    f" {moment:9.4f}"
+                )
+            lines.append("")
         self.write("\n".join(lines))
 
     def iteration_self_consistent_soc(self, step: "SelfConsistentSOCIteration") -> None:

@@ -18,6 +18,7 @@ from .Eigensolvers.perturbative_soc import (
     PerturbativeSpinOrbitResult,
     build_spin_orbit_projectors,
     perturbative_spin_orbit_correction,
+    perturbative_spin_orbit_correction_kpoints,
 )
 from .MolecularDynamics.run import (
     restart_structure as dynamics_restart_structure,
@@ -713,7 +714,7 @@ def refinement_progress(write, functional: str, interval: float = 60.0):
 def save_spin_polarized_result_archive(
     path: str | Path,
     result: SpinPolarizedSinglePointResult,
-    soc_result: PerturbativeSpinOrbitResult | None = None,
+    soc_result: PerturbativeSpinOrbitResult | tuple[PerturbativeSpinOrbitResult, ...] | None = None,
     *,
     include_wavefunctions: bool = False,
     dipole=None,
@@ -756,13 +757,19 @@ def save_spin_polarized_result_archive(
         payload["wavefunctions_up"] = result.wavefunctions_up
         payload["wavefunctions_down"] = result.wavefunctions_down
     if soc_result is not None:
-        payload["soc_eigenvalues_ry"] = soc_result.eigenvalues
-        payload["soc_magnetic_moment"] = soc_result.magnetic_moment
+        # a periodic cell has one result per k-point (a leading axis of the arrays); an isolated system one
+        per_k = isinstance(soc_result, (tuple, list))
+        parts = tuple(soc_result) if per_k else (soc_result,)
+
+        def gathered(name: str) -> np.ndarray:
+            values = np.stack([getattr(part, name) for part in parts])
+            return values if per_k else values[0]
+
+        payload["soc_eigenvalues_ry"] = gathered("eigenvalues")
+        payload["soc_magnetic_moment"] = gathered("magnetic_moment")
         if include_wavefunctions:
-            payload["soc_spinor_coefficients_up"] = soc_result.spinor_coefficients_up
-            payload["soc_spinor_coefficients_down"] = (
-                soc_result.spinor_coefficients_down
-            )
+            payload["soc_spinor_coefficients_up"] = gathered("spinor_coefficients_up")
+            payload["soc_spinor_coefficients_down"] = gathered("spinor_coefficients_down")
     payload.update(_dipole_payload(dipole))
     payload.update(_k_point_payload(result))
     payload.update(_scf_potential_payload(result))
@@ -1441,8 +1448,11 @@ def _gamma_spin_on_kpoint_driver(translation, is_periodic: bool, has_soc_species
     convergence, with LDA+U too); ``PARSEC_WIRE_SLAB_GAMMA_SPIN=gamma`` and an
     MPI run keep it on the Gamma driver.
     """
-    if not is_periodic or has_soc_species:
+    if not is_periodic:
         return False
+    if has_soc_species:
+        # the perturbative correction of a cell reads the orbitals of every k-point: the 1x1x1 k-point run keeps them
+        return True
     problem = translation.problem
     if getattr(getattr(problem, "scf", None), "is_meta_gga", False):
         # A meta-GGA: the k-point spin loop forms tau of the Bloch factors (SCF/meta_gga_periodic.py); the
@@ -1757,6 +1767,9 @@ def _run_extended_drivers(
         )
         if spin_kpoint_forces:
             keep = {"keep_wavefunctions": True}
+        if has_soc_species and is_periodic:
+            # the perturbative correction takes the Bloch factors of every k-point
+            keep = {"keep_wavefunctions": True}
         if k_sampling is not None:
             k_points, k_weights = k_sampling
             result = run_scf_kpoints_spin_polarized(
@@ -1795,7 +1808,18 @@ def _run_extended_drivers(
             reporter.finish_spin_polarized(result, scf_elapsed)
 
         soc_result = None
-        if has_soc_species:
+        if has_soc_species and is_periodic:
+            # one 2N x 2N matrix per k-point of the sampling, from the scalar states of that k-point
+            soc_result = perturbative_spin_orbit_correction_kpoints(
+                system.grid,
+                result,
+                system.atoms,
+                system.pseudopotentials,
+                translation.problem.pseudopotentials,
+                translation.problem.periodic_cell.lattice_vectors,
+            )
+            reporter.spin_orbit_correction(soc_result, result.k_points)
+        elif has_soc_species:
             soc_result = perturbative_spin_orbit_correction(
                 system.grid,
                 result,
@@ -2605,6 +2629,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # these drivers hand their eigenproblems to the k-point solver: say where it runs
                 for line in parallel_backend_report():
                     log.write(line)
+                log.write()
+            elif self_consistent_spin_orbit and not is_periodic and parallel_backend_uses_device():
+                # the isolated spin-orbit loops (also collinear spin) run their eigenproblems on the same device
+                # (parsec_python.SCF.spinor_device), without the k-point workers
+                log.write(" Execution resources (spinor eigensolver):")
+                log.write(" -----------------------------------------")
+                for line in parallel_backend_report():
+                    if line.strip().startswith(("Device", "GPUs", "Eigensolver")):
+                        log.write(line)
                 log.write()
             if translation.relaxation is not None:
                 log.write("\n".join(relaxation_header_lines(translation)))

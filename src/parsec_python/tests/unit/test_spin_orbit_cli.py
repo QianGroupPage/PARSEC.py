@@ -97,7 +97,9 @@ class SpinOrbitCliTests(unittest.TestCase):
         exit_code = cli_main([str(input_path), "--dry-run"])
         self.assertEqual(exit_code, 0)
 
-    def test_periodic_spin_polarized_is_rejected(self) -> None:
+    def test_periodic_spin_polarized_is_accepted(self) -> None:
+        # the perturbative correction of a periodic cell: one 2N x 2N matrix per k-point
+        # (test_perturbative_kpoints.py; the runs of test_periodic_spin_polarized.py)
         input_path = self._write_input(
             "parsec.in",
             extra=(
@@ -111,7 +113,7 @@ class SpinOrbitCliTests(unittest.TestCase):
             ),
         )
         exit_code = cli_main([str(input_path), "--dry-run"])
-        self.assertEqual(exit_code, 2)
+        self.assertEqual(exit_code, 0)
 
 
 if __name__ == "__main__":

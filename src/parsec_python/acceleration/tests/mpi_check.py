@@ -20,13 +20,16 @@ import numpy as np
 from parsec_python.acceleration.Hamiltonian.device_bloch import DeviceBlochConverter, NumpyArrayBackend
 from parsec_python.acceleration.Hamiltonian.distributed_bloch import DistributedBlochConverter
 from parsec_python.acceleration.Parallel import mpi
+from parsec_python.acceleration.tests import fr_fixtures
 from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
 from parsec_python.Hamiltonian.kpoint_operator import KPointKohnShamHamiltonian
 from parsec_python.Hamiltonian.kpoint_spinor_operator import KPointSpinorKohnShamHamiltonian
 from parsec_python.Hamiltonian.spinor_operator import SpinorKohnShamHamiltonian
 from parsec_python.SCF.pbc import prepare_periodic_single_point
 from parsec_python.tests.unit.test_hamiltonian_fast_paths import _PeriodicFixture
-from parsec_python.V_ion import build_nonlocal_projectors
+from parsec_python.Eigensolvers.perturbative_soc import build_spin_orbit_projectors
+from parsec_python.models import Atom, SpeciesPotential
+from parsec_python.V_ion import build_nonlocal_projectors, load_pseudopotentials
 
 
 def check_operators(context) -> None:
@@ -38,8 +41,34 @@ def check_operators(context) -> None:
     delta = 0.1 * rng.normal(size=n)
     scalar = KPointKohnShamHamiltonian(fx.laplacian, fx.gradient, fx.potential, fx.nonlocal_k, fx.k_point)
     gamma = build_nonlocal_projectors(fx.grid, fx.atoms, fx.pots, fx.specs, fx.cell.lattice_vectors)
+    # a fully relativistic UPF species (Phi M Phi^H, projectors of both j), alone and beside the PARSEC form
+    path = fr_fixtures.upf_path()
+    fr_specs = {"Xx": SpeciesPotential(path, -1, pseudopotential_format="upf", read_valence_density=True, spin_orbit=True)}
+    fr_pots = load_pseudopotentials(fr_specs, xc_functional="pbe")
+    box = float(fx.cell.lattice_vectors[0, 0])
+    fr_atoms = [Atom("Xx", [0.3 * box, 0.5 * box, 0.5 * box]), Atom("Xx", [0.6 * box, 0.55 * box, 0.45 * box])]
+    fr_soc = tuple(
+        build_spin_orbit_projectors(
+            fx.grid, fr_atoms, fr_pots, fr_specs, fx.cell.lattice_vectors, k_point=fx.k_point,
+            include_projector_potentials=True,
+        )
+    )
+    mixed_soc = tuple(
+        build_spin_orbit_projectors(
+            fx.grid, [fx.atoms[0], fr_atoms[0], fx.atoms[1], fr_atoms[1]], {**fx.pots, **fr_pots},
+            {**fx.specs, **fr_specs}, fx.cell.lattice_vectors, k_point=fx.k_point,
+            include_projector_potentials=True,
+        )
+    )
+    fr_gamma = tuple(
+        build_spin_orbit_projectors(fx.grid, fr_atoms, fr_pots, fr_specs, include_projector_potentials=True)
+    )
     cases = {
         "scalar k-point": (scalar, 1),
+        "spinor field + fully relativistic soc": (KPointSpinorKohnShamHamiltonian(scalar, fr_soc, xc_field=field), 2),
+        "spinor delta + fully relativistic soc": (KPointSpinorKohnShamHamiltonian(scalar, fr_soc, xc_delta=delta), 2),
+        "spinor field + both forms of soc": (KPointSpinorKohnShamHamiltonian(scalar, mixed_soc, xc_field=field), 2),
+        "isolated fully relativistic soc": (SpinorKohnShamHamiltonian(fx.laplacian, fx.potential, gamma, fr_gamma), 2),
         "spinor field + soc": (KPointSpinorKohnShamHamiltonian(scalar, fx.soc, xc_field=field), 2),
         "spinor delta + soc": (KPointSpinorKohnShamHamiltonian(scalar, fx.soc, xc_delta=delta), 2),
         "isolated non-collinear": (SpinorKohnShamHamiltonian(fx.laplacian, fx.potential, gamma, (), xc_field=field), 2),
@@ -75,9 +104,15 @@ def run_scf(context, names: str, criterion: float) -> None:
 
 
 def run_one_scf(context, name: str, criterion: float) -> None:
-    driver, flags, soc = fixtures.DRIVERS[name]
-    system = fixtures._system(soc=soc, criterion=criterion, **flags)
-    result = driver(system, fixtures._K, fixtures._WEIGHTS)
+    if name in fr_fixtures.DRIVERS:
+        driver, flags = fr_fixtures.DRIVERS[name]
+        system = fr_fixtures.system(criterion=criterion, **flags)
+        k_points, weights = fr_fixtures.K, fr_fixtures.WEIGHTS
+    else:
+        driver, flags, soc = fixtures.DRIVERS[name]
+        system = fixtures._system(soc=soc, criterion=criterion, **flags)
+        k_points, weights = fixtures._K, fixtures._WEIGHTS
+    result = driver(system, k_points, weights)
     if context.is_root:
         eigenvalues = getattr(result, "eigenvalues", None)
         payload = {

@@ -187,12 +187,12 @@ lies 0.6 meV from ARES instead of 9.7 meV.
 `PARSEC_LOCAL_FILTER=off` with `PARSEC_SPLINE_COULOMB_TAIL=off` gives the
 logs of 23 November 2026 in every line apart from the timings.
 
-For these first runs (the kept logs, of 24 November 2026, one NVIDIA A100
+For these first runs (the kept logs, of 4 December 2026, one NVIDIA A100
 per case and four cases side by side on a node, no symmetry cache, after one
 throwaway warm-up run on each GPU), CH4 IS/FS used 28/21 SCF iterations and
-CF4 IS/FS used 40/37.  CF4 wall times were 43/42 seconds.  Its dominant cost
+CF4 IS/FS used 40/37.  CF4 wall times were 41/38 seconds.  Its dominant cost
 was the Hartree linear solve (15/14 seconds), followed by GPU diagonalization
-(13/12 seconds); PBE evaluation itself was not the dominant kernel. Since 2026-11-07 that linear
+(9/9 seconds); PBE evaluation itself was not the dominant kernel. Since 2026-11-07 that linear
 solve runs on the GPU by default (`PARSEC_HARTREE_LINEAR_BACKEND`,
 `src/parsec_python/acceleration/Hartree/GPU_HARTREE.md`);
 `PARSEC_HARTREE_LINEAR_BACKEND=native` takes the host CG of the logs of

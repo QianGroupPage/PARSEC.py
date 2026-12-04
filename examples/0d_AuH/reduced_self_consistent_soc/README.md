@@ -26,7 +26,7 @@ Note: Fortran PARSEC's own input parser hard-rejects (`ierr=151`,
 `parsec_fortran.in` sets `Spin_Polarization: .true.` despite PARSEC.py's
 side not using it. AuH's ground state has zero net magnetic moment in both
 codes, so the comparison is still meaningful. PARSEC.py values from
-`src/parsec_python/reference_main.py parsec.in`, code of 24 November 2026
+`src/parsec_python/reference_main.py parsec.in`, code of 4 December 2026
 on the CPU of an A100 node: the input gives no `Cubic_Spline` lines, so
 PARSEC.py interpolates both tables by cubic splines, its default since
 22 November 2026, where Fortran PARSEC interpolates linearly, and since
@@ -37,8 +37,8 @@ Fourier-filters the local potentials and the scalar projectors to the grid
 before they are sampled (`PARSEC_LOCAL_FILTER`; the spin-orbit projectors as
 the file gives them). With
 `PARSEC_FORTRAN_NUMERICS=on` (PARSEC 1.5's numerics: linear unfiltered
-tables, its Kleinman-Bylander quadrature and CA coefficients; code of 24
-November 2026, the number of 23 November and the one
+tables, its Kleinman-Bylander quadrature and CA coefficients; code of 4
+December 2026, the number of 23 and 24 November and the one
 `PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` gave on 22
 November) the converged self-consistent SOC total energy matches to 5.0e-6
 Ry (Fortran -68.34107156 Ry vs PARSEC.py -68.34106654 Ry); the defaults

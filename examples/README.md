@@ -122,10 +122,7 @@ python src\parsec_python\main.py examples\0d_naphthalene\parsec.in `
 ```
 
 Selected `parsec_reference.out`, `parsec_python.out`, and comparison documents
-are retained as validation evidence. The retained Python outputs that list
-symmetry-cache entries were written while the cache beside the input was the
-default; a run of the current code reports
-`symmetry_cache_directory = disabled` instead.
+are retained as validation evidence.
 The reference coverage is:
 
 | Case | Python reference | Independent reference |
@@ -154,32 +151,27 @@ comparisons quoted in the example READMEs are reproduced under it. Of the
 cases above, `0d_Si28H36` gives -263.51147821 Ry under it against
 -263.51147856 Ry of its Fortran reference, and -263.52977897 Ry with the
 defaults (filtered tables, multipole order 10 with the atomic tail). Its
-`parsec_python.out` (-263.51946553 Ry) was made with the code of 22 November
-2026 and PARSEC's boundary; `PARSEC_HARTREE_BOUNDARY=legacy` with
-`PARSEC_KB_QUADRATURE=trapezoid`, `PARSEC_CA_CONTINUITY=off`,
-`PARSEC_FERMI_GAP_ROOT=off`, `PARSEC_LOCAL_FILTER=off` and
-`PARSEC_SPLINE_COULOMB_TAIL=off` reproduces it.
+`parsec_python.out` is the run with the defaults (-263.52977897 Ry).
 
-Example outputs are made again when a change of the code concerns them
-directly (their subject, a comparison their README states, or their tables).
-The others keep the outputs of their date: later default changes move their
-totals far less than chemical accuracy (those of 23 November 2026 by up to
-about 2.3e-3 Ry per Ag or Au atom and 1e-6 to 3e-4 Ry per light atom; the
-grid filter of 24 November 2026 by the egg-box term of their placement,
-typically 1e-5 to 4e-4 Ry per atom on the grids of the examples, more for a
-species far from resolved, such as Au at h 0.5 bohr) and add lines such as
-the Kleinman-Bylander quadrature and the Fourier filter of each species to
-`parsec.out`. The defaults of 28 November 2026 move the totals of the k-point
-and Gamma-cell hybrid examples only at round-off and change the eigensolver
-line of k-point logs; the pseudo-atomic start of the CHEBFF first solve
-(where a basis of the run reaches 1e7 grid points times states on one device;
-a sector with fewer atomic functions than states takes them as part of its
-basis) takes fewer SCF steps and moves totals within the SCF criterion. The
-defaults of 29-30 November 2026 add lines to `parsec.out` (the GGA hole
-weight, the mixer class of bulk cells, the default first solve) and move only
-the totals of the meta-GGA examples, which were made again; inputs without an
-Eigensolver line whose first solve the pseudo-atomic start fills now take
-CHEBFF and move within the SCF criterion.
+Every example output in this directory was made again with the code of
+4 December 2026, at its defaults, so the totals, the iteration histories and
+the report lines of the logs are those of one version. Where a README states
+a comparison with Fortran PARSEC, Quantum ESPRESSO, PySCF or another code,
+the reference values are those codes' own and the differences were recomputed
+from these outputs. Dated performance series keep their dates and the
+hardware they name: the scaling runs under `0d_nanodiamonds/performance`, the
+multi-node timing tables of `3d_diamond_benchmark/README.md`, and the side
+measurements that each README marks with the date and the switches they were
+made under.
+
+Between releases, an example output is made again when a change of the code
+concerns it directly: its subject, a comparison its README states, or a table
+it quotes. The others then keep the outputs of their date, and later default
+changes move their totals far less than chemical accuracy -- the grid filter,
+for instance, by the egg-box term of each atom's placement, from 1e-5 to
+4.2e-4 Ry per atom on the grids of these examples (bulk diamond at
+h = 0.198 angstrom is the largest), and more for a species far from resolved,
+such as Au at h 0.5 bohr.
 
 Reference timings are hardware-specific; energies and convergence histories
 are the portable validation quantities. Ordinary new outputs, NumPy result

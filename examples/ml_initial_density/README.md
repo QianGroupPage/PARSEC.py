@@ -143,64 +143,87 @@ initial-density method, matching the convention used in Figure 5 of the paper.
 
 ## Results from the current code
 
-The outputs are first runs (no symmetry cache) of 23 November 2026, each on
-one NVIDIA A100 (80 GB) with 32 CPUs of a Perlmutter GPU node, four runs side
+The outputs are first runs (no symmetry cache) of the code of 4 December 2026,
+each on one NVIDIA A100 (80 GB) with 32 CPUs of a GPU node, four runs side
 by side on a node, after one throwaway warm-up run on each GPU; the outputs
-before were those of 2 September 2026 on a laptop GPU (RTX 5070 Laptop). All
-42 calculations converged. Iteration counts are:
+before were those of 23 November 2026 on the same hardware, and those before
+them of 2 September 2026 on a laptop GPU (RTX 5070 Laptop). All 42
+calculations converged. Iteration counts are:
 
 | Molecule | SAD | SCDP | ChargE3Net | Final-energy spread (meV) |
 |---|---:|---:|---:|---:|
-| C10H8 | 13 | 10 | 8 | 0.044 |
+| C10H8 | 13 | 10 | 8 | 0.043 |
 | C2H2 | 13 | 8 | 8 | 0.003 |
 | C2H4 | 13 | 9 | 8 | 0.003 |
-| C2H6 | 16 | 15 | 13 | <0.001 |
-| C3H8O | 13 | 14 | 18 | 0.007 |
-| C6H6 | 14 | 10 | 11 | 0.003 |
-| CH3CH2CH2OH | 19 | 14 | 18 | <0.001 |
-| CH3CH2OCH3 | 12 | 13 | 19 | 0.012 |
+| C2H6 | 17 | 16 | 13 | <0.001 |
+| C3H8O | 14 | 14 | 18 | 0.002 |
+| C6H6 | 14 | 11 | 13 | <0.001 |
+| CH3CH2CH2OH | 18 | 14 | 17 | 0.001 |
+| CH3CH2OCH3 | 13 | 13 | 19 | 0.004 |
 | CH3CH2OH | 15 | 12 | 17 | <0.001 |
-| CH3CHOHCH3 | 19 | 17 | 20 | <0.001 |
-| CH3CN | 16 | 12 | 12 | 0.001 |
-| CH4 | 17 | 12 | 9 | 0.002 |
-| CO2 | 10 | 12 | 11 | <0.001 |
+| CH3CHOHCH3 | 21 | 17 | 17 | <0.001 |
+| CH3CN | 16 | 12 | 12 | <0.001 |
+| CH4 | 16 | 12 | 9 | 0.001 |
+| CO2 | 10 | 12 | 11 | 0.001 |
 | H2O | 13 | 12 | 13 | <0.001 |
 
-The mean CHEBDAV iteration counts are 14.50 (SAD), 12.14 (SCDP), and
-13.21 (ChargE3Net), compared with CHEBFF's 21.00, 22.00, and 22.07. On the
-A100 a run takes 2 to 4 seconds: CHEBDAV was faster in 22 of the 42
-calculations, and the summed solver time was 115.41 seconds against
-116.15 seconds for CHEBFF (1.01x). A second run of all 84 inputs on the
-same day gave 22 of 42 and 114.50 against 115.26 seconds. Per input the two
-solvers differ by -0.9 to +0.7 seconds, more than repeated runs of the same
-input (0.18 s standard deviation of their difference), and the differences
-nearly cancel in the sum. On the laptop GPU of the first audit CHEBDAV was faster
-in 40/42 calculations and reduced the summed solver time from 439.85 to
-328.56 seconds (1.34x); the two exceptions were SAD cases whose reduced
-iteration count did not repay the more expensive first eigensolve. Degree 20
-saved one SAD iteration for CH4 (16 against 17) and no other, so the
+The mean CHEBDAV iteration counts are 14.71 (SAD), 12.29 (SCDP), and
+13.07 (ChargE3Net), compared with CHEBFF's 20.86, 22.21, and 21.71. On the
+A100 a run takes 2 to 5 seconds, and the two first solves cost the same
+within the scatter of the machine: CHEBDAV was faster in 19 of the 42
+calculations, and the summed solver time was 138.13 seconds against
+134.91 seconds for CHEBFF. A second run of all 84 inputs on the same day gave
+18 of 42 and 148.92 against 149.69 seconds, with the two sums in the opposite
+order; it repeated every iteration count and every printed digit of every
+total energy, but each run of the same input took 0.30 seconds longer on
+average, with a standard deviation of 0.58 seconds. Per input the two solvers
+differ by -1.0 to +1.6 seconds, of the size of that scatter, and the sums lie
+inside it. On the laptop GPU of the first audit CHEBDAV was faster in 40/42
+calculations and reduced the summed solver time from 439.85 to 328.56 seconds
+(1.34x); the two exceptions were SAD cases whose reduced iteration count did
+not repay the more expensive first eigensolve.
+Degree 20 saved one SAD iteration for CH4 (15 against 16) and no other, so the
 source-valid minimum degree 15 is used.
 
 The maximum final-energy spread among the three starts is
-`3.21e-6 Ry = 0.044 meV`, well below the `2e-4 Ry` SCF criterion. The largest
-CHEBDAV-versus-CHEBFF final-energy difference was `4.429e-5 Ry`, also below
+`3.16e-6 Ry = 0.043 meV`, well below the `2e-4 Ry` SCF criterion. The largest
+CHEBDAV-versus-CHEBFF final-energy difference was `4.46e-5 Ry`, also below
 that criterion. Detailed results are in `results_summary.csv` and
 `eigensolver_comparison.csv` (its CHEBDAV columns are the runs of
 `parsec.out`); each `parsec_chebff.out` is the CHEBFF run corresponding to
 the current `parsec.out`.
 
-Against all 84 runs with the former files on the same code and defaults
-(23 November 2026), the cubic pseudopotential files (see "What is held
-fixed") raise every total energy by 1.05e-3 Ry (H2O) to 1.16e-2 Ry (C10H8),
-1.05e-3 to 1.6e-3 Ry per C, N or O atom (the hydrogen file is purely local
-and changed little), and change two CHEBDAV iteration counts (CH4 SAD 18 to
-17, CH3CHOHCH3 SCDP 19 to 17) and one CHEBFF count (CH3CN ChargE3Net 24 to
-25). The other changes against the outputs of 2 September (C2H2 ChargE3Net
-with CHEBDAV, 10 to 8; C2H2 and CO2 with CHEBFF) come with the former files
-too on the current code, whose energies with those files lie 3.2e-5 (CH4) to
-3.4e-4 Ry (C10H8) above the former ones by the defaults of 23 November 2026
-(for these PBE inputs, the Kleinman-Bylander quadrature on the logarithmic
-mesh).
+Against the outputs of 23 November 2026 (the same inputs, the same
+pseudopotential files, the same hardware) every total moved, by -1.07e-1 Ry
+(CO2) to +2.08e-2 Ry (C3H8O), the same shift for all three starts of a
+molecule and for both solvers, and 11 of the 42 CHEBDAV and 10 of the 42
+CHEBFF iteration counts changed (by -4 to +3). One default that came after
+them does all of it: since 24 November 2026 the local potential and the
+projectors are Fourier-filtered to the grid before they are sampled
+(`PARSEC_LOCAL_FILTER`, a line per species in `parsec.out`), which removes
+the dependence of the energy on where each nucleus falls between grid points.
+With `PARSEC_LOCAL_FILTER=off` the present code reproduces the 42 former
+CHEBDAV totals to 5e-7 Ry and all 42 of their iteration counts. The weighted
+gradient term at the bottom of unresolved density holes of 30 November 2026
+(`PARSEC_GGA_HOLE_WEIGHT`, also a new line) does not act on these densities
+and changes no digit.
+
+The 0.2 Angstrom grid of this suite is coarse for C, N and O and its
+geometries are not relaxed, so the term the filter removes is far larger here
+than at the spacings of the other examples. A spacing series of CO2 and CH4
+from SAD, 0.20 to 0.08 Angstrom and otherwise these inputs, shows what it
+does: with the filter the total rises monotonically to its limit
+(-75.1494 Ry for CO2 and -16.1531 Ry for CH4, both reached within 3e-4 Ry at
+0.08 Angstrom), while the series of the unfiltered tables jumps about at the
+coarse spacings, so that its 0.2 Angstrom value happens to lie nearer the
+limit for CO2 (0.040 Ry above it, against 0.068 Ry below with the filter) and
+twice as far for CH4 (0.015 Ry below, against 0.008 Ry). At 0.16 Angstrom and
+finer the two differ by at most 1e-2 Ry and converge to the same energy.
+Neither the comparison of the three starts nor the comparison of the two
+first solvers is affected: the three starts of a molecule agree to 3e-6 Ry in
+both cases. On the code of 23 November 2026 the cubic resampling of the
+pseudopotential files (see "What is held fixed") had raised every total by
+1.05e-3 Ry (H2O) to 1.16e-2 Ry (C10H8).
 
 ## Why CHEBDAV reveals the ML benefit
 
@@ -231,8 +254,9 @@ difference). Predicting at the exact grid points with `ml_density.py predict`
 changed the SCF iterations as follows (A100, 2026-10-18, with the linearly
 resampled pseudopotential files of that time; final energies within 1.1e-6 Ry
 of SAD; the direct predictions need the model environments and were not
-repeated with the cubic files, with which the stored starts of these four
-molecules take the iterations of the table above, CH4 SAD 17 instead of 18):
+repeated with the present defaults, with which the stored starts of these
+four molecules take the iterations of the table above, CH4 SAD 16 instead
+of 18):
 
 | Molecule | SAD | ChargE3Net stored / direct | SCDP fast stored / direct | SCDP accurate, direct |
 |---|---:|---:|---:|---:|

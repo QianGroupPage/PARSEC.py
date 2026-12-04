@@ -69,11 +69,11 @@
 # total energies of these clusters by 3e-3 to 0.95 Ry (README.md of this
 # folder), far beyond their SCF criterion. Every case therefore has references
 # for both settings, and a run is compared with those of its own numerics: for
-# the code's numerics, runs of the code of 28 November 2026 (fortran_comparison/:
-# main.py on one A100; gpu_benchmark/: the runner on 16 A100); for PARSEC 1.5's
-# (--fortran-numerics or PARSEC_FORTRAN_NUMERICS=on), the outputs
-# parsec_reference.out of fortran_comparison/ k00 to k04 and of gpu_benchmark/
-# and the earlier outputs of k05 and k06 (14 October 2026). Under PARSEC 1.5's
+# the code's numerics on the D2d route, the outputs parsec_reference.out of the
+# two folders (the code of 4 December 2026: the runner on 16 A100 for
+# gpu_benchmark/, main.py on one A100 for fortran_comparison/); for PARSEC 1.5's
+# (--fortran-numerics or PARSEC_FORTRAN_NUMERICS=on) and for the D2 route, the
+# values in the table of this script. Under PARSEC 1.5's
 # numerics the cases of gpu_benchmark/ keep the Hartree boundary of their
 # inputs, which PARSEC_FORTRAN_NUMERICS=on would replace with PARSEC's. A run
 # is ok when its total energy lies within the Convergence_Criterion of its input
@@ -85,7 +85,7 @@
 # the D2 energies of the two launchers differ by up to 6.0e-5 Ry (k06 of
 # fortran_comparison/ on one A100; 1.0e-5 Ry for k06 of gpu_benchmark/ on four),
 # while each repeats its own to 1e-8 Ry at 1, 4 and 16 GPUs; under PARSEC 1.5's
-# numerics both give the dated outputs.
+# numerics both give the dated values.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
@@ -262,33 +262,35 @@ case, formula = case_folder.name.split('_', 1)
 reference = case_folder / 'parsec_reference.out'
 # The references, per numerics (default: the code's; parsec15: PARSEC_FORTRAN_NUMERICS=on) and route (D2:
 # PARSEC_ORBITAL_GROUP=abelian; D2d: the default weighted sectors): "total energy in Ry:SCF steps:launcher of the
-# run", or "file" for parsec_reference.out of the case folder. Code of 28 November 2026 (A100) unless the README of
-# this folder says otherwise: fortran_comparison/ main.py on one GPU, gpu_benchmark/ the runner on 16 GPUs.
+# run", or "file" for parsec_reference.out of the case folder. The files of both folders are of 4 December 2026
+# (fortran_comparison/ main.py on one GPU, gpu_benchmark/ the runner on 16 GPUs); every value below is of that date
+# as well, measured the same way, except the PARSEC 1.5 energies of gpu_benchmark/, which are the dated series of
+# 5 November 2026, and its D2 energies at the code's numerics, of 28 November 2026.
 F, G = 'fortran_comparison', 'gpu_benchmark'
 REFERENCES = {
-    f'{F}/k00': {('default', 'D2'): '-16.06634415:10:main', ('default', 'D2d'): '-16.06634416:10:main',
-                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-16.05943063:10:main'},
-    f'{F}/k01': {('default', 'D2'): '-71.07525230:16:main', ('default', 'D2d'): '-71.07525160:10:main',
-                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-71.08399678:10:main'},
-    f'{F}/k02': {('default', 'D2'): '-441.88115778:12:main', ('default', 'D2d'): '-441.88115774:12:main',
-                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-441.84362625:13:main'},
-    f'{F}/k03': {('default', 'D2'): '-1082.66197042:18:main', ('default', 'D2d'): '-1082.66196627:11:main',
-                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-1082.61326956:11:main'},
-    f'{F}/k04': {('default', 'D2'): '-2258.80056364:11:main', ('default', 'D2d'): '-2258.80056171:11:main',
-                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-2258.73458637:12:main'},
+    f'{F}/k00': {('default', 'D2'): '-16.06634415:10:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-16.05943063:10:any', ('parsec15', 'D2d'): '-16.05943063:10:main'},
+    f'{F}/k01': {('default', 'D2'): '-71.07525230:16:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-71.08399749:16:any', ('parsec15', 'D2d'): '-71.08399678:10:main'},
+    f'{F}/k02': {('default', 'D2'): '-441.88115778:12:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-441.84362610:13:any', ('parsec15', 'D2d'): '-441.84362625:13:main'},
+    f'{F}/k03': {('default', 'D2'): '-1082.66197042:18:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-1082.61328393:16:any', ('parsec15', 'D2d'): '-1082.61326956:11:main'},
+    f'{F}/k04': {('default', 'D2'): '-2258.80056364:11:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-2258.73457616:11:any', ('parsec15', 'D2d'): '-2258.73458637:12:main'},
     f'{F}/k05': {('default', 'D2'): '-5484.93806476:14:main', ('default', 'D2d'): 'file:main',
                  ('parsec15', 'D2'): '-5484.94139062:44:any', ('parsec15', 'D2d'): '-5484.94140657:51:main'},
     f'{F}/k06': {('default', 'D2'): '-9437.84494802:11:main', ('default', 'D2d'): 'file:main',
                  ('parsec15', 'D2'): '-9437.85232426:35:any', ('parsec15', 'D2d'): '-9437.85231669:24:main'},
 }
-for case_name, d2, d2d in (
-        ('k06', '-9437.81264727:10', '-9437.81265255:10'), ('k07', '-14346.81846131:10', '-14346.81846912:10'),
-        ('k08', '-19488.30453502:10', '-19488.30454746:10'), ('k09', '-28807.98634759:12', '-28807.98632802:10'),
-        ('k10', '-40596.34019880:10', '-40596.34024843:10'), ('k11', '-53752.38279067:10', '-53752.38282052:10'),
-        ('k12', '-66016.74499286:10', '-66016.74505438:10'), ('k13', '-82319.84300321:10', '-82319.84310243:10'),
-        ('k14', '-109863.32381317:10', '-109863.32401939:10')):
-    REFERENCES[f'{G}/{case_name}'] = {('default', 'D2'): d2 + ':runner', ('default', 'D2d'): d2d + ':runner',
-                                      ('parsec15', 'D2'): 'file:any'}
+for case_name, d2, parsec15 in (
+        ('k06', '-9437.81264727:10', '-9437.81996163:10'), ('k07', '-14346.81846131:10', '-14346.75100522:10'),
+        ('k08', '-19488.30453502:10', '-19488.31722277:9'), ('k09', '-28807.98634759:12', '-28808.04030869:12'),
+        ('k10', '-40596.34019880:10', '-40596.27456801:10'), ('k11', '-53752.38279067:10', '-53752.09127159:10'),
+        ('k12', '-66016.74499286:10', '-66016.14126698:10'), ('k13', '-82319.84300321:10', '-82319.08244905:11'),
+        ('k14', '-109863.32381317:10', '-109862.37132558:10')):
+    REFERENCES[f'{G}/{case_name}'] = {('default', 'D2'): d2 + ':runner', ('default', 'D2d'): 'file:runner',
+                                      ('parsec15', 'D2'): parsec15 + ':any'}
 table = REFERENCES.get(f'{case_folder.parent.name}/{case}', {})
 found = next(((key, table[key]) for key in ((numerics, route), (numerics, 'D2'), (numerics, 'D2d')) if key in table), None)
 reference_energy = reference_steps = reference_route = reference_launcher = None

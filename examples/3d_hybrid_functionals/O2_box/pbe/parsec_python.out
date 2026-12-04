@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 28-Nov-2026 18:23:05 -0800
+ starting run on 04-Dec-2026 13:59:14 -0800
  input file: examples/3d_hybrid_functionals/O2_box/pbe/parsec.in
  Routines: Fortran-derived, chosen automatically: Pseudopotential_Format: fhipp
 
@@ -41,6 +41,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      5
  Polynomial degree for Chebyshev filtering is     15
@@ -62,6 +63,7 @@
  -----------------
  Exchange-Correlation functional is pbe
  GGA, Perdew-Burke-Ernzerhof parametrization
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -180,21 +182,21 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.010575
- Grid-domain construction      :     0.015144
- Finite-difference construction:     0.080928
- Local ionic potential setup   :     0.053991
- Nonlocal ionic projector setup:     0.043657
- Initial valence-density setup :     0.006362
- Core-density setup            :     0.001416
- Ion-ion energy setup           :     0.009488
- Preparation wall time          :     0.251208
+ Pseudopotential loading       :     0.011289
+ Grid-domain construction      :     0.025922
+ Finite-difference construction:     0.102323
+ Local ionic potential setup   :     0.056146
+ Nonlocal ionic projector setup:     0.043943
+ Initial valence-density setup :     0.084256
+ Core-density setup            :     0.002344
+ Ion-ion energy setup           :     0.004276
+ Preparation wall time          :     0.362733
  --------------------------------------------------
 
  kpoint_symmetry_detection = skipped: this k-point loop takes no sectors (the spinors of a spin-orbit or non-collinear run, LDA+U under PARSEC_KPOINT_SECTOR_LDAU=off or with spin without its value spin, a meta-GGA under PARSEC_KPOINT_SECTOR_META_GGA=off, fixed occupations, refined levels under PARSEC_KPOINT_SECTOR_LEVELS=off, or the loop after the symmetry guard left the sectors)
  Spin-polarized SCF iter #   1
 
- Diagonalization time [sec] :       4.54,      iteration time =       4.59
+ Diagonalization time [sec] :       4.51,      iteration time =       4.55
 
  Eigensolver residual max [Ry] :   4.6568e-03
 
@@ -350,7 +352,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #   4
 
- Diagonalization time [sec] :       0.15,      iteration time =       0.23
+ Diagonalization time [sec] :       0.14,      iteration time =       0.20
 
  Eigensolver residual max [Ry] :   1.4425e-02
 
@@ -402,7 +404,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #   5
 
- Diagonalization time [sec] :       0.12,      iteration time =       0.18
+ Diagonalization time [sec] :       0.13,      iteration time =       0.19
 
  Eigensolver residual max [Ry] :   1.2596e-02
 
@@ -454,7 +456,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #   6
 
- Diagonalization time [sec] :       0.12,      iteration time =       0.19
+ Diagonalization time [sec] :       0.12,      iteration time =       0.18
 
  Eigensolver residual max [Ry] :   1.1206e-02
 
@@ -610,7 +612,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #   9
 
- Diagonalization time [sec] :       0.12,      iteration time =       0.18
+ Diagonalization time [sec] :       0.12,      iteration time =       0.22
 
  Eigensolver residual max [Ry] :   9.2910e-03
 
@@ -662,7 +664,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  10
 
- Diagonalization time [sec] :       0.12,      iteration time =       0.18
+ Diagonalization time [sec] :       0.14,      iteration time =       0.20
 
  Eigensolver residual max [Ry] :   8.5288e-03
 
@@ -714,7 +716,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  11
 
- Diagonalization time [sec] :       0.16,      iteration time =       0.22
+ Diagonalization time [sec] :       0.14,      iteration time =       0.20
 
  Eigensolver residual max [Ry] :   7.5301e-03
 
@@ -766,7 +768,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  12
 
- Diagonalization time [sec] :       0.12,      iteration time =       0.25
+ Diagonalization time [sec] :       0.12,      iteration time =       0.18
 
  Eigensolver residual max [Ry] :   6.6633e-03
 
@@ -1182,7 +1184,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  20
 
- Diagonalization time [sec] :       0.11,      iteration time =       0.18
+ Diagonalization time [sec] :       0.11,      iteration time =       0.17
 
  Eigensolver residual max [Ry] :   1.7460e-03
 
@@ -1338,7 +1340,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  23
 
- Diagonalization time [sec] :       0.11,      iteration time =       0.17
+ Diagonalization time [sec] :       0.10,      iteration time =       0.15
 
  Eigensolver residual max [Ry] :   1.4672e-03
 
@@ -1546,7 +1548,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  27
 
- Diagonalization time [sec] :       0.10,      iteration time =       0.16
+ Diagonalization time [sec] :       0.10,      iteration time =       0.15
 
  Eigensolver residual max [Ry] :   1.2546e-03
 
@@ -1702,7 +1704,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  30
 
- Diagonalization time [sec] :       0.10,      iteration time =       0.16
+ Diagonalization time [sec] :       0.09,      iteration time =       0.16
 
  Eigensolver residual max [Ry] :   1.1175e-03
 
@@ -1754,7 +1756,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  31
 
- Diagonalization time [sec] :       0.10,      iteration time =       0.16
+ Diagonalization time [sec] :       0.10,      iteration time =       0.15
 
  Eigensolver residual max [Ry] :   1.0791e-03
 
@@ -1806,7 +1808,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  32
 
- Diagonalization time [sec] :       0.10,      iteration time =       0.16
+ Diagonalization time [sec] :       0.09,      iteration time =       0.15
 
  Eigensolver residual max [Ry] :   1.0466e-03
 
@@ -1858,7 +1860,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  33
 
- Diagonalization time [sec] :       0.10,      iteration time =       0.19
+ Diagonalization time [sec] :       0.10,      iteration time =       0.16
 
  Eigensolver residual max [Ry] :   1.0152e-03
 
@@ -1910,7 +1912,7 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Spin-polarized SCF iter #  34
 
- Diagonalization time [sec] :       0.15,      iteration time =       0.21
+ Diagonalization time [sec] :       0.10,      iteration time =       0.16
 
  Eigensolver residual max [Ry] :   9.8498e-04
 
@@ -2118,36 +2120,36 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      11.52
+Time for self-consistent field [sec] :      13.68
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.270930
- Initial exchange-correlation   :     0.156931
- Diagonalization subtotal       :     8.574485
- Occupation/density subtotal    :     0.093811
- Hartree potential subtotal     :     0.101647
- Exchange-correlation subtotal  :     1.146080
- Mixing/energy subtotal         :     1.006373
- SCF wall time                   :    11.501222
+ Initial Hartree potential      :     0.935314
+ Initial exchange-correlation   :     2.037588
+ Diagonalization subtotal       :     8.446566
+ Occupation/density subtotal    :     0.076778
+ Hartree potential subtotal     :     0.100538
+ Exchange-correlation subtotal  :     1.054481
+ Mixing/energy subtotal         :     0.954947
+ SCF wall time                   :    13.669888
  --------------------------------------------------
 
  K-point solver detail
  --------------------------------------------------
  kpoint_symmetry_detection = skipped: this k-point loop takes no sectors (the spinors of a spin-orbit or non-collinear run, LDA+U under PARSEC_KPOINT_SECTOR_LDAU=off or with spin without its value spin, a meta-GGA under PARSEC_KPOINT_SECTOR_META_GGA=off, fixed occupations, refined levels under PARSEC_KPOINT_SECTOR_LEVELS=off, or the loop after the symmetry guard left the sectors)
  Workers                        :            1
- Solver and worker start-up     :     0.002115
+ Solver and worker start-up     :     0.002734
  Summed over the workers [worker-sec]
-   Bloch Hamiltonian (projectors) :     0.742789
-   Operator upload              :     0.226185
-   Eigensolver                  :     7.601824
-   Density of the k-points      :     0.066269
+   Bloch Hamiltonian (projectors) :     0.742946
+   Operator upload              :     0.254582
+   Eigensolver                  :     7.436076
+   Density of the k-points      :     0.050448
  Device eigensolver [worker-sec]
-   Lanczos bounds               :     0.556522
-   Chebyshev filter             :     5.042198
-   Orthonormalization           :     0.096268
-   Rayleigh-Ritz                :     1.620128
-   Residuals                    :     0.236754
+   Lanczos bounds               :     0.541249
+   Chebyshev filter             :     4.930586
+   Orthonormalization           :     0.111715
+   Rayleigh-Ritz                :     1.568609
+   Residuals                    :     0.233216
  Eigensolver counters
    First solves                 :            2
    Subspace steps               :           72
@@ -2200,5 +2202,5 @@ Forces, dipoles, and MPI statistics are not calculated by this Python single-poi
  =================================================================
  NOTE: the potentials of parsec.dat are the output potentials of the last SCF iteration (this driver keeps no mixed potential)
  parsec.dat: examples/3d_hybrid_functionals/O2_box/pbe/parsec.dat (potential and density of 2 spin channel(s) on 405224 points, 12 wavefunction(s))
- Total Python wall time [sec] :       12.09
+ Total Python wall time [sec] :       14.34
 Text log: examples/3d_hybrid_functionals/O2_box/pbe/parsec.out

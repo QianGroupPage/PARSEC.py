@@ -133,7 +133,9 @@ rounded up to a multiple of 16.
 
 With `Spin_Polarization: true` the runs of CO and of CO with a C 1s hole end
 without a magnetic moment and with the totals of the unpolarized runs, PBE and
-refined, within 1e-8 Ry (both converged to 1e-7 Ry).
+refined, in all eight printed decimals (both converged to 1e-7 Ry; at the
+5e-5 Ry of the inputs the two routes differ by 1.4e-4 Ry at most, in the
+initial state).
 
 An atom of `jctc2022_atoms` is alone in a sphere of 7 Å, on the same grid,
 with 16 states per spin channel and `Spin_Polarization: true` in the polarized
@@ -141,8 +143,9 @@ cases.
 
 ## Results
 
-All 224 runs converged. Energies in eV; "PBE / refined" stands for PP-PBE /
-PP-PBE(B3LYP). The complete tables are `RESULTS.md` in each folder.
+All 224 runs converged; their outputs come from the code of 4 December 2026.
+Energies in eV; "PBE / refined" stands for PP-PBE / PP-PBE(B3LYP). The
+complete tables are `RESULTS.md` in each folder.
 
 2022 set:
 
@@ -276,28 +279,25 @@ level of the hydronium oxygen relative to the water molecule of the 2022 set:
 The stored energies and times are from first calculations (no cache, no
 restart, an empty kernel cache for every run) in double precision on A100 GPUs
 with 80 GB (Perlmutter, one run per GPU, four side by side on a node, solver
-defaults). 182 of them were made with the code of 28 November 2026 and 16
-(eight molecules of the 2022 set in two symmetry sectors, see below) with that
-of 29 November 2026, the other 26 (the 16 atoms, and BBr3, ClCN, CS2 and SO2 in
-their symmetry sectors) with the code of 24 November 2026, whose totals the
-later code gives in all eight printed decimals; the atoms ran two side by side
-on one node. The 224 runs took 11.4 GPU hours:
+defaults). All 224 were made with the code of 4 December 2026, which gives the
+totals of the earlier runs (24 to 29 November 2026, the dates of the
+paragraphs below) in all eight printed decimals. They took 11.3 GPU hours:
 
 | set | runs | all runs | median run | shortest | longest |
 |---|---:|---:|---:|---:|---:|
-| 2022, 54 molecules | 108 | 1.2 GPU hours | 23 s | 10 s (CO) | 274 s (B(OC2H5)3) |
-| 2022, atoms of Table 1 | 16 | 0.04 GPU hours | 10 s | 7 s (N ion) | 12 s (N ion, polarized) |
-| 2022, protonated water | 40 | 9.5 GPU hours | 573 s | 24 s (H3O+(H2O)1) | 2399 s (H3O+(H2O)20) |
-| 2024, 21 molecules | 60 | 0.75 GPU hours | 37 s | 13 s (H2S) | 232 s (P(CF3)3) |
+| 2022, 54 molecules | 108 | 1.1 GPU hours | 21 s | 9 s (CO) | 274 s (B(OC2H5)3) |
+| 2022, atoms of Table 1 | 16 | 0.04 GPU hours | 10 s | 6 s (B ion) | 13 s (N ion, polarized) |
+| 2022, protonated water | 40 | 9.5 GPU hours | 592 s | 22 s (H3O+(H2O)1) | 2402 s (H3O+(H2O)20) |
+| 2024, 21 molecules | 60 | 0.72 GPU hours | 35 s | 12 s (H2S) | 234 s (P(CF3)3) |
 
-The first solve of the 198 runs changed on 28 November 2026. Its CHEBFF
+The first solve of these inputs changed on 28 November 2026. Its CHEBFF
 cycles solve the Rayleigh-Ritz problem of the filtered basis directly
 (`PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1`), wherever the basis has at least
 1e8 rows times columns squared: on the full grid of every input and in the
-two sectors of 27 inputs. In 154 of them this left the totals in all eight
-printed decimals and the number of SCF steps as they were (16 of them changed
-on 29 November 2026, see the next paragraph). In the other 44 the
-pseudo-atomic orbitals of the potentials fill the first basis
+two sectors of 27 inputs. In 154 of the 198 runs compared then this left the
+totals in all eight printed decimals and the number of SCF steps as they were
+(16 of them changed on 29 November 2026, see the next paragraph). In the other
+44 the pseudo-atomic orbitals of the potentials fill the first basis
 (`PARSEC_ATOMIC_START=auto`; the protonated clusters from n = 8 on except
 n = 10, B(CH2CH3)3, B(OC2H5)3, CCl4, Cl3CCN, P(CF3)3, P(OCH3)3, POCl3,
 PSCl3 and S8). These runs take 24 instead of 44 SCF steps (median; 14 to 37
@@ -389,18 +389,18 @@ checked on four runs).
 
 | run | grid points | occupied / computed states | SCF steps | SCF [s] | pair solves | refinement [s] | whole run [s] | host memory [GiB] |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| CO, neutral | 723,160 | 5 / 16 | 24 | 5 | 15 | 2 | 10 | 2.3 |
-| P(CF3)3, neutral | 1,854,640 | 40 / 48 | 33 | 15 | 820 | 209 | 232 | 4.7 |
-| B(OC2H5)3, neutral | 3,246,592 | 30 / 48 | 23 | 19 | 465 | 223 | 255 | 7.8 |
-| H3O+(H2O)1 | 1,360,280 | 8 / 16 | 38 | 11 | 36 | 7 | 24 | 3.5 |
-| H3O+(H2O)5 | 2,278,264 | 24 / 32 | 43 | 22 | 300 | 97 | 128 | 5.8 |
-| H3O+(H2O)10 | 3,260,032 | 44 / 64 | 40 | 34 | 990 | 480 | 528 | 10.1 |
-| H3O+(H2O)15 | 3,939,528 | 64 / 80 | 21 | 23 | 2080 | 1277 | 1314 | 10.6 |
-| H3O+(H2O)20 | 4,140,056 | 84 / 96 | 23 | 27 | 3570 | 2294 | 2339 | 12.1 |
+| CO, neutral | 723,160 | 5 / 16 | 44 | 5 | 15 | 2 | 11 | 2.4 |
+| P(CF3)3, neutral | 1,854,640 | 40 / 48 | 33 | 13 | 820 | 211 | 234 | 4.9 |
+| B(OC2H5)3, neutral | 3,246,592 | 30 / 48 | 23 | 17 | 465 | 224 | 256 | 8.1 |
+| H3O+(H2O)1 | 1,360,280 | 8 / 16 | 38 | 9 | 36 | 7 | 22 | 3.7 |
+| H3O+(H2O)5 | 2,278,264 | 24 / 32 | 43 | 20 | 300 | 98 | 126 | 5.6 |
+| H3O+(H2O)10 | 3,260,032 | 44 / 64 | 40 | 31 | 990 | 481 | 525 | 8.2 |
+| H3O+(H2O)15 | 3,939,528 | 64 / 80 | 21 | 21 | 2080 | 1277 | 1312 | 10.6 |
+| H3O+(H2O)20 | 4,140,056 | 84 / 96 | 23 | 26 | 3570 | 2308 | 2352 | 12.3 |
 
 The refinement is one Poisson solve per pair of orbitals that hold electrons:
-0.09 s on 0.7 million points, 0.18 s on 1.4 million, 0.63 s on 4.1 million. It
-takes 56 % of the time of the 2022 molecules, 63 % of the 2024 set and 96 % of
+0.09 s on 0.7 million points, 0.18 s on 1.4 million, 0.64 s on 4.1 million. It
+takes 58 % of the time of the 2022 molecules, 66 % of the 2024 set and 96 % of
 the water clusters. An orbital enters the exact exchange when its occupation
 exceeds 1e-10, the electron-count tolerance of the Fermi search
 (`PARSEC_EXCHANGE_OCCUPATION_CUT`, the default since 22 November 2026). With
@@ -415,15 +415,16 @@ hold far less (CO 4e-16), and the threshold 1e-12 then counts as the default
 does (CO 5 orbitals and 15 pair solves, P(CF3)3 820; the levels of the 208
 logs of 24 November 2026 give 73,597 pair solves under 1e-12 against 74,367
 with the bisection); the default threshold counts the same 72,446 under either
-placement, and so do the runs of 28 November 2026. 69 of the 208 runs
-still count one to three empty levels whose occupation lies above 1e-10 at the
-Fermi temperature of the inputs (H3O+(H2O)20 with the hole: 85 orbitals for
-84).
+placement, and so do the runs stored here. 69 of the 208 runs with a
+refinement still count one to three empty levels whose occupation lies above
+1e-10 at the Fermi temperature of the inputs (H3O+(H2O)20 with the hole:
+85 orbitals for 84).
 
 On a laptop with 32 logical cores, an RTX 5070 Laptop GPU with 8 GB and 32 GB
-of memory, the runs of the next table, the second state of the two water
-clusters and the 16 atoms gave the totals of the A100 runs made before
-22 November 2026 (now `PARSEC_PROJECTOR_TAIL=off PARSEC_KB_QUADRATURE=trapezoid
+of memory, measured on 12 October 2026 and not repeated since, the runs of the
+next table, the second state of the two water clusters and the 16 atoms gave
+the totals of the A100 runs made before 22 November 2026
+(now `PARSEC_PROJECTOR_TAIL=off PARSEC_KB_QUADRATURE=trapezoid
 PARSEC_SPLINE_COULOMB_TAIL=off PARSEC_LOCAL_FILTER=off PARSEC_ATOMIC_START=off
 PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=0`)
 in all eight printed decimals:

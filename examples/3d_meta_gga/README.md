@@ -42,13 +42,17 @@ the grid is invariant neither under those 36 operations nor under `k -> k + G`, 
 gives the energy of the whole mesh at its shortest images on the same grid (Si with PBE at 0.45 bohr, the Gamma-centred
 4x4x4 mesh: bit for bit, against 1.5e-5 Ry with PARSEC 1.5's wedge; the row of `PARSEC_FORTRAN_MESH_WEDGE` in
 `src/parsec_python/acceleration/README.md`). `PARSEC_FORTRAN_MESH_WEDGE=off` keeps PARSEC 1.5's wedge of all 48
-operations at the folded representatives (3 and 8 k-points), with which the logs before 29 November 2026 were made:
-on the tree of the logs here, with the two meta-GGA switches below at their values of before
-(`PARSEC_META_GGA_WEIZSAECKER_EDGE=off`, `PARSEC_META_GGA_FILTER_BOUND=gershgorin`; PBE with the wedge alone), it
-gives every printed number of those logs again (the TPSS logs add the line of the floor of `tau`, see below). Against
-it the logs move by 1e-8 Ry (PBE), 4e-8 to 1.0e-7 Ry (r2SCAN, TPSS, SCAN 4x4x4) and 1.1e-6 Ry (SCAN 2x2x2) in the
+operations at the folded representatives (3 and 8 k-points), with which the logs before 29 November 2026 were made.
+Against it the logs move by 1e-8 Ry (PBE), 4e-8 to 1.0e-7 Ry (r2SCAN, TPSS, SCAN 4x4x4) and 1.1e-6 Ry (SCAN 2x2x2) in the
 totals, E - E_PBE by at most 0.001 mRy, the SCAN gaps by -0.8 meV (2x2x2) and -0.4 meV (4x4x4), toward QE's, the
-other gaps within 0.02 meV; SCAN 2x2x2 takes 17 iterations instead of 16, the other inputs as many as there.
+other gaps within 0.02 meV; SCAN 2x2x2 takes 17 iterations instead of 16, the other inputs as many as there
+(`PARSEC_FORTRAN_MESH_WEDGE=off` on the defaults of these logs, run beside them on one node, A100, 4 December 2026).
+With the two meta-GGA switches below at their values of before as well
+(`PARSEC_META_GGA_WEIZSAECKER_EDGE=off`, `PARSEC_META_GGA_FILTER_BOUND=gershgorin`; PBE with the wedge alone), which
+is how the logs before 29 November 2026 were made, the same tree gives the totals of that wedge again (TPSS 2x2x2
+within 2.5e-7 Ry, every other input within 1e-8 Ry) and its gaps within 0.005 meV, in 18 iterations for SCAN and for
+TPSS at 2x2x2, 17 for SCAN 4x4x4, 15 and 16 for r2SCAN and 17 for TPSS 4x4x4 (the TPSS logs add the line of the floor
+of `tau`, see below).
 The functional lines are those of the molecules: `Correlation_Type: scan`, `LibXC_Functional: mgga_x_r2scan
 mgga_c_r2scan`, and TPSS in PARSEC 1.5's form (`Use_LibXC`, `Func_Id_X: 202`, `Func_Id_C: 231`). The default
 density gradient (`auto`) is the orbital form, for TPSS with the points at its kink `tau = tau_W` evaluated on the
@@ -56,9 +60,9 @@ side `z < 1` (`PARSEC_META_GGA_WEIZSAECKER_EDGE=auto`, the default since 29 Nove
 density form of before; the log names the form). The upper bound of the Chebyshev filter of a meta-GGA's Bloch
 Hamiltonians is the larger of two Lanczos bounds, the second from a recurrence started from the Gershgorin row sums
 of the orbital term (`PARSEC_META_GGA_FILTER_BOUND=targeted`, the default since 29 November 2026), where it took the
-bound without that term plus the term's Gershgorin bound (`gershgorin`). The logs, of 30 November 2026, take both; with
-both at their values of before, the tree of the logs gives every printed number of the logs of 29 November 2026
-again. Against those the TPSS totals move by 3.4e-7 Ry (2x2x2) and 1.3e-7 Ry (4x4x4), the SCAN and r2SCAN totals by
+bound without that term plus the term's Gershgorin bound (`gershgorin`). The logs take both; against the two at their
+values of before (the defaults of the logs of 29 November 2026, run beside the logs on one node, A100, 4 December
+2026) the TPSS totals move by 3.4e-7 Ry (2x2x2) and 1.3e-7 Ry (4x4x4), the SCAN and r2SCAN totals by
 less than the printed 1e-8 Ry, E - E_PBE by less than 0.001 mRy and the gaps by less than 0.01 meV; SCAN takes 17 and
 17 iterations instead of 20 and 19, r2SCAN 15 and 14 instead of 15 and 16, TPSS 15 and 12 instead of 18 and 17.
 
@@ -71,7 +75,10 @@ QE at 200 Ry, dual 8. PBE:
 | 2x2x2 | -15.57491211 | -15.57491928 | +7.17e-06 | 0.6102 | 0.6102 | -0.0 |
 | 4x4x4 | -15.74871177 | -15.74871754 | +5.77e-06 | 0.7002 | 0.7002 | -0.0 |
 
-The logs are of 30 November 2026. Their k-point loop takes the Rayleigh-Ritz step of the filtered block itself
+The logs are of the code of 4 December 2026 and repeat every printed number of the logs of 30 November 2026: totals,
+levels, gaps, iteration counts, the lines of the routes and the NOTE of the mixing class of the two `pbe` inputs,
+whose check decides on the plain mixer here (a semiconductor: no Kerker filter); they differ in their times alone.
+Their k-point loop takes the Rayleigh-Ritz step of the filtered block itself
 (`PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all`, the default since 28 November 2026; the route line of the logs reads
 "filter and Rayleigh-Ritz on the device"): every total, level (Ry) and iteration count is that of
 `PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block` (a QR in every pass, as before) to the printed digits.
@@ -88,7 +95,8 @@ on the defaults), as QE with those coefficients moves by -3.3e-4 to -3.6e-4 Ry p
 numerics, keeps the wedge of 4 and 14 k-points (`PARSEC_FORTRAN_MESH_WEDGE` is not in it: it acts only on
 Fortran-derived routines that the run chose itself, and `Use_Fortran_Routines: .true.` keeps PARSEC 1.5's wedge) and
 gives the PBE totals -15.57525518 and -15.74905938 Ry; with `PARSEC_FORTRAN_MESH_WEDGE=off` as well it gives the
-totals of the logs before 23 November 2026 to the printed digits (-15.57525517 and -15.74905936 Ry). In E - E_PBE
+totals of the logs before 23 November 2026 to the printed digits (-15.57525517 and -15.74905936 Ry). Both hold with
+the code of these logs, in the 12 and 11 SCF steps of the logs (A100, 4 December 2026). In E - E_PBE
 the trapezoid cancels to 3 microRy: the meta-GGA rows below move by at most 0.003 mRy, the gaps by at most 0.1 meV.
 Meta-GGAs, E - E_PBE in mRy per cell:
 
@@ -156,37 +164,40 @@ with and without the two floors in either form. SCAN and r2SCAN, written with `a
 ## Costs
 
 `main.py` on one A100 (the logs: first run of each input with an empty kernel cache on the node's local disk, after
-one discarded run on each GPU, four inputs side by side, one per GPU; program wall time, setup included, one process
-per input; peak device memory of the process):
+one discarded run on each GPU (the 2x2x2 `r2scan` input at `Grid_Spacing` 0.35 bohr), four inputs side by side, one
+per GPU, two in a row on each; program wall time, setup included, one process per input; peak device memory of the
+process):
 
 | mesh | irreducible k-points | functional | SCF iterations | wall (s) | peak device memory (GiB) |
 |---|---|---|---|---|---|
-| 2x2x2 | 4 | PBE | 12 | 5.6 | 0.7 |
-| 2x2x2 | 4 | SCAN | 17 | 12.7 | 0.9 |
-| 2x2x2 | 4 | r2SCAN | 15 | 11.4 | 0.9 |
+| 2x2x2 | 4 | PBE | 12 | 5.5 | 0.7 |
+| 2x2x2 | 4 | SCAN | 17 | 12.6 | 0.9 |
+| 2x2x2 | 4 | r2SCAN | 15 | 11.5 | 0.9 |
 | 2x2x2 | 4 | TPSS | 15 | 11.8 | 0.9 |
-| 4x4x4 | 14 | PBE | 11 | 9.6 | 1.1 |
-| 4x4x4 | 14 | SCAN | 17 | 22.9 | 1.2 |
-| 4x4x4 | 14 | r2SCAN | 14 | 19.8 | 1.2 |
-| 4x4x4 | 14 | TPSS | 12 | 18.7 | 1.2 |
+| 4x4x4 | 14 | PBE | 11 | 9.5 | 1.1 |
+| 4x4x4 | 14 | SCAN | 17 | 23.1 | 1.2 |
+| 4x4x4 | 14 | r2SCAN | 14 | 20.1 | 1.2 |
+| 4x4x4 | 14 | TPSS | 12 | 18.9 | 1.2 |
 
 The orbital terms of a meta-GGA (`tau` of the orbitals of every k-point and `-div(vtau grad)` in every Bloch
-Hamiltonian) and the evaluation of libxc on the GPU make a meta-GGA run 1.9 to 2.4 times as long as PBE here. The
-meta-GGA switches of the logs (30 November 2026) shorten them: with `PARSEC_META_GGA_FILTER_BOUND=gershgorin` and
-`PARSEC_META_GGA_WEIZSAECKER_EDGE=off` (the logs of 29 November again) the same inputs, run beside them on the same
-node with the same protocol, took 13.5, 11.5 and 12.2 s at 2x2x2 and 24.1, 21.4 and 21.8 s at 4x4x4 (SCAN,
-r2SCAN, TPSS): the logs are 0.4 to 7 % shorter at 2x2x2 and 5 to 14 % at 4x4x4, with the same peak device memory
-(PBE takes neither switch: 5.6 and 9.6 s). The logs solve 4 and 14 k-points: the same inputs with
-`PARSEC_FORTRAN_MESH_WEDGE=off` (3 and 8, the k-points of the logs before 29 November), run beside them as well, took
-5.0, 12.1, 11.2 and 11.4 s at 2x2x2 and 7.3, 17.3, 15.1 and 14.3 s at 4x4x4 (in the order of the table; the
-eigensolver at 4x4x4 5.6, 7.9, 7.4 and 6.9 s against the logs' 7.7, 11.5, 10.4 and 9.8 s): the logs are 2 to 13 %
-longer at 2x2x2 and 31 to 32 % at 4x4x4, with 0.03 to 0.21 GiB more device memory. The Rayleigh-Ritz step of the
+Hamiltonian) and the evaluation of libxc on the GPU make a meta-GGA run 2.0 to 2.4 times as long as PBE here. The
+meta-GGA switches of the logs (defaults of 29 and 30 November 2026) shorten them: with
+`PARSEC_META_GGA_FILTER_BOUND=gershgorin` and `PARSEC_META_GGA_WEIZSAECKER_EDGE=off` the same inputs, run on one node
+beside themselves at the defaults with the protocol of the table (A100, 4 December 2026), took 13.4, 11.4 and 12.1 s at 2x2x2 and
+24.4, 21.4 and 22.0 s at 4x4x4 (SCAN, r2SCAN, TPSS) against 12.8, 11.5 and 11.8 s and 23.0, 19.9 and 18.8 s with the
+defaults: 3 to 5 % shorter at 2x2x2 (r2SCAN the same to 0.3 %) and 6 to 15 % at 4x4x4, with the same peak device
+memory (PBE takes neither switch; its two runs differ by 0.3 and 0.1 s, the scatter of a repeat). The logs solve 4
+and 14 k-points: the same inputs with `PARSEC_FORTRAN_MESH_WEDGE=off` (3 and 8, the k-points of the logs before
+29 November), run beside them as well, took 5.3, 12.0, 11.0 and 11.3 s at 2x2x2 and 7.1, 17.5, 15.3 and 14.7 s at
+4x4x4 (in the order of the table; the eigensolver at 4x4x4 5.6, 8.1, 7.4 and 7.1 s against 7.6, 11.6, 10.4 and
+9.8 s on the wedge of the logs): the wedge of the logs is 4 to 8 % longer at 2x2x2 and 27 to 33 % at 4x4x4, with
+0.03 to 0.21 GiB more device memory. The Rayleigh-Ritz step of the
 filtered block, whose kernels are compiled ahead on background threads with the others of a run
 (`PARSEC_CUPY_COMPILE_AHEAD=auto`), takes 0.0 to 0.2 s less eigensolver time than
 `PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block` on every input: on another node, with this protocol and two runs of each
 input, the program walls are 0.13 to 0.40 s shorter on average (PBE 2x2x2 5.48 to 5.55 against 5.52 to 5.78 s, SCAN
-4x4x4 22.54 to 22.56 against 22.85 to 22.89 s; A100, 30 November 2026; the logs' node was 0.1 to 0.35 s slower for the
-same input); with a warm kernel cache the eigensolver took 0.0
+4x4x4 22.54 to 22.56 against 22.85 to 22.89 s; A100, 30 November 2026; the node of the logs of that day was 0.1 to
+0.35 s slower for the same input); with a warm kernel cache the eigensolver took 0.0
 to 0.4 s less on PARSEC 1.5's wedge (program wall PBE 2x2x2 2.4 against 2.5 to 2.6 s, SCAN 4x4x4 14.1 to 14.2 s on
 both routes; A100, 28 November 2026). With `PARSEC_CUPY_COMPILE_AHEAD=off` these inputs took 0.3 to 1.2 s longer
 (A100, 24 November 2026), and the projectors filtered to the grid (`PARSEC_LOCAL_FILTER=all`) make each application

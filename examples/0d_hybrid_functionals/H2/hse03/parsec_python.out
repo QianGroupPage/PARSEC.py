@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:27:14 -0800
+ starting run on 04-Dec-2026 13:01:30 -0800
  input file: examples/0d_hybrid_functionals/H2/hse03/parsec.in
 
  =================================================================
@@ -37,6 +37,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      2
  Polynomial degree for Chebyshev filtering is     15
@@ -63,6 +64,7 @@
    stop at an estimated exchange error below 1.00E-08 Ry or after 100 outer iterations, 32 pair densities per Poisson batch, pair solver kronecker
    inner criterion adaptive, mixer history restart, outer mixing diis
  Pseudopotentials: files of PBE
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -177,21 +179,21 @@
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.003756
- Grid-domain construction      :     0.031219
- Finite-difference construction:     0.009018
- Local ionic potential setup   :     0.006717
- Nonlocal ionic projector setup:     0.001763
- Initial valence-density setup :     0.007391
- Core-density setup            :     0.001097
- Ion-ion energy setup           :     0.000078
- Hartree boundary estimate/tail :     0.065280
- Preparation wall time          :     0.117006
+ Pseudopotential loading       :     0.003142
+ Grid-domain construction      :     0.059965
+ Finite-difference construction:     0.009632
+ Local ionic potential setup   :     0.005452
+ Nonlocal ionic projector setup:     0.001894
+ Initial valence-density setup :     0.008354
+ Core-density setup            :     0.000881
+ Ion-ion energy setup           :     0.000087
+ Hartree boundary estimate/tail :     0.066274
+ Preparation wall time          :     0.150092
  --------------------------------------------------
 
  The symmetry block above lists PARSEC's Abelian subgroup; the orbitals use the weighted sectors that symmetry_detection names below.
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.015280, wait at its join [sec] = 0.000027.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.014774, wait at its join [sec] = 0.000027.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -215,7 +217,7 @@
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 16
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.039036
+ Backend initialization [sec] =     0.042952
 
  Execution resources:
  --------------------
@@ -225,8 +227,8 @@
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.97,      tdiag_sum =        0.97
- Iteration time [sec]       :       0.99
+ Diagonalization time [sec] :       0.95,      tdiag_sum =        0.95
+ Iteration time [sec]       :       0.98
 
  Eigensolver residual max [Ry] :   1.4903e-04
 
@@ -258,8 +260,8 @@
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.04
- Iteration time [sec]       :       0.09
+ Diagonalization time [sec] :       0.08,      tdiag_sum =        1.03
+ Iteration time [sec]       :       0.10
 
  Fermi level at    -0.4622 [Ry]
 
@@ -290,8 +292,8 @@
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        1.10
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.09
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.3645 [Ry]
 
@@ -354,8 +356,8 @@
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        1.22
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        1.22
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.3636 [Ry]
 
@@ -386,8 +388,8 @@
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        1.27
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.29
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.3633 [Ry]
 
@@ -418,8 +420,8 @@
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.33
- Iteration time [sec]       :       0.07
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.35
+ Iteration time [sec]       :       0.08
 
  Fermi level at    -0.3637 [Ry]
 
@@ -450,7 +452,7 @@
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        1.39
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.41
  Iteration time [sec]       :       0.08
 
  Fermi level at    -0.3639 [Ry]
@@ -482,7 +484,7 @@
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        1.44
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.47
  Iteration time [sec]       :       0.08
 
  Fermi level at    -0.3642 [Ry]
@@ -497,7 +499,7 @@
 
  Max and min values of charge density [e/bohr^3]:   2.9192E-01   8.3001E-16
 
- Hartree potential time [sec]:       0.02
+ Hartree potential time [sec]:       0.01
 
    Eigenvalue Energy             =          -1.52414515 [Ry]
    Hartree Energy                =           2.62371189 [Ry]
@@ -514,8 +516,8 @@
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.49
- Iteration time [sec]       :       0.07
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.53
+ Iteration time [sec]       :       0.08
 
  Fermi level at    -0.3654 [Ry]
 
@@ -546,7 +548,7 @@
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.54
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.58
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3658 [Ry]
@@ -578,8 +580,8 @@
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.58
- Iteration time [sec]       :       0.06
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.63
+ Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
 
@@ -610,7 +612,7 @@
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.63
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.68
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3643 [Ry]
@@ -647,12 +649,12 @@
    Total Energy (HSE03) of them   =          -2.37511618 [Ry]
    The start stopped below a residual of 1.00E-04 Ry (adaptive criterion): its energy is that of a start, not a converged semilocal energy
    ACE operator: 4 orbitals, max|M - M^T|/max|M| = 6.7E-13
-   Exact exchange: 4 pair-density Poisson solves, 0.02 s of 8.32 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
+   Exact exchange: 4 pair-density Poisson solves, 0.01 s of 4.79 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.71
- Iteration time [sec]       :       0.09
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        1.78
+ Iteration time [sec]       :       0.12
 
  Fermi level at    -0.4165 [Ry]
 
@@ -686,7 +688,7 @@
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.78
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        1.85
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4151 [Ry]
@@ -721,7 +723,7 @@
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.85
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        1.92
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -756,7 +758,7 @@
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.91
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        1.99
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4126 [Ry]
@@ -791,7 +793,7 @@
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        1.98
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.06
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -826,7 +828,7 @@
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.05
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.13
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -861,7 +863,7 @@
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.11
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.19
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -896,7 +898,7 @@
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.18
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.26
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -931,8 +933,8 @@
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.09,      tdiag_sum =        2.28
- Iteration time [sec]       :       0.11
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.33
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -966,7 +968,7 @@
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        2.35
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.40
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -1001,7 +1003,7 @@
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.42
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.47
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4128 [Ry]
@@ -1044,12 +1046,12 @@
    Total Energy (HSE03)           =          -2.37538052 [Ry]
    Inner SCF: stopped below a residual of 6.66E-05 Ry (adaptive criterion)
    ACE operator: 4 orbitals, max|M - M^T|/max|M| = 6.9E-13
-   Exact exchange: 4 pair-density Poisson solves, 0.01 s of 0.03 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
+   Exact exchange: 4 pair-density Poisson solves, 0.01 s of 0.02 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.49
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.53
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4130 [Ry]
 
@@ -1083,8 +1085,8 @@
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.55
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.61
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4129 [Ry]
 
@@ -1118,8 +1120,8 @@
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.62
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.68
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4128 [Ry]
 
@@ -1153,8 +1155,8 @@
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.69
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.74
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1188,7 +1190,7 @@
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        2.75
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.81
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -1223,8 +1225,8 @@
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        2.82
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.88
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1258,7 +1260,7 @@
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        2.88
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        2.94
  Iteration time [sec]       :       0.08
 
  Fermi level at    -0.4127 [Ry]
@@ -1293,8 +1295,8 @@
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        2.94
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.01
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1328,8 +1330,8 @@
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        3.00
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.08
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1371,12 +1373,12 @@
    Total Energy (HSE03)           =          -2.37538184 [Ry]
    Inner SCF: levels converged by 1 eigensolver passes at its last Hamiltonian (last move 6.7E-10 Ry)
    ACE operator: 4 orbitals, max|M - M^T|/max|M| = 6.8E-13
-   Exact exchange: 4 pair-density Poisson solves, 0.01 s of 0.02 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
+   Exact exchange: 4 pair-density Poisson solves, 0.02 s of 0.20 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.07
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.15
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1410,8 +1412,8 @@
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.14
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.21
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1445,7 +1447,7 @@
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.21
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.28
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -1480,8 +1482,8 @@
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.27
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.35
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1515,7 +1517,7 @@
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.34
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.42
  Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
@@ -1550,8 +1552,8 @@
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.07,      tdiag_sum =        3.41
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.07,      tdiag_sum =        3.48
+ Iteration time [sec]       :       0.09
 
  Fermi level at    -0.4127 [Ry]
 
@@ -1592,7 +1594,7 @@
    Estimated exchange error      =            9.785E-10 [Ry]   (tolerance 1.0E-08): converged
    Total Energy (HSE03)           =          -2.37538185 [Ry]
    Inner SCF: levels converged by 1 eigensolver passes at its last Hamiltonian (last move 1.1E-10 Ry)
-   Exact exchange: 1 pair-density Poisson solves, 0.01 s of 0.01 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
+   Exact exchange: 1 pair-density Poisson solves, 0.00 s of 0.01 s (FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant)
 
 
  Hybrid functional HSE03: generalized Kohn-Sham energies
@@ -1610,13 +1612,13 @@
    Total Energy (HSE03)        =            -2.37538185 [Ry]
 
  Fock loop converged after 3 outer iterations (estimated exchange error 9.79E-10 Ry < 1.0E-08 Ry).
- Exact exchange: 13 pair-density Poisson solves in 8.38 s (0.04 s in the solver); Fock loop 13.08 s, 13 SCF iterations of the PBE start
+ Exact exchange: 13 pair-density Poisson solves in 5.01 s (0.04 s in the solver); Fock loop 9.99 s, 13 SCF iterations of the PBE start
  Pair-density Poisson solver: FP64 CUDA Kronecker-product FD Poisson solve (order 12) on the 134x134x134 box, multipole boundary of order 9, erfc(w r)/r kernel, w = 0.106066/bohr as Coulomb minus/plus its Gaussian smoothing (ranks (15, 15, 15)); devices take tiles of 32-column orbital blocks; the pair densities of symmetry-sector orbitals in reflection-parity classes on the 67x67x67 octant
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      13.19,    tdiag_sum =        3.41
-Time spent on Hartree potential [sec] :        0.43
+Time for self-consistent field [sec] :      10.11,    tdiag_sum =        3.48
+Time spent on Hartree potential [sec] :        0.45
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =   0.00000000
@@ -1634,24 +1636,24 @@ Time spent on Hartree potential [sec] :        0.43
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.009018
- V_ion diagonal/local         :     0.006717
- V_ion nonlocal projectors    :     0.001763
- Initial V_xc (HSE03)             :     0.010604
- Component subtotal             :     0.028101
+ Finite-difference (-nabla^2) :     0.009632
+ V_ion diagonal/local         :     0.005452
+ V_ion nonlocal projectors    :     0.001894
+ Initial V_xc (HSE03)             :     0.003838
+ Component subtotal             :     0.020816
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.033287
- Initial exchange-correlation   :     0.010604
- Hamiltonian binding subtotal  :     0.003834
- Diagonalization subtotal       :     3.405617
- Occupation/density subtotal   :     0.147709
- Hartree potential subtotal     :     0.433310
- Exchange-correlation subtotal  :     0.032997
- Mixing/energy subtotal         :     0.098862
- SCF wall time                   :    13.077906
+ Initial Hartree potential      :     0.012064
+ Initial exchange-correlation   :     0.003838
+ Hamiltonian binding subtotal  :     0.004201
+ Diagonalization subtotal       :     3.484748
+ Occupation/density subtotal   :     0.145220
+ Hartree potential subtotal     :     0.448355
+ Exchange-correlation subtotal  :     0.039869
+ Mixing/energy subtotal         :     0.100061
+ SCF wall time                   :     9.990216
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -1667,28 +1669,28 @@ are not calculated by this Python single-point implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           39
- Local update time [sec] =     0.002687
+ Local update time [sec] =     0.002960
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            6
- GPU initial-eigensolver synchronized time [sec] =     0.966329
+ GPU initial-eigensolver synchronized time [sec] =     0.950343
  GPU SUBSPACE calls =          228
- GPU SUBSPACE synchronized time [sec] =     2.349013
+ GPU SUBSPACE synchronized time [sec] =     2.439440
  GPU representation scheduler batches =           39
- GPU representation scheduler wall time [sec] =     3.337822
+ GPU representation scheduler wall time [sec] =     3.414807
  Final active states by representation = 7 6 6 6 7 7
- Requested-eigenpair download [sec] =     0.010565
+ Requested-eigenpair download [sec] =     0.010810
  GPU density builds =          117
- GPU density build/download [sec] =     0.028765
- Final wavefunction download [sec] =     0.112271
+ GPU density build/download [sec] =     0.029343
+ Final wavefunction download [sec] =     0.112552
  Accelerated Hartree solves =           40
- Accelerated Hartree total [sec] =     0.465884
- Hartree boundary/RHS [sec] =     0.049217
- Hartree linear solve [sec] =     0.411828
+ Accelerated Hartree total [sec] =     0.459649
+ Hartree boundary/RHS [sec] =     0.027127
+ Hartree linear solve [sec] =     0.427204
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =     3.315342
- Device-to-host time [sec] =     0.010565
- Pre-SCF setup/reporting wall time [sec] :    1.152140
- Post-SCF finalization/reporting [sec] :    0.028391
- Total accelerated Python wall time [sec] :       14.37
+ Device kernel time [sec] =     3.389783
+ Device-to-host time [sec] =     0.010810
+ Pre-SCF setup/reporting wall time [sec] :    2.632275
+ Post-SCF finalization/reporting [sec] :    0.029265
+ Total accelerated Python wall time [sec] :       12.77
  parsec.dat: examples/0d_hybrid_functionals/H2/hse03/parsec.dat (potential and density of 1 spin channel(s) on 1252368 points, 1 wavefunction(s))
 Text log: examples/0d_hybrid_functionals/H2/hse03/parsec.out

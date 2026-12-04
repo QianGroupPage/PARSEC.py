@@ -29,6 +29,18 @@ both codes' PBE-level conventions cancel to first order; Fock energies, gaps and
   `collect_results.py`: the tables below from the logs.
 - `qe/`: the Quantum ESPRESSO inputs, their settings, the UPF note and the QE numbers (`qe/README.md`).
 
+The logs are of the code of 4 December 2026. Every printed total, Fock energy, gap, force, SCF count and Fock-loop
+count of them is that of the logs of 28 November 2026 (`Si64_gamma/pbe`: 24 November 2026), and so is every number of
+the tables below but the timings and the pair solves of `Si64_k222/pbe0`. They add the report lines of defaults that came after those
+logs: the weighted gradient term at the bottom of unresolved density holes, the first solve of CHEBFF from the
+pseudo-atomic start, the note of the core density in the line of the Fourier filter (MgO and h-BN), and, in the `pbe`
+input of every bulk cell, the line and the NOTE of the mixing class of a bulk cell, whose check keeps the plain mixer
+in each of them (no Kerker filter: these are semiconductors and insulators, and their SCF histories are those of the
+logs before it). One route changed: the exchange of `Si64_k222/pbe0` sums its q over the extended irreducible zones
+of the little groups of the k-points where a build's orbitals and tolerance allow it
+(`PARSEC_HYBRID_LITTLE_GROUPS`), 2,836,480 pair solves instead of 2,918,400, with the same total energy, Fock energy
+and gap to the printed digits and the same 6 outer iterations.
+
 ## Run
 
 One input, from the repository root:
@@ -39,7 +51,7 @@ python src\parsec_python\main.py examples\3d_hybrid_functionals\Si_k222\pbe0\par
 ```
 
 `parsec.out` is written beside the input; compare it with `parsec_python.out`. Every input of this example, one after
-another on one node (about 1 h of program time, on one A100 but for `Si64_k222`, 41 min of it the two O2
+another on one node (about 1 h of program time, on one A100 but for `Si64_k222`, 42 min of it the two O2
 hybrids), and the tables:
 
 ```powershell
@@ -157,8 +169,8 @@ h-BN PBE0 its E_hyb - E_PBE lies 1.6e-3 Ry below the padded value at 3x3x1 and 2
 | hBN_k661 | -25.80788356 | -25.80737855 | -5.1e-04 | 4.6983 | 4.6973 |
 | O2_box | -63.71092287 | -63.71072842 | -1.9e-04 | 2.4874 | 2.4864 |
 
-QE: Si 60, C 120, MgO 150, h-BN 100, O2 150 Ry. The logs (28 November 2026; every total, gap, Fock energy and force
-of this page that of the logs of 24 November 2026 to the printed digits) integrate the Kleinman-Bylander energies
+QE: Si 60, C 120, MgO 150, h-BN 100, O2 150 Ry. The logs (the code of 4 December 2026; every total, gap, Fock energy
+and force of this page that of the logs of 28 and of 24 November 2026 to the printed digits) integrate the Kleinman-Bylander energies
 E_l exactly on the logarithmic mesh, which is QE's Simpson rule to 1e-12 relative, and Fourier-filter the local
 potentials and the projectors to the grid (`PARSEC_LOCAL_FILTER=all`, the default since 23 November 2026;
 `src/parsec_python/acceleration/README.md`, row `PARSEC_LOCAL_FILTER`), so the differences hold QE's cutoff error of
@@ -182,7 +194,8 @@ the same changes with the tables of the files); the differences were -5.0e-4, -5
 -4.8e-4 and -1.5e-4 Ry with it and the tables of the files. `PARSEC_FORTRAN_NUMERICS=on`, which takes the trapezoid
 together with the tables of the files and PARSEC 1.5's other numerics, gives the totals of those logs to the printed
 digits for every cell but h-BN, -1.4e-5 Ry there (A100, 24 November 2026, and again with the code of the logs, 28
-November 2026). QE with the same E_l (UPF files with PARSEC's E_l) moved by -3.6e-4 Ry for Si on the 2x2x2 mesh and
+November and 4 December 2026: the seven `pbe` inputs then lie -5.01e-4, -5.29e-4, -4.22e-4, +1.34e-4, +7.65e-4,
+-4.96e-4 and -1.49e-4 Ry from QE, in the order of the table of the PBE level above). QE with the same E_l (UPF files with PARSEC's E_l) moved by -3.6e-4 Ry for Si on the 2x2x2 mesh and
 -1e-6 Ry for h-BN on a 3x3x1 mesh, within 7 % and 3e-6 Ry of this code's change. Its controls of C (+1.2e-4) and MgO
 (+2.9e-4 Ry per cell) were made at the Gamma point alone, not on the 3x3x3 mesh of the comparison: the change is first
 order in E_l, weighted by the projections of the occupied states on the projectors, and these depend on the k-points.
@@ -305,43 +318,44 @@ below the slope at every step (the rows above then -0.018050, -0.018963 and -0.0
 
 | input | GPUs | program (s) | SCF (s) | exchange (s) | solver (s) | pair solves | outer | peak GiB |
 |---|---|---|---|---|---|---|---|---|
-| Si_k222/pbe | 1 | 3.0 | 2.6 |  |  |  |  | 0.7 |
-| Si_k222/pbe0 | 1 | 5.9 | 5.6 | 0.31 | 0.10 | 6736 | 4 | 1.8 |
-| Si_k222/hse06 | 1 | 6.6 | 6.2 | 0.30 | 0.09 | 6736 | 4 | 1.8 |
-| Si_k222/hse06_default | 1 | 6.8 | 6.3 | 0.32 | 0.12 | 6736 | 4 | 1.8 |
-| Si_k222/hf | 1 | 7.3 | 6.9 | 0.51 | 0.16 | 11920 | 7 | 1.9 |
-| Si_k222/b3lyp | 1 | 6.9 | 6.6 | 0.35 | 0.10 | 8288 | 5 | 1.8 |
-| Si_k444/pbe | 1 | 18.1 | 17.6 |  |  |  |  | 1.7 |
-| Si_k444/pbe0 | 1 | 29.8 | 29.4 | 5.62 | 2.78 | 306432 | 5 | 2.8 |
-| Si_k444/hse06 | 1 | 26.5 | 26.0 | 4.45 | 2.17 | 249216 | 4 | 2.8 |
-| Si_k444/hse06_default | 1 | 26.6 | 26.2 | 4.54 | 2.26 | 249216 | 4 | 2.8 |
-| Si_k444/hf | 1 | 38.5 | 38.1 | 9.42 | 4.53 | 498432 | 8 | 3.2 |
-| Si_disp_k222/pbe | 1 | 4.0 | 2.7 |  |  |  |  | 0.7 |
-| Si_disp_k222/pbe0 | 1 | 7.2 | 6.0 | 0.28 | 0.09 | 6736 | 4 | 1.7 |
-| Si_disp_k222/hse06 | 1 | 7.9 | 6.7 | 0.44 | 0.23 | 6736 | 4 | 1.8 |
-| C_k333/pbe | 1 | 9.9 | 9.5 |  |  |  |  | 1.4 |
-| C_k333/pbe0 | 1 | 12.1 | 11.7 | 1.09 | 0.51 | 40102 | 4 | 2.3 |
-| C_k333/hse06 | 1 | 11.0 | 10.6 | 0.92 | 0.37 | 30872 | 3 | 2.3 |
-| MgO_k333/pbe | 1 | 21.8 | 20.7 |  |  |  |  | 2.2 |
-| MgO_k333/pbe0 | 1 | 21.2 | 20.2 | 1.09 | 0.54 | 40102 | 4 | 3.0 |
-| MgO_k333/hse06 | 1 | 20.0 | 18.9 | 0.93 | 0.36 | 30872 | 3 | 3.0 |
-| hBN_k661/pbe | 1 | 76.1 | 69.6 |  |  |  |  | 4.5 |
-| hBN_k661/pbe0 | 1 | 163.8 | 157.3 | 12.25 | 10.20 | 95664 | 5 | 7.2 |
-| hBN_k661/hse06 | 1 | 153.0 | 146.7 | 9.70 | 8.28 | 77800 | 4 | 7.2 |
-| hBN_k661/pbe0_periodic | 1 | 160.2 | 153.7 | 6.92 | 5.36 | 95664 | 5 | 6.7 |
-| hBN_k661/hse06_periodic | 1 | 146.6 | 140.3 | 5.68 | 4.37 | 77800 | 4 | 6.7 |
-| O2_box/pbe | 1 | 12.1 | 11.5 |  |  |  |  | 2.0 |
-| O2_box/pbe0 | 1 | 1276.3 | 1276.0 | 7.76 | 1.86 | 548 | 5 | 0.5 |
-| O2_box/hse06 | 1 | 1204.6 | 1204.3 | 6.35 | 1.55 | 447 | 4 | 0.5 |
-| Si64_gamma/pbe | 1 | 4.8 | 2.2 |  |  |  |  | 0.5 |
-| Si64_gamma/pbe0 | 1 | 11.5 | 8.7 | 1.53 | 0.28 | 49030 | 6 | 1.7 |
-| Si64_k222/pbe | 4 | 9.8 | 8.9 |  |  |  |  | 1.2 |
-| Si64_k222/pbe0 | 4 | 114.0 | 113.1 | 41.72 | 28.89 | 2918400 | 6 | 15.0 |
+| Si_k222/pbe | 1 | 3.1 | 2.6 |  |  |  |  | 0.7 |
+| Si_k222/pbe0 | 1 | 6.4 | 6.1 | 0.31 | 0.09 | 6736 | 4 | 1.8 |
+| Si_k222/hse06 | 1 | 6.1 | 5.7 | 0.27 | 0.08 | 6736 | 4 | 1.8 |
+| Si_k222/hse06_default | 1 | 6.0 | 5.7 | 0.31 | 0.09 | 6736 | 4 | 1.8 |
+| Si_k222/hf | 1 | 6.8 | 6.4 | 0.50 | 0.15 | 11920 | 7 | 1.9 |
+| Si_k222/b3lyp | 1 | 6.2 | 5.8 | 0.37 | 0.11 | 8288 | 5 | 1.8 |
+| Si_k444/pbe | 1 | 18.5 | 18.0 |  |  |  |  | 1.7 |
+| Si_k444/pbe0 | 1 | 31.1 | 30.6 | 5.64 | 2.71 | 306432 | 5 | 2.8 |
+| Si_k444/hse06 | 1 | 27.5 | 27.0 | 4.63 | 2.24 | 249216 | 4 | 2.8 |
+| Si_k444/hse06_default | 1 | 27.7 | 27.3 | 4.74 | 2.26 | 249216 | 4 | 2.8 |
+| Si_k444/hf | 1 | 39.9 | 39.4 | 9.64 | 4.44 | 498432 | 8 | 3.2 |
+| Si_disp_k222/pbe | 1 | 4.2 | 2.8 |  |  |  |  | 0.7 |
+| Si_disp_k222/pbe0 | 1 | 7.2 | 6.0 | 0.42 | 0.22 | 6736 | 4 | 1.8 |
+| Si_disp_k222/hse06 | 1 | 7.9 | 6.7 | 0.30 | 0.10 | 6736 | 4 | 1.8 |
+| C_k333/pbe | 1 | 10.1 | 9.6 |  |  |  |  | 1.4 |
+| C_k333/pbe0 | 1 | 12.1 | 11.7 | 1.05 | 0.43 | 40102 | 4 | 2.3 |
+| C_k333/hse06 | 1 | 10.4 | 10.0 | 0.88 | 0.38 | 30872 | 3 | 2.3 |
+| MgO_k333/pbe | 1 | 21.8 | 20.8 |  |  |  |  | 2.2 |
+| MgO_k333/pbe0 | 1 | 21.0 | 20.0 | 1.07 | 0.51 | 40102 | 4 | 3.0 |
+| MgO_k333/hse06 | 1 | 19.9 | 18.9 | 1.24 | 0.37 | 30872 | 3 | 3.0 |
+| hBN_k661/pbe | 1 | 76.1 | 70.1 |  |  |  |  | 4.5 |
+| hBN_k661/pbe0 | 1 | 164.0 | 157.6 | 11.90 | 10.15 | 95664 | 5 | 7.2 |
+| hBN_k661/hse06 | 1 | 153.3 | 146.9 | 9.71 | 8.29 | 77800 | 4 | 7.2 |
+| hBN_k661/pbe0_periodic | 1 | 161.4 | 155.1 | 6.99 | 5.35 | 95664 | 5 | 6.7 |
+| hBN_k661/hse06_periodic | 1 | 147.4 | 141.1 | 5.79 | 4.35 | 77800 | 4 | 6.7 |
+| O2_box/pbe | 1 | 14.3 | 13.7 |  |  |  |  | 2.0 |
+| O2_box/pbe0 | 1 | 1279.1 | 1278.7 | 7.53 | 1.62 | 548 | 5 | 0.5 |
+| O2_box/hse06 | 1 | 1219.2 | 1218.8 | 6.20 | 1.36 | 447 | 4 | 0.5 |
+| Si64_gamma/pbe | 1 | 7.4 | 3.9 |  |  |  |  | 0.5 |
+| Si64_gamma/pbe0 | 1 | 12.0 | 9.3 | 2.63 | 0.69 | 49030 | 6 | 1.7 |
+| Si64_k222/pbe | 4 | 9.8 | 9.0 |  |  |  |  | 1.2 |
+| Si64_k222/pbe0 | 4 | 113.3 | 112.4 | 42.68 | 28.18 | 2836480 | 6 | 15.5 |
 
 Program wall time of `main.py` (first runs of each input, with the GPU kernels of the code compiled on the node by
-discarded runs of each system at another grid spacing on the same GPU, four inputs side by side, one per GPU, on one
-A100 node: indicative; the logs of 28 November 2026, but `Si64_gamma/pbe`, whose log of 24 November 2026 no change
-of the code since has reached), the
+discarded runs at another grid spacing on the same GPU (`Si_k222/pbe0` at h = 0.40 and `hBN_k661/pbe0` at h = 0.30
+bohr before the inputs of one GPU, `Si64_gamma/pbe0` at h = 0.50 bohr before the four-GPU cells, `O2_box` at
+h = 0.32 bohr before the two O2 hybrids), four inputs side by side, one per GPU, several in a row on each, on one
+A100 node: indicative; the logs of 4 December 2026), the
 seconds of its SCF (PBE start and Fock loop), of the exchange builds (pair solves on the GPU and ACE; in the cuFFT
 solver alone), the pair solves, the outer iterations and the peak device memory (`acceleration/benchmarks/
-periodic_hybrid_run.py`). The exchange builds take 4 % (h-BN with the periodic kernel) to 19 % (Si 4x4x4 PBE0; 25 % for HF) of the SCF, and 18 % and 37 % for Si64 at the Gamma point and on the 2x2x2 mesh; the rest is mostly the eigensolver of the k-points. The logs of 24 November 2026 were made on a node that other jobs shared: their code takes 23.3 s for MgO PBE (51.4 s in its log), 10.2 s for C PBE (17.2 s) and 183.8 s for h-BN PBE0 (228.0 s) on an A100 node of its own with this protocol, with the same totals (28 November 2026), the code of these logs 21.8, 9.9 and 163.8 s. The Rayleigh-Ritz step of the filtered block in the eigensolver of the k-points (`PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all`, the first route above) gives the totals and the iterations of the former route (`block`) to the printed digits; side by side on one node h-BN PBE takes 76.0 against 82.8 s and PBE0 162.2 against 181.2 s with `block`, MgO PBE 21.7 against 22.4 s and PBE0 20.8 against 21.5 s, C PBE0 11.7 against 12.2 s, Si 4x4x4 PBE 16.5 against 17.0 s, PBE0 30.0 against 30.5 s and HF 38.9 against 38.4 s, Si 2x2x2 PBE0 6.2 s with both (A100, 28 November 2026; the kernels of the new step are compiled ahead, `PARSEC_CUPY_COMPILE_AHEAD`, so that the first SCF iteration takes no longer than with `block`). The projectors filtered to the grid (`PARSEC_LOCAL_FILTER=all`, the default since 23 November 2026) reach 1.5 times as far as those of the files, 3.4 times the points, which makes an application of a Bloch Hamiltonian dearer on these fine grids, by little: against the same inputs with `PARSEC_LOCAL_FILTER=off` side by side on one node (A100, 28 November 2026; the same SCF and Fock iterations but one more SCF iteration for MgO PBE) C PBE takes 9.8 against 9.1 s, C PBE0 11.7 against 11.0 s, MgO PBE 21.7 against 19.1 s, Si 4x4x4 PBE 16.5 against 16.5 s and PBE0 30.0 against 28.2 s, h-BN PBE 76.0 against 73.0 s (the comparison of 24 November 2026, C PBE 17.2 against 10.6 s, was made on the shared node). Against the code of 21 November 2026 (the two trees side by side on one allocation, both with the tables of the files) the k-point inputs took the same eigensolver steps in less time: Si 4x4x4 PBE 30.9 -> 17.9 s, PBE0 50.4 -> 33.1 s, h-BN PBE 220.4 -> 87.4 s. The sparse products of the Bloch Hamiltonians on the device in a fixed order (`PARSEC_ORDERED_SUMS=auto`) are faster (Si 4x4x4 PBE with the tables of the files: the Chebyshev filter of the same 37,200 operator applications 8.9 s, against 19.7 s with `off`, which takes 30.2 s in all), and the preparation of the h-BN slab takes 6 s (38 s with `PARSEC_CONFINED_SETUP=readable`, 48 s before). The two O2 hybrids run the Fock loop on the host (the third route above): 1,205 to 1,276 s, against 12 s for the PBE input of the same cell on the GPU. Si64: at the Gamma point (68^3 points, 128 occupied states, 49,030 pair solves) PBE0 takes 11.5 s on one GPU in the 10 weighted sectors of a subgroup of 32 of the 192 operations of the cell (`PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto`, the second route above; SCF 8.7 s, 1.53 s of it in the exchange, and 1.7 GiB), against 23.4 s (SCF 20.6 s, 67,008 pair solves, 1.2 GiB) with `off` (the 32 real sectors of the abelian group of the cell with the half-cell translations, the route of the log of 24 November 2026: 25.0 s there), with the same total energy to the printed digits and the same 6 outer iterations (side by side on one node, A100, 28 November 2026; in the runs of 20 November 2026 the abelian sectors took SCF 20.1 s against 34.6 s and 8.2 GiB on the full grid with `PARSEC_GAMMA_HYBRID_SECTORS=off` on the same node, the same energy to the printed digits), and PBE 4.8 s in the same 10 weighted sectors (README of the accelerated driver, "Translations by half the cell"; in the runs of 20 November 2026 4.9 s against 8.0 s and 4.1 GiB on the full grid (`PARSEC_PERIODIC_SYMMETRY=off`, the route of the log of 8 November 2026: 8.6 s, 4.3 GiB) on the same node, with the same energy to 1e-8 Ry (the 15.0 s of the log of 19 November 2026 included the compilation of the CUDA kernels of the sectors)). On the 2x2x2 mesh (64^3 points) PBE0 runs its PBE start and its Fock loop on the wedge of 4 points (`PARSEC_HYBRID_KPOINT_WEDGE=on`; since 19 November 2026 the last inner loop keeps the sectors, `PARSEC_KPOINT_SECTOR_LEVELS`): 2.9 million pair solves, 114 s on four GPUs, 42 s of it in the exchange, 15.0 GiB per GPU (122 s under `auto` with its PBE start on all 8 points, above; the log of 19 November 2026 solved all 8 points throughout: 4.8 million pair solves, 375 s, 76 s in the exchange, 25.7 GiB; the same total energy to the printed digits); PBE solves its irreducible wedge of 4 points (Gamma, X, M and R, the density symmetrized), each split into the sectors of its little group (64 tasks; since 22 November 2026 the 32 of them that are images P_g u of solved sectors under operations of the little group are not solved, `PARSEC_KPOINT_SECTOR_CLASSES`), in 9.8 s (9.0 s in the log of 24 November 2026, 13.7 s in that of 22 November 2026; 23 s in the log of 21 November 2026, which solved all 64). The sectors of PBE and of the PBE start of PBE0 are solved by one worker process per GPU (`PARSEC_KPOINT_SECTOR_PROCESSES=auto`, since 24 November 2026; the `Workers` line of the header and the `Sector worker processes` line of the timings say so), so that their many small solves do not wait for one another in one Python process: against the threads of one process (`off`) on the same node PBE 9.4 against 13.6 s, PBE0 113.8 against 120.1 s, the same energies to the printed digits, at 1.1 against 0.7 GiB on the fullest GPU for PBE (the CUDA contexts of the worker processes) and 15.0 against 14.8 GiB for PBE0 (A100, 24 November 2026). With the former mesh of this input (`PARSEC_MP_UNSHIFTED_MESH=port`, points at +-1/4) the code of 8 November 2026 took 168 s for PBE0 (4 time-reversal pairs, 2.4 million pair solves) and 129 s for PBE (all 8 points, without sectors). The same `Grid_Spacing` gives 68 points per side on the Gamma-point route and 64 on the k-point route.
+periodic_hybrid_run.py`). The exchange builds take 4 % (h-BN with the periodic kernel) to 18 % (Si 4x4x4 PBE0; 24 % for HF) of the SCF, and 28 % and 38 % for Si64 at the Gamma point and on the 2x2x2 mesh; the rest is mostly the eigensolver of the k-points. The logs of 24 November 2026 were made on a node that other jobs shared: their code takes 23.3 s for MgO PBE (51.4 s in its log), 10.2 s for C PBE (17.2 s) and 183.8 s for h-BN PBE0 (228.0 s) on an A100 node of its own with this protocol, with the same totals (28 November 2026), the code of these logs 21.8, 10.1 and 164.0 s. The Rayleigh-Ritz step of the filtered block in the eigensolver of the k-points (`PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all`, the first route above) gives the totals and the iterations of the former route (`block`) to the printed digits; side by side on one node h-BN PBE takes 76.0 against 82.8 s and PBE0 162.2 against 181.2 s with `block`, MgO PBE 21.7 against 22.4 s and PBE0 20.8 against 21.5 s, C PBE0 11.7 against 12.2 s, Si 4x4x4 PBE 16.5 against 17.0 s, PBE0 30.0 against 30.5 s and HF 38.9 against 38.4 s, Si 2x2x2 PBE0 6.2 s with both (A100, 28 November 2026; the kernels of the new step are compiled ahead, `PARSEC_CUPY_COMPILE_AHEAD`, so that the first SCF iteration takes no longer than with `block`). The projectors filtered to the grid (`PARSEC_LOCAL_FILTER=all`, the default since 23 November 2026) reach 1.5 times as far as those of the files, 3.4 times the points, which makes an application of a Bloch Hamiltonian dearer on these fine grids, by little: against the same inputs with `PARSEC_LOCAL_FILTER=off` side by side on one node (A100, 28 November 2026; the same SCF and Fock iterations but one more SCF iteration for MgO PBE) C PBE takes 9.8 against 9.1 s, C PBE0 11.7 against 11.0 s, MgO PBE 21.7 against 19.1 s, Si 4x4x4 PBE 16.5 against 16.5 s and PBE0 30.0 against 28.2 s, h-BN PBE 76.0 against 73.0 s (the comparison of 24 November 2026, C PBE 17.2 against 10.6 s, was made on the shared node). Against the code of 21 November 2026 (the two trees side by side on one allocation, both with the tables of the files) the k-point inputs took the same eigensolver steps in less time: Si 4x4x4 PBE 30.9 -> 17.9 s, PBE0 50.4 -> 33.1 s, h-BN PBE 220.4 -> 87.4 s. The sparse products of the Bloch Hamiltonians on the device in a fixed order (`PARSEC_ORDERED_SUMS=auto`) are faster (Si 4x4x4 PBE with the tables of the files: the Chebyshev filter of the same 37,200 operator applications 8.9 s, against 19.7 s with `off`, which takes 30.2 s in all), and the preparation of the h-BN slab takes 6 s (38 s with `PARSEC_CONFINED_SETUP=readable`, 48 s before). The two O2 hybrids run the Fock loop on the host (the third route above): 1,219 to 1,279 s, against 14 s for the PBE input of the same cell on the GPU. Si64: at the Gamma point (68^3 points, 128 occupied states, 49,030 pair solves) PBE0 takes 12.0 s on one GPU in the 10 weighted sectors of a subgroup of 32 of the 192 operations of the cell (`PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto`, the second route above; SCF 9.3 s, 2.63 s of it in the exchange, and 1.7 GiB), against 23.4 s (SCF 20.6 s, 67,008 pair solves, 1.2 GiB) with `off` (the 32 real sectors of the abelian group of the cell with the half-cell translations, the route of the log of 24 November 2026: 25.0 s there), with the same total energy to the printed digits and the same 6 outer iterations (side by side on one node, A100, 28 November 2026; in the runs of 20 November 2026 the abelian sectors took SCF 20.1 s against 34.6 s and 8.2 GiB on the full grid with `PARSEC_GAMMA_HYBRID_SECTORS=off` on the same node, the same energy to the printed digits), and PBE 7.4 s in the same 10 weighted sectors (4.8 s in the log of 24 November 2026, whose SCF took 2.2 s against 3.9 s here, with the same energy to the printed digits; README of the accelerated driver, "Translations by half the cell"; in the runs of 20 November 2026 4.9 s against 8.0 s and 4.1 GiB on the full grid (`PARSEC_PERIODIC_SYMMETRY=off`, the route of the log of 8 November 2026: 8.6 s, 4.3 GiB) on the same node, with the same energy to 1e-8 Ry (the 15.0 s of the log of 19 November 2026 included the compilation of the CUDA kernels of the sectors)). On the 2x2x2 mesh (64^3 points) PBE0 runs its PBE start and its Fock loop on the wedge of 4 points (`PARSEC_HYBRID_KPOINT_WEDGE=on`; since 19 November 2026 the last inner loop keeps the sectors, `PARSEC_KPOINT_SECTOR_LEVELS`): 2.84 million pair solves (the q of a build summed over the extended irreducible zones of the little groups of the k-points where its orbitals and tolerance allow, `PARSEC_HYBRID_LITTLE_GROUPS`; the log of 28 November 2026, before that route, solved 2.92 million), 113 s on four GPUs, 43 s of it in the exchange, 15.5 GiB per GPU (122 s under `auto` with its PBE start on all 8 points, above; the log of 19 November 2026 solved all 8 points throughout: 4.8 million pair solves, 375 s, 76 s in the exchange, 25.7 GiB; the same total energy to the printed digits); PBE solves its irreducible wedge of 4 points (Gamma, X, M and R, the density symmetrized), each split into the sectors of its little group (64 tasks; since 22 November 2026 the 32 of them that are images P_g u of solved sectors under operations of the little group are not solved, `PARSEC_KPOINT_SECTOR_CLASSES`), in 9.8 s (9.0 s in the log of 24 November 2026, 13.7 s in that of 22 November 2026; 23 s in the log of 21 November 2026, which solved all 64). The sectors of PBE and of the PBE start of PBE0 are solved by one worker process per GPU (`PARSEC_KPOINT_SECTOR_PROCESSES=auto`, since 24 November 2026; the `Workers` line of the header and the `Sector worker processes` line of the timings say so), so that their many small solves do not wait for one another in one Python process: against the threads of one process (`off`) on the same node PBE 9.4 against 13.6 s, PBE0 113.8 against 120.1 s, the same energies to the printed digits, at 1.1 against 0.7 GiB on the fullest GPU for PBE (the CUDA contexts of the worker processes) and 15.0 against 14.8 GiB for PBE0 (A100, 24 November 2026). With the former mesh of this input (`PARSEC_MP_UNSHIFTED_MESH=port`, points at +-1/4) the code of 8 November 2026 took 168 s for PBE0 (4 time-reversal pairs, 2.4 million pair solves) and 129 s for PBE (all 8 points, without sectors). The same `Grid_Spacing` gives 68 points per side on the Gamma-point route and 64 on the k-point route.

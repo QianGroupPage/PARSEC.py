@@ -25,9 +25,10 @@ python src\parsec_python\main.py examples\h2_canonical_nodg\parsec.in --no-archi
 
 The calculation writes a PARSEC-style text report to `parsec.out` in
 this directory. The retained `parsec_python.out` is this command with
-`--log parsec_python.out`, run with the code of 24 November 2026 on one
-NVIDIA A100 (no symmetry cache, after one throwaway warm-up run on the GPU;
-paths shortened to repository paths). H2 on the z axis has the
+`--log parsec_python.out`, run with the code of 4 December 2026 on one
+NVIDIA A100 (no symmetry cache, after one throwaway warm-up run on the GPU,
+four runs side by side on the node; paths shortened to repository paths).
+H2 on the z axis has the
 point group D4h on the grid (16 signed permutations); since 18 November 2026
 (`PARSEC_ORBITAL_GROUP_MAX_COST=0.75`) the orbitals use the six weighted
 one-dimensional sectors of a subgroup of order 8 (weights 1, 1, 2, 1, 1, 2),
@@ -49,20 +50,20 @@ grid before it is sampled (`PARSEC_LOCAL_FILTER`; the atom data of the log
 says so and notes that the grid is coarse for this table, whose filtered
 form departs from the file's by 9.8 Ry inside 0.15 bohr). Sampled as the
 file gives it, the table aliases strongly: the same command under
-`PARSEC_LOCAL_FILTER=off` gives -2.13713415 Ry in 17 iterations (the result
-of the code of 23 November, occupied eigenvalue -0.7196461204 Ry), 0.105 Ry
-higher. The filtered energy is the nearer one to the limit of fine grids
+`PARSEC_LOCAL_FILTER=off` gives -2.13713415 Ry in 17 iterations (occupied
+eigenvalue -0.7196461213 Ry), 0.105 Ry higher. The filtered energy is the
+nearer one to the limit of fine grids
 (the same input on one A100 with smaller `Grid_Spacing`):
 
 | `Grid_Spacing` [ang] | 0.20 | 0.15 | 0.10 | 0.05 |
 |---|---:|---:|---:|---:|
-| Filtered (default) [Ry] | -2.24251534 | -2.26853263 | -2.27239350 | -2.27508500 |
-| File's table (`PARSEC_LOCAL_FILTER=off`) [Ry] | -2.13713415 | -2.20831581 | -2.23707460 | (-2.2776 after the 50 steps of the input, not converged) |
+| Filtered (default) [Ry] | -2.24251534 | -2.26853263 | -2.27239350 | -2.27573454 |
+| File's table (`PARSEC_LOCAL_FILTER=off`) [Ry] | -2.13713415 | -2.20831581 | -2.23707460 | -2.27766370 |
 
 The file's table approaches the limit erratically (-2.23365698 Ry at 0.075
 ang, above its value at 0.10 ang); the filtered one falls monotonically. On
 the grid of this input the filtered energy lies 0.033 Ry above the filtered
-value at 0.05 ang, the file's 0.138 Ry.
+value at 0.05 ang, the file's 0.141 Ry.
 
 The input gives no `Cubic_Spline` line, so the H table is interpolated by
 cubic splines, the default since 22 November 2026 (the log says so in its
@@ -71,7 +72,7 @@ correlation takes the coefficients that make it continuous at `r_s = 1`
 (`PARSEC_CA_CONTINUITY`). On this dense 863-point table without projectors
 those two make little difference: with `PARSEC_FORTRAN_NUMERICS=on` (PARSEC
 1.5's numerics, its unfiltered linear tables and CA coefficients among them;
-code of 24 November 2026, the same digits as on 23 November) the run gives
+code of 4 December 2026, the digits of 23 and 24 November) the run gives
 -2.13713415 Ry in 17 iterations, the occupied eigenvalue -0.7196461994 Ry,
 the plain SRE 0.0031773149 and the charge-weighted SRE 0.0000777048.
 

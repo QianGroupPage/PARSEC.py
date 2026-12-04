@@ -3,7 +3,7 @@
 Both calculations use the same geometry, grid, order-12 finite differences,
 CA/PZ LDA functional, 20 states, order-one double grid, and canonical PARSEC
 C/H pseudopotentials. The Python values come from `parsec_python.out`, run
-with the code of 24 November 2026 on one NVIDIA A100. The input gives no
+with the code of 4 December 2026 on one NVIDIA A100. The input gives no
 `Cubic_Spline` line, so Python interpolates both tables by cubic splines,
 its default since 22 November 2026, where PARSEC 1.5 interpolates
 linearly; since 23 November 2026 it also normalizes the projectors by the
@@ -13,8 +13,9 @@ projectors to the grid, where PARSEC 1.5 samples the tables as they are
 (`README.md`). The columns "linear tables" are the same command with
 `PARSEC_FORTRAN_NUMERICS=on` (PARSEC 1.5's numerics; on 22 November
 `PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` gave these numbers,
-and the code of 23 and of 24 November gives every one of them again under
-`PARSEC_FORTRAN_NUMERICS=on`, the tightly converged HOMO below included).
+and the code of 23 and of 24 November and that of 4 December gives every one of
+them again under `PARSEC_FORTRAN_NUMERICS=on`, the tightly converged HOMO below
+included).
 
 ## Final energies
 
@@ -72,15 +73,15 @@ between `-8.3e-4` and `+8.3e-4 Ry` from PARSEC's.
 | SCF iterations | 10 | 17 |
 | Final plain SRE | 0.0065219178 | 0.0026821908 |
 | Final charge-weighted SRE | 0.0001029167 | 0.0001465128 |
-| Diagonalization time | 0.89 s | 4.89 s |
+| Diagonalization time | 0.79 s | 4.89 s |
 | Hartree time | 0.07 s | 5.29 s |
-| SCF time | 1.12 s | 9.92 s |
-| Program wall time | 2.32 s | 10.63 s |
+| SCF time | 0.99 s | 9.92 s |
+| Program wall time | 2.69 s | 10.63 s |
 
 The timing comparison is not like-for-like. Python ran as one process on an
 A100 GPU (after one throwaway warm-up run on it, three other runs on the
 node) and solved the eight `D_2h` representations there; its program
-time includes about 1.2 s of set-up before the SCF. PARSEC used eight
+time includes about 1.7 s of set-up before the SCF. PARSEC used eight
 MPI ranks on the CPU, separated the same eight representations, and worked
 with a 33,512-point reduced domain. PARSEC also reports forces and MPI
 statistics that the current Python single-point path does not calculate.

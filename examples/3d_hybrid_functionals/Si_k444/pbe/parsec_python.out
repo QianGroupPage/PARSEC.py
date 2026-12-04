@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 28-Nov-2026 18:23:12 -0800
+ starting run on 04-Dec-2026 13:59:01 -0800
  input file: examples/3d_hybrid_functionals/Si_k444/pbe/parsec.in
  Routines: Fortran-derived, chosen automatically: Pseudopotential_Format: fhipp
 
@@ -41,6 +41,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      4
  Polynomial degree for Chebyshev filtering is     15
@@ -57,11 +58,13 @@
  Initial Jacobian:  0.300  Mixing memory is  4
  Mixing restarted after           20 iterations
  Anderson safeguard disabled (strict PARSEC path)
+ Mixing of the bulk cell by its class: Kerker's filter at the cell's own Thomas-Fermi wavevector where its state screens as a metal (checked during the SCF), none otherwise
 
  Correlation data:
  -----------------
  Exchange-Correlation functional is pbe
  GGA, Perdew-Burke-Ernzerhof parametrization
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -217,22 +220,22 @@ Abelian subgroup contains only the Identity operation
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.010749
- Grid-domain construction      :     0.001981
- Finite-difference construction:     0.096633
- Local ionic potential setup   :     0.063506
- Nonlocal ionic projector setup:     0.020044
- Initial valence-density setup :     0.002935
- Core-density setup            :     0.000057
- Ion-ion energy setup           :     0.002736
- Preparation wall time          :     0.224788
+ Pseudopotential loading       :     0.028800
+ Grid-domain construction      :     0.002299
+ Finite-difference construction:     0.163551
+ Local ionic potential setup   :     0.064781
+ Nonlocal ionic projector setup:     0.020798
+ Initial valence-density setup :     0.002975
+ Core-density setup            :     0.000063
+ Ion-ion energy setup           :     0.002799
+ Preparation wall time          :     0.320969
  --------------------------------------------------
 
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  SCF iter #   1
 
- Diagonalization time [sec] :      10.04,      tdiag_sum =       10.04
- Iteration time [sec]       :      10.07
+ Diagonalization time [sec] :      10.22,      tdiag_sum =       10.22
+ Iteration time [sec]       :      10.26
 
  Eigensolver residual max [Ry] :   1.6005e-06
 
@@ -267,10 +270,12 @@ Abelian subgroup contains only the Identity operation
 
   0-  1    SRE of pot. & charge weighted pot =   0.6409774651   0.0430675133
 
+ NOTE: mixing of the bulk cell by its class (PARSEC_BULK_METAL_PRECONDITIONER=auto), check at iteration 1: 0 / 5.938 states/Ry per cell at the Fermi level (kT / material width), Thomas-Fermi wavevector 0/bohr, smallest wavevector of the cell 1.06/bohr, plain step at it 0.3 (stable, <= 2): no filter
+
  SCF iter #   2
 
- Diagonalization time [sec] :       0.78,      tdiag_sum =       10.82
- Iteration time [sec]       :       0.81
+ Diagonalization time [sec] :       0.83,      tdiag_sum =       11.05
+ Iteration time [sec]       :       0.86
 
  Eigensolver residual max [Ry] :   7.1619e-03
 
@@ -308,8 +313,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.83,      tdiag_sum =       11.65
- Iteration time [sec]       :       0.86
+ Diagonalization time [sec] :       0.92,      tdiag_sum =       11.97
+ Iteration time [sec]       :       0.97
 
  Eigensolver residual max [Ry] :   9.1386e-03
 
@@ -330,7 +335,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   8.6843E-02   2.9877E-03
 
- Hartree potential time [sec]:       0.00
+ Hartree potential time [sec]:       0.03
 
    Eigenvalue Energy             =           5.98617381 [Ry]
    Hartree Energy                =           1.11691601 [Ry]
@@ -347,8 +352,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.79,      tdiag_sum =       12.44
- Iteration time [sec]       :       0.82
+ Diagonalization time [sec] :       0.86,      tdiag_sum =       12.83
+ Iteration time [sec]       :       0.90
 
  Eigensolver residual max [Ry] :   7.3373e-03
 
@@ -386,8 +391,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.80,      tdiag_sum =       13.24
- Iteration time [sec]       :       0.83
+ Diagonalization time [sec] :       0.83,      tdiag_sum =       13.66
+ Iteration time [sec]       :       0.86
 
  Eigensolver residual max [Ry] :   5.5508e-03
 
@@ -408,7 +413,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   8.6872E-02   2.9717E-03
 
- Hartree potential time [sec]:       0.00
+ Hartree potential time [sec]:       0.01
 
    Eigenvalue Energy             =           5.97880033 [Ry]
    Hartree Energy                =           1.11772409 [Ry]
@@ -425,8 +430,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.80,      tdiag_sum =       14.04
- Iteration time [sec]       :       0.83
+ Diagonalization time [sec] :       0.82,      tdiag_sum =       14.48
+ Iteration time [sec]       :       0.87
 
  Eigensolver residual max [Ry] :   4.1469e-03
 
@@ -464,8 +469,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.91,      tdiag_sum =       14.95
- Iteration time [sec]       :       0.94
+ Diagonalization time [sec] :       0.83,      tdiag_sum =       15.30
+ Iteration time [sec]       :       0.86
 
  Eigensolver residual max [Ry] :   2.7623e-03
 
@@ -503,8 +508,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.82,      tdiag_sum =       15.77
- Iteration time [sec]       :       0.85
+ Diagonalization time [sec] :       0.80,      tdiag_sum =       16.10
+ Iteration time [sec]       :       0.83
 
  Eigensolver residual max [Ry] :   1.4697e-03
 
@@ -542,8 +547,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.75,      tdiag_sum =       16.51
- Iteration time [sec]       :       0.78
+ Diagonalization time [sec] :       0.81,      tdiag_sum =       16.91
+ Iteration time [sec]       :       0.84
 
  Eigensolver residual max [Ry] :   6.2137e-04
 
@@ -581,8 +586,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.72,      tdiag_sum =       17.23
- Iteration time [sec]       :       0.75
+ Diagonalization time [sec] :       0.74,      tdiag_sum =       17.65
+ Iteration time [sec]       :       0.77
 
  Eigensolver residual max [Ry] :   2.6413e-04
 
@@ -620,47 +625,47 @@ Abelian subgroup contains only the Identity operation
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      17.69,    tdiag_sum =       17.23
-Time spent on Hartree potential [sec] :        0.04
+Time for self-consistent field [sec] :      18.11,    tdiag_sum =       17.65
+Time spent on Hartree potential [sec] :        0.06
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.096633
- V_ion diagonal/local         :     0.063506
- V_ion nonlocal projectors    :     0.020044
- Initial V_xc (PBE)             :     0.006405
- Component subtotal             :     0.186588
+ Finite-difference (-nabla^2) :     0.163551
+ V_ion diagonal/local         :     0.064781
+ V_ion nonlocal projectors    :     0.020798
+ Initial V_xc (PBE)             :     0.005083
+ Component subtotal             :     0.254213
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.004656
- Initial exchange-correlation   :     0.006405
+ Initial Hartree potential      :     0.003747
+ Initial exchange-correlation   :     0.005083
  Hamiltonian binding subtotal  :     0.000000
- Diagonalization subtotal       :    17.233456
- Occupation/density subtotal   :     0.220741
- Hartree potential subtotal     :     0.039395
- Exchange-correlation subtotal  :     0.044832
- Mixing/energy subtotal         :     0.006147
- SCF wall time                   :    17.611888
+ Diagonalization subtotal       :    17.647199
+ Occupation/density subtotal   :     0.251671
+ Hartree potential subtotal     :     0.063108
+ Exchange-correlation subtotal  :     0.047640
+ Mixing/energy subtotal         :     0.006298
+ SCF wall time                   :    18.032243
  --------------------------------------------------
 
  K-point solver detail
  --------------------------------------------------
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  Workers                        :            1
- Solver and worker start-up     :     0.008956
+ Solver and worker start-up     :     0.001828
  Summed over the workers [worker-sec]
-   Bloch Hamiltonian (projectors) :     1.487210
-   Operator upload              :     0.749646
-   Eigensolver                  :    14.987284
-   Density of the k-points      :     0.206354
+   Bloch Hamiltonian (projectors) :     1.402026
+   Operator upload              :     0.781928
+   Eigensolver                  :    15.453432
+   Density of the k-points      :     0.226905
  Device eigensolver [worker-sec]
-   Lanczos bounds               :     2.353678
-   Chebyshev filter             :     8.477320
-   Orthonormalization           :     0.159613
-   Rayleigh-Ritz                :     3.168166
-   Residuals                    :     0.411401
+   Lanczos bounds               :     2.524061
+   Chebyshev filter             :     8.665019
+   Orthonormalization           :     0.255949
+   Rayleigh-Ritz                :     3.157748
+   Residuals                    :     0.428527
  Eigensolver counters
    First solves                 :           64
    Subspace steps               :          576
@@ -1383,5 +1388,5 @@ are not calculated by this Python single-point implementation.
  =================================================================
  parsec.dat: examples/3d_hybrid_functionals/Si_k444/pbe/parsec.dat (potential and density of 1 spin channel(s) on 21952 points, 256 wavefunction(s))
  eigen.dat: examples/3d_hybrid_functionals/Si_k444/pbe/eigen.dat
- Total Python wall time [sec] :       18.06
+ Total Python wall time [sec] :       18.51
 Text log: examples/3d_hybrid_functionals/Si_k444/pbe/parsec.out

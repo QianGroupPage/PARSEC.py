@@ -19,7 +19,7 @@ not involved -- run from a directory containing only `parsec_fortran.in`
 renamed to `parsec.in` plus the two POTRE files.)
 
 PARSEC.py values from `src/parsec_python/reference_main.py parsec.in`, code
-of 24 November 2026 on the CPU of an A100 node. The input gives no
+of 4 December 2026 on the CPU of an A100 node. The input gives no
 `Cubic_Spline` lines, so PARSEC.py interpolates both tables by cubic splines,
 its default since 22 November 2026, where Fortran PARSEC interpolates
 linearly; since 23 November 2026 it normalizes the Kleinman-Bylander
@@ -29,8 +29,8 @@ November 2026 it Fourier-filters the local potentials and the scalar
 projectors to the grid before they are sampled (`PARSEC_LOCAL_FILTER`; the
 spin-orbit projectors as the file gives them). With
 `PARSEC_FORTRAN_NUMERICS=on` (PARSEC 1.5's numerics: linear unfiltered
-tables, its Kleinman-Bylander quadrature and CA coefficients; code of 24
-November 2026, the same numbers as on 23 November and as
+tables, its Kleinman-Bylander quadrature and CA coefficients; code of 4
+December 2026, the numbers of 23 and 24 November and the ones
 `PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` gave on 22
 November) the run compares as follows. Converged
 scalar-relativistic (pre-SOC) spin-polarized total energy: Fortran

@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 28-Nov-2026 16:04:45 -0800
+ starting run on 04-Dec-2026 13:56:27 -0800
  input file: examples/3d_hybrid_functionals/O2_box/hse06/parsec.in
  Routines: Fortran-derived, chosen automatically: Pseudopotential_Format: fhipp
 
@@ -41,6 +41,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      5
  Polynomial degree for Chebyshev filtering is     15
@@ -67,6 +68,7 @@
    stop at an estimated exchange error below 1.00E-08 Ry or after 100 outer iterations, 32 pair densities per Poisson batch, pair solver FFT with the exchange kernel of the cell
    inner criterion adaptive, mixer history restart, outer mixing diis
  Pseudopotentials: files of PBE
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -186,21 +188,21 @@ WARNING: This input runs on the Fortran-derived routines (as with Use_Fortran_Ro
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.010900
- Grid-domain construction      :     0.014451
- Finite-difference construction:     0.081681
- Local ionic potential setup   :     0.053925
- Nonlocal ionic projector setup:     0.043899
- Initial valence-density setup :     0.012987
- Core-density setup            :     0.001660
- Ion-ion energy setup           :     0.005962
- Preparation wall time          :     0.255177
+ Pseudopotential loading       :     0.011184
+ Grid-domain construction      :     0.015298
+ Finite-difference construction:     0.111433
+ Local ionic potential setup   :     0.094441
+ Nonlocal ionic projector setup:     0.046054
+ Initial valence-density setup :     0.010803
+ Core-density setup            :     0.001439
+ Ion-ion energy setup           :     0.004082
+ Preparation wall time          :     0.326557
  --------------------------------------------------
 
  SCF iter #   1
 
- Diagonalization time [sec] :      86.84,      tdiag_sum =       86.84
- Iteration time [sec]       :      87.15
+ Diagonalization time [sec] :      85.62,      tdiag_sum =       85.62
+ Iteration time [sec]       :      85.93
 
  Eigensolver residual max [Ry] :   4.1699e-02
 
@@ -259,8 +261,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       8.64,      tdiag_sum =       95.48
- Iteration time [sec]       :       8.98
+ Diagonalization time [sec] :       8.18,      tdiag_sum =       93.80
+ Iteration time [sec]       :       8.51
 
  Eigensolver residual max [Ry] :   5.2625e-02
 
@@ -320,8 +322,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       8.19,      tdiag_sum =      103.67
- Iteration time [sec]       :       8.52
+ Diagonalization time [sec] :       8.22,      tdiag_sum =      102.02
+ Iteration time [sec]       :       8.54
 
  Eigensolver residual max [Ry] :   5.5454e-02
 
@@ -381,8 +383,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       8.11,      tdiag_sum =      111.78
- Iteration time [sec]       :       8.46
+ Diagonalization time [sec] :       8.22,      tdiag_sum =      110.24
+ Iteration time [sec]       :       8.55
 
  Eigensolver residual max [Ry] :   3.8690e-02
 
@@ -442,8 +444,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       8.25,      tdiag_sum =      120.04
- Iteration time [sec]       :       8.60
+ Diagonalization time [sec] :       8.24,      tdiag_sum =      118.48
+ Iteration time [sec]       :       8.59
 
  Eigensolver residual max [Ry] :   3.1234e-02
 
@@ -503,8 +505,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       8.44,      tdiag_sum =      128.47
- Iteration time [sec]       :       8.79
+ Diagonalization time [sec] :       8.25,      tdiag_sum =      126.73
+ Iteration time [sec]       :       8.58
 
  Eigensolver residual max [Ry] :   2.9447e-02
 
@@ -564,8 +566,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       8.27,      tdiag_sum =      136.75
- Iteration time [sec]       :       8.60
+ Diagonalization time [sec] :       8.15,      tdiag_sum =      134.88
+ Iteration time [sec]       :       8.47
 
  Eigensolver residual max [Ry] :   2.7328e-02
 
@@ -625,8 +627,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   8
 
- Diagonalization time [sec] :       8.15,      tdiag_sum =      144.90
- Iteration time [sec]       :       8.47
+ Diagonalization time [sec] :       8.21,      tdiag_sum =      143.09
+ Iteration time [sec]       :       8.54
 
  Eigensolver residual max [Ry] :   2.5524e-02
 
@@ -686,8 +688,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   9
 
- Diagonalization time [sec] :       8.17,      tdiag_sum =      153.07
- Iteration time [sec]       :       8.50
+ Diagonalization time [sec] :       8.22,      tdiag_sum =      151.32
+ Iteration time [sec]       :       8.53
 
  Eigensolver residual max [Ry] :   2.3658e-02
 
@@ -747,8 +749,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  10
 
- Diagonalization time [sec] :       8.19,      tdiag_sum =      161.27
- Iteration time [sec]       :       8.52
+ Diagonalization time [sec] :       8.17,      tdiag_sum =      159.48
+ Iteration time [sec]       :       8.48
 
  Eigensolver residual max [Ry] :   2.2865e-02
 
@@ -808,8 +810,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  11
 
- Diagonalization time [sec] :       8.31,      tdiag_sum =      169.58
- Iteration time [sec]       :       8.64
+ Diagonalization time [sec] :       8.24,      tdiag_sum =      167.72
+ Iteration time [sec]       :       8.56
 
  Eigensolver residual max [Ry] :   2.2047e-02
 
@@ -869,8 +871,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  12
 
- Diagonalization time [sec] :       8.11,      tdiag_sum =      177.69
- Iteration time [sec]       :       8.43
+ Diagonalization time [sec] :       8.18,      tdiag_sum =      175.91
+ Iteration time [sec]       :       8.52
 
  Eigensolver residual max [Ry] :   2.1795e-02
 
@@ -930,8 +932,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  13
 
- Diagonalization time [sec] :       8.11,      tdiag_sum =      185.79
- Iteration time [sec]       :       8.44
+ Diagonalization time [sec] :       8.25,      tdiag_sum =      184.16
+ Iteration time [sec]       :       8.58
 
  Eigensolver residual max [Ry] :   2.1481e-02
 
@@ -991,8 +993,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  14
 
- Diagonalization time [sec] :       8.16,      tdiag_sum =      193.95
- Iteration time [sec]       :       8.48
+ Diagonalization time [sec] :       8.31,      tdiag_sum =      192.47
+ Iteration time [sec]       :       8.65
 
  Eigensolver residual max [Ry] :   2.0844e-02
 
@@ -1052,8 +1054,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  15
 
- Diagonalization time [sec] :       8.17,      tdiag_sum =      202.12
- Iteration time [sec]       :       8.49
+ Diagonalization time [sec] :       8.25,      tdiag_sum =      200.72
+ Iteration time [sec]       :       8.59
 
  Eigensolver residual max [Ry] :   1.9919e-02
 
@@ -1113,8 +1115,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  16
 
- Diagonalization time [sec] :       8.19,      tdiag_sum =      210.31
- Iteration time [sec]       :       8.52
+ Diagonalization time [sec] :       8.15,      tdiag_sum =      208.87
+ Iteration time [sec]       :       8.48
 
  Eigensolver residual max [Ry] :   1.8824e-02
 
@@ -1174,8 +1176,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  17
 
- Diagonalization time [sec] :       8.58,      tdiag_sum =      218.89
- Iteration time [sec]       :       8.91
+ Diagonalization time [sec] :       8.29,      tdiag_sum =      217.17
+ Iteration time [sec]       :       8.62
 
  Eigensolver residual max [Ry] :   1.7643e-02
 
@@ -1235,8 +1237,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  18
 
- Diagonalization time [sec] :       8.13,      tdiag_sum =      227.02
- Iteration time [sec]       :       8.45
+ Diagonalization time [sec] :       8.20,      tdiag_sum =      225.37
+ Iteration time [sec]       :       8.53
 
  Eigensolver residual max [Ry] :   1.6457e-02
 
@@ -1296,8 +1298,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  19
 
- Diagonalization time [sec] :       7.68,      tdiag_sum =      234.70
- Iteration time [sec]       :       7.98
+ Diagonalization time [sec] :       7.80,      tdiag_sum =      233.17
+ Iteration time [sec]       :       8.12
 
  Eigensolver residual max [Ry] :   1.5431e-02
 
@@ -1357,8 +1359,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  20
 
- Diagonalization time [sec] :       7.29,      tdiag_sum =      241.99
- Iteration time [sec]       :       7.62
+ Diagonalization time [sec] :       7.26,      tdiag_sum =      240.43
+ Iteration time [sec]       :       7.59
 
  Eigensolver residual max [Ry] :   1.4613e-02
 
@@ -1418,8 +1420,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  21
 
- Diagonalization time [sec] :       7.08,      tdiag_sum =      249.06
- Iteration time [sec]       :       7.41
+ Diagonalization time [sec] :       6.74,      tdiag_sum =      247.17
+ Iteration time [sec]       :       7.05
 
  Eigensolver residual max [Ry] :   1.3993e-02
 
@@ -1479,8 +1481,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  22
 
- Diagonalization time [sec] :       6.51,      tdiag_sum =      255.58
- Iteration time [sec]       :       6.81
+ Diagonalization time [sec] :       6.29,      tdiag_sum =      253.46
+ Iteration time [sec]       :       6.59
 
  Eigensolver residual max [Ry] :   1.3523e-02
 
@@ -1540,8 +1542,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  23
 
- Diagonalization time [sec] :       5.84,      tdiag_sum =      261.41
- Iteration time [sec]       :       6.14
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      259.26
+ Iteration time [sec]       :       6.12
 
  Eigensolver residual max [Ry] :   1.3172e-02
 
@@ -1601,8 +1603,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  24
 
- Diagonalization time [sec] :       5.82,      tdiag_sum =      267.23
- Iteration time [sec]       :       6.15
+ Diagonalization time [sec] :       5.81,      tdiag_sum =      265.07
+ Iteration time [sec]       :       6.16
 
  Eigensolver residual max [Ry] :   1.2828e-02
 
@@ -1662,8 +1664,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  25
 
- Diagonalization time [sec] :       5.87,      tdiag_sum =      273.10
- Iteration time [sec]       :       6.20
+ Diagonalization time [sec] :       5.86,      tdiag_sum =      270.93
+ Iteration time [sec]       :       6.21
 
  Eigensolver residual max [Ry] :   1.2490e-02
 
@@ -1723,8 +1725,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  26
 
- Diagonalization time [sec] :       5.96,      tdiag_sum =      279.06
- Iteration time [sec]       :       6.29
+ Diagonalization time [sec] :       5.85,      tdiag_sum =      276.78
+ Iteration time [sec]       :       6.17
 
  Eigensolver residual max [Ry] :   1.2158e-02
 
@@ -1784,8 +1786,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  27
 
- Diagonalization time [sec] :       5.92,      tdiag_sum =      284.98
- Iteration time [sec]       :       6.24
+ Diagonalization time [sec] :       5.88,      tdiag_sum =      282.66
+ Iteration time [sec]       :       6.20
 
  Eigensolver residual max [Ry] :   1.1833e-02
 
@@ -1845,8 +1847,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  28
 
- Diagonalization time [sec] :       5.90,      tdiag_sum =      290.89
- Iteration time [sec]       :       6.22
+ Diagonalization time [sec] :       5.86,      tdiag_sum =      288.52
+ Iteration time [sec]       :       6.18
 
  Eigensolver residual max [Ry] :   1.1516e-02
 
@@ -1906,8 +1908,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  29
 
- Diagonalization time [sec] :       5.93,      tdiag_sum =      296.82
- Iteration time [sec]       :       6.25
+ Diagonalization time [sec] :       5.85,      tdiag_sum =      294.37
+ Iteration time [sec]       :       6.17
 
  Eigensolver residual max [Ry] :   1.1204e-02
 
@@ -1967,8 +1969,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  30
 
- Diagonalization time [sec] :       5.91,      tdiag_sum =      302.73
- Iteration time [sec]       :       6.21
+ Diagonalization time [sec] :       5.84,      tdiag_sum =      300.21
+ Iteration time [sec]       :       6.19
 
  Eigensolver residual max [Ry] :   1.0901e-02
 
@@ -2028,8 +2030,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  31
 
- Diagonalization time [sec] :       5.84,      tdiag_sum =      308.58
- Iteration time [sec]       :       6.16
+ Diagonalization time [sec] :       5.84,      tdiag_sum =      306.04
+ Iteration time [sec]       :       6.17
 
  Eigensolver residual max [Ry] :   1.0605e-02
 
@@ -2089,8 +2091,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  32
 
- Diagonalization time [sec] :       5.86,      tdiag_sum =      314.44
- Iteration time [sec]       :       6.19
+ Diagonalization time [sec] :       5.79,      tdiag_sum =      311.83
+ Iteration time [sec]       :       6.11
 
  Eigensolver residual max [Ry] :   1.0316e-02
 
@@ -2150,7 +2152,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  33
 
- Diagonalization time [sec] :       5.84,      tdiag_sum =      320.27
+ Diagonalization time [sec] :       5.82,      tdiag_sum =      317.66
  Iteration time [sec]       :       6.15
 
  Eigensolver residual max [Ry] :   1.0035e-02
@@ -2211,8 +2213,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  34
 
- Diagonalization time [sec] :       5.93,      tdiag_sum =      326.21
- Iteration time [sec]       :       6.29
+ Diagonalization time [sec] :       5.84,      tdiag_sum =      323.50
+ Iteration time [sec]       :       6.18
 
  Eigensolver residual max [Ry] :   9.7597e-03
 
@@ -2272,8 +2274,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  35
 
- Diagonalization time [sec] :       5.96,      tdiag_sum =      332.17
- Iteration time [sec]       :       6.29
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      329.30
+ Iteration time [sec]       :       6.13
 
  Eigensolver residual max [Ry] :   9.4926e-03
 
@@ -2333,8 +2335,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  36
 
- Diagonalization time [sec] :       5.88,      tdiag_sum =      338.05
- Iteration time [sec]       :       6.20
+ Diagonalization time [sec] :       5.81,      tdiag_sum =      335.11
+ Iteration time [sec]       :       6.15
 
  Eigensolver residual max [Ry] :   9.2326e-03
 
@@ -2394,8 +2396,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  37
 
- Diagonalization time [sec] :       5.76,      tdiag_sum =      343.82
- Iteration time [sec]       :       6.07
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      340.91
+ Iteration time [sec]       :       6.13
 
  Eigensolver residual max [Ry] :   8.9792e-03
 
@@ -2455,8 +2457,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  38
 
- Diagonalization time [sec] :       5.78,      tdiag_sum =      349.59
- Iteration time [sec]       :       6.08
+ Diagonalization time [sec] :       5.86,      tdiag_sum =      346.77
+ Iteration time [sec]       :       6.20
 
  Eigensolver residual max [Ry] :   8.7326e-03
 
@@ -2516,8 +2518,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  39
 
- Diagonalization time [sec] :       5.91,      tdiag_sum =      355.50
- Iteration time [sec]       :       6.23
+ Diagonalization time [sec] :       5.95,      tdiag_sum =      352.72
+ Iteration time [sec]       :       6.28
 
  Eigensolver residual max [Ry] :   8.4922e-03
 
@@ -2577,8 +2579,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  40
 
- Diagonalization time [sec] :       6.08,      tdiag_sum =      361.58
- Iteration time [sec]       :       6.43
+ Diagonalization time [sec] :       5.83,      tdiag_sum =      358.55
+ Iteration time [sec]       :       6.15
 
  Eigensolver residual max [Ry] :   8.2589e-03
 
@@ -2638,8 +2640,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  41
 
- Diagonalization time [sec] :       5.82,      tdiag_sum =      367.40
- Iteration time [sec]       :       6.13
+ Diagonalization time [sec] :       5.82,      tdiag_sum =      364.37
+ Iteration time [sec]       :       6.12
 
  Eigensolver residual max [Ry] :   8.0316e-03
 
@@ -2699,8 +2701,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  42
 
- Diagonalization time [sec] :       5.80,      tdiag_sum =      373.21
- Iteration time [sec]       :       6.12
+ Diagonalization time [sec] :       5.79,      tdiag_sum =      370.15
+ Iteration time [sec]       :       6.09
 
  Eigensolver residual max [Ry] :   7.8107e-03
 
@@ -2760,8 +2762,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  43
 
- Diagonalization time [sec] :       5.80,      tdiag_sum =      379.01
- Iteration time [sec]       :       6.12
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      375.96
+ Iteration time [sec]       :       6.11
 
  Eigensolver residual max [Ry] :   7.5958e-03
 
@@ -2821,8 +2823,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  44
 
- Diagonalization time [sec] :       5.78,      tdiag_sum =      384.79
- Iteration time [sec]       :       6.12
+ Diagonalization time [sec] :       5.83,      tdiag_sum =      381.79
+ Iteration time [sec]       :       6.17
 
  Eigensolver residual max [Ry] :   7.3870e-03
 
@@ -2882,7 +2884,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  45
 
- Diagonalization time [sec] :       5.80,      tdiag_sum =      390.59
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      387.59
  Iteration time [sec]       :       6.15
 
  Eigensolver residual max [Ry] :   7.1834e-03
@@ -2943,8 +2945,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  46
 
- Diagonalization time [sec] :       6.05,      tdiag_sum =      396.64
- Iteration time [sec]       :       6.37
+ Diagonalization time [sec] :       5.84,      tdiag_sum =      393.43
+ Iteration time [sec]       :       6.19
 
  Eigensolver residual max [Ry] :   6.9855e-03
 
@@ -3004,8 +3006,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  47
 
- Diagonalization time [sec] :       5.85,      tdiag_sum =      402.49
- Iteration time [sec]       :       6.16
+ Diagonalization time [sec] :       5.85,      tdiag_sum =      399.27
+ Iteration time [sec]       :       6.18
 
  Eigensolver residual max [Ry] :   6.7932e-03
 
@@ -3065,8 +3067,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  48
 
- Diagonalization time [sec] :       5.88,      tdiag_sum =      408.37
- Iteration time [sec]       :       6.21
+ Diagonalization time [sec] :       5.82,      tdiag_sum =      405.09
+ Iteration time [sec]       :       6.16
 
  Eigensolver residual max [Ry] :   6.6062e-03
 
@@ -3126,8 +3128,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  49
 
- Diagonalization time [sec] :       5.93,      tdiag_sum =      414.29
- Iteration time [sec]       :       6.25
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      410.90
+ Iteration time [sec]       :       6.12
 
  Eigensolver residual max [Ry] :   6.4241e-03
 
@@ -3187,8 +3189,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  50
 
- Diagonalization time [sec] :       6.00,      tdiag_sum =      420.29
- Iteration time [sec]       :       6.31
+ Diagonalization time [sec] :       5.79,      tdiag_sum =      416.68
+ Iteration time [sec]       :       6.12
 
  Eigensolver residual max [Ry] :   6.2473e-03
 
@@ -3248,8 +3250,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  51
 
- Diagonalization time [sec] :       5.89,      tdiag_sum =      426.18
- Iteration time [sec]       :       6.21
+ Diagonalization time [sec] :       5.80,      tdiag_sum =      422.48
+ Iteration time [sec]       :       6.12
 
  Eigensolver residual max [Ry] :   6.0754e-03
 
@@ -3309,8 +3311,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  52
 
- Diagonalization time [sec] :       6.07,      tdiag_sum =      432.25
- Iteration time [sec]       :       6.40
+ Diagonalization time [sec] :       5.88,      tdiag_sum =      428.36
+ Iteration time [sec]       :       6.19
 
  Eigensolver residual max [Ry] :   5.9082e-03
 
@@ -3374,12 +3376,12 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    E_x (start orbitals)          =         -11.17366042 [Ry]
    Total Energy (HSE06) of them   =         -63.67039353 [Ry]
    ACE operator: 11/11 orbitals (up/down), max|M - M^T|/max|M| = 4.4E-16
-   Exact exchange: 101 pair-density Poisson solves, 0.36 s of 1.41 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
+   Exact exchange: 101 pair-density Poisson solves, 0.32 s of 1.37 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
 
  SCF iter #   1
 
- Diagonalization time [sec] :       9.74,      tdiag_sum =      442.00
- Iteration time [sec]       :      11.02
+ Diagonalization time [sec] :       9.83,      tdiag_sum =      438.19
+ Iteration time [sec]       :      11.06
 
  Eigensolver residual max [Ry] :   3.4576e-02
 
@@ -3442,8 +3444,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       9.76,      tdiag_sum =      451.76
- Iteration time [sec]       :      11.04
+ Diagonalization time [sec] :       9.82,      tdiag_sum =      448.01
+ Iteration time [sec]       :      11.06
 
  Eigensolver residual max [Ry] :   2.3715e-02
 
@@ -3506,8 +3508,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       9.76,      tdiag_sum =      461.52
- Iteration time [sec]       :      11.11
+ Diagonalization time [sec] :       9.73,      tdiag_sum =      457.74
+ Iteration time [sec]       :      10.95
 
  Eigensolver residual max [Ry] :   1.7388e-02
 
@@ -3570,8 +3572,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       9.76,      tdiag_sum =      471.27
- Iteration time [sec]       :      11.03
+ Diagonalization time [sec] :       9.83,      tdiag_sum =      467.57
+ Iteration time [sec]       :      11.07
 
  Eigensolver residual max [Ry] :   1.3253e-02
 
@@ -3634,8 +3636,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       9.77,      tdiag_sum =      481.04
- Iteration time [sec]       :      11.04
+ Diagonalization time [sec] :       9.81,      tdiag_sum =      477.38
+ Iteration time [sec]       :      11.06
 
  Eigensolver residual max [Ry] :   1.0249e-02
 
@@ -3698,8 +3700,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       9.79,      tdiag_sum =      490.84
- Iteration time [sec]       :      11.09
+ Diagonalization time [sec] :       9.78,      tdiag_sum =      487.16
+ Iteration time [sec]       :      10.98
 
  Eigensolver residual max [Ry] :   8.0742e-03
 
@@ -3762,8 +3764,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       9.88,      tdiag_sum =      500.71
- Iteration time [sec]       :      11.12
+ Diagonalization time [sec] :       9.80,      tdiag_sum =      496.96
+ Iteration time [sec]       :      11.02
 
  Eigensolver residual max [Ry] :   6.6541e-03
 
@@ -3826,8 +3828,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   8
 
- Diagonalization time [sec] :       9.75,      tdiag_sum =      510.46
- Iteration time [sec]       :      11.10
+ Diagonalization time [sec] :       9.79,      tdiag_sum =      506.75
+ Iteration time [sec]       :      11.00
 
  Eigensolver residual max [Ry] :   5.9985e-03
 
@@ -3890,8 +3892,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   9
 
- Diagonalization time [sec] :       9.74,      tdiag_sum =      520.20
- Iteration time [sec]       :      11.00
+ Diagonalization time [sec] :       9.74,      tdiag_sum =      516.49
+ Iteration time [sec]       :      10.93
 
  Eigensolver residual max [Ry] :   5.4193e-03
 
@@ -3954,8 +3956,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  10
 
- Diagonalization time [sec] :       9.77,      tdiag_sum =      529.97
- Iteration time [sec]       :      11.06
+ Diagonalization time [sec] :       9.85,      tdiag_sum =      526.34
+ Iteration time [sec]       :      11.11
 
  Eigensolver residual max [Ry] :   4.9188e-03
 
@@ -4018,8 +4020,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  11
 
- Diagonalization time [sec] :       9.73,      tdiag_sum =      539.70
- Iteration time [sec]       :      10.98
+ Diagonalization time [sec] :       9.81,      tdiag_sum =      536.15
+ Iteration time [sec]       :      11.03
 
  Eigensolver residual max [Ry] :   4.4759e-03
 
@@ -4082,8 +4084,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  12
 
- Diagonalization time [sec] :       9.16,      tdiag_sum =      548.86
- Iteration time [sec]       :      10.47
+ Diagonalization time [sec] :       9.29,      tdiag_sum =      545.44
+ Iteration time [sec]       :      10.50
 
  Eigensolver residual max [Ry] :   4.1148e-03
 
@@ -4154,12 +4156,12 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    Total Energy (HSE06)           =         -63.67341695 [Ry]
    Inner SCF: stopped below a residual of 6.92E-05 Ry (adaptive criterion)
    ACE operator: 11/11 orbitals (up/down), max|M - M^T|/max|M| = 5.6E-16
-   Exact exchange: 101 pair-density Poisson solves, 0.35 s of 1.48 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
+   Exact exchange: 101 pair-density Poisson solves, 0.31 s of 1.41 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
 
  SCF iter #   1
 
- Diagonalization time [sec] :       9.84,      tdiag_sum =      558.70
- Iteration time [sec]       :      11.18
+ Diagonalization time [sec] :       9.78,      tdiag_sum =      555.22
+ Iteration time [sec]       :      10.96
 
  Eigensolver residual max [Ry] :   5.4605e-03
 
@@ -4222,8 +4224,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       9.85,      tdiag_sum =      568.55
- Iteration time [sec]       :      11.13
+ Diagonalization time [sec] :       9.84,      tdiag_sum =      565.06
+ Iteration time [sec]       :      11.05
 
  Eigensolver residual max [Ry] :   3.9169e-03
 
@@ -4264,7 +4266,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  Max and min values of charge density [e/bohr^3]:   4.5959E-01   2.6972E-09   dn
 
- Hartree potential time [sec]:       0.00
+ Hartree potential time [sec]:       0.01
 
    Eigenvalue Energy             =         -15.39232592 [Ry]
    Hartree Energy                =          52.19565168 [Ry]
@@ -4286,8 +4288,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       9.86,      tdiag_sum =      578.40
- Iteration time [sec]       :      11.09
+ Diagonalization time [sec] :       9.71,      tdiag_sum =      574.77
+ Iteration time [sec]       :      10.92
 
  Eigensolver residual max [Ry] :   3.3932e-03
 
@@ -4350,8 +4352,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       9.48,      tdiag_sum =      587.89
- Iteration time [sec]       :      10.70
+ Diagonalization time [sec] :       9.80,      tdiag_sum =      584.57
+ Iteration time [sec]       :      11.02
 
  Eigensolver residual max [Ry] :   2.9810e-03
 
@@ -4414,8 +4416,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       9.49,      tdiag_sum =      597.38
- Iteration time [sec]       :      10.71
+ Diagonalization time [sec] :       9.88,      tdiag_sum =      594.44
+ Iteration time [sec]       :      11.11
 
  Eigensolver residual max [Ry] :   2.6962e-03
 
@@ -4478,8 +4480,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       8.89,      tdiag_sum =      606.26
- Iteration time [sec]       :      10.08
+ Diagonalization time [sec] :       9.22,      tdiag_sum =      603.67
+ Iteration time [sec]       :      10.43
 
  Eigensolver residual max [Ry] :   2.4978e-03
 
@@ -4542,8 +4544,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       8.33,      tdiag_sum =      614.59
- Iteration time [sec]       :       9.54
+ Diagonalization time [sec] :       8.69,      tdiag_sum =      612.36
+ Iteration time [sec]       :       9.93
 
  Eigensolver residual max [Ry] :   2.3395e-03
 
@@ -4606,8 +4608,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   8
 
- Diagonalization time [sec] :       7.82,      tdiag_sum =      622.41
- Iteration time [sec]       :       9.02
+ Diagonalization time [sec] :       8.12,      tdiag_sum =      620.47
+ Iteration time [sec]       :       9.33
 
  Eigensolver residual max [Ry] :   2.2171e-03
 
@@ -4670,8 +4672,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   9
 
- Diagonalization time [sec] :       7.22,      tdiag_sum =      629.63
- Iteration time [sec]       :       8.43
+ Diagonalization time [sec] :       7.48,      tdiag_sum =      627.95
+ Iteration time [sec]       :       8.69
 
  Eigensolver residual max [Ry] :   2.1262e-03
 
@@ -4734,8 +4736,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  10
 
- Diagonalization time [sec] :       6.64,      tdiag_sum =      636.27
- Iteration time [sec]       :       7.85
+ Diagonalization time [sec] :       6.93,      tdiag_sum =      634.87
+ Iteration time [sec]       :       8.14
 
  Eigensolver residual max [Ry] :   2.0608e-03
 
@@ -4798,8 +4800,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  11
 
- Diagonalization time [sec] :       6.69,      tdiag_sum =      642.95
- Iteration time [sec]       :       7.91
+ Diagonalization time [sec] :       6.87,      tdiag_sum =      641.75
+ Iteration time [sec]       :       8.09
 
  Eigensolver residual max [Ry] :   1.9981e-03
 
@@ -4862,8 +4864,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  12
 
- Diagonalization time [sec] :       6.68,      tdiag_sum =      649.63
- Iteration time [sec]       :       7.85
+ Diagonalization time [sec] :       6.92,      tdiag_sum =      648.67
+ Iteration time [sec]       :       8.14
 
  Eigensolver residual max [Ry] :   1.9414e-03
 
@@ -4926,8 +4928,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  13
 
- Diagonalization time [sec] :       6.66,      tdiag_sum =      656.29
- Iteration time [sec]       :       7.83
+ Diagonalization time [sec] :       6.93,      tdiag_sum =      655.60
+ Iteration time [sec]       :       8.13
 
  Eigensolver residual max [Ry] :   1.8898e-03
 
@@ -4990,8 +4992,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  14
 
- Diagonalization time [sec] :       6.65,      tdiag_sum =      662.94
- Iteration time [sec]       :       7.83
+ Diagonalization time [sec] :       6.90,      tdiag_sum =      662.50
+ Iteration time [sec]       :       8.10
 
  Eigensolver residual max [Ry] :   1.8339e-03
 
@@ -5054,8 +5056,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  15
 
- Diagonalization time [sec] :       6.63,      tdiag_sum =      669.58
- Iteration time [sec]       :       7.81
+ Diagonalization time [sec] :       6.98,      tdiag_sum =      669.48
+ Iteration time [sec]       :       8.19
 
  Eigensolver residual max [Ry] :   1.7796e-03
 
@@ -5118,8 +5120,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  16
 
- Diagonalization time [sec] :       6.64,      tdiag_sum =      676.21
- Iteration time [sec]       :       7.82
+ Diagonalization time [sec] :       6.90,      tdiag_sum =      676.38
+ Iteration time [sec]       :       8.08
 
  Eigensolver residual max [Ry] :   1.7263e-03
 
@@ -5182,8 +5184,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  17
 
- Diagonalization time [sec] :       6.62,      tdiag_sum =      682.83
- Iteration time [sec]       :       7.80
+ Diagonalization time [sec] :       6.93,      tdiag_sum =      683.31
+ Iteration time [sec]       :       8.11
 
  Eigensolver residual max [Ry] :   1.6742e-03
 
@@ -5246,8 +5248,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  18
 
- Diagonalization time [sec] :       6.62,      tdiag_sum =      689.45
- Iteration time [sec]       :       7.81
+ Diagonalization time [sec] :       6.91,      tdiag_sum =      690.22
+ Iteration time [sec]       :       8.12
 
  Eigensolver residual max [Ry] :   1.6250e-03
 
@@ -5318,12 +5320,12 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    Total Energy (HSE06)           =         -63.67345171 [Ry]
    Inner SCF: stopped below a residual of 4.37E-06 Ry (adaptive criterion)
    ACE operator: 11/11 orbitals (up/down), max|M - M^T|/max|M| = 1.7E-16
-   Exact exchange: 101 pair-density Poisson solves, 0.35 s of 1.40 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
+   Exact exchange: 101 pair-density Poisson solves, 0.31 s of 1.39 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
 
  SCF iter #   1
 
- Diagonalization time [sec] :       9.48,      tdiag_sum =      698.93
- Iteration time [sec]       :      10.64
+ Diagonalization time [sec] :       9.87,      tdiag_sum =      700.09
+ Iteration time [sec]       :      11.00
 
  Eigensolver residual max [Ry] :   1.5113e-03
 
@@ -5386,8 +5388,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       9.47,      tdiag_sum =      708.41
- Iteration time [sec]       :      10.63
+ Diagonalization time [sec] :       9.83,      tdiag_sum =      709.93
+ Iteration time [sec]       :      11.01
 
  Eigensolver residual max [Ry] :   1.3838e-03
 
@@ -5450,8 +5452,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       9.44,      tdiag_sum =      717.84
- Iteration time [sec]       :      10.62
+ Diagonalization time [sec] :       9.83,      tdiag_sum =      719.76
+ Iteration time [sec]       :      10.99
 
  Eigensolver residual max [Ry] :   1.2688e-03
 
@@ -5514,8 +5516,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       9.49,      tdiag_sum =      727.33
- Iteration time [sec]       :      10.71
+ Diagonalization time [sec] :       9.84,      tdiag_sum =      729.59
+ Iteration time [sec]       :      11.02
 
  Eigensolver residual max [Ry] :   1.1637e-03
 
@@ -5556,7 +5558,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  Max and min values of charge density [e/bohr^3]:   4.5967E-01   2.3304E-09   dn
 
- Hartree potential time [sec]:       0.01
+ Hartree potential time [sec]:       0.00
 
    Eigenvalue Energy             =         -15.38888194 [Ry]
    Hartree Energy                =          52.19676448 [Ry]
@@ -5578,8 +5580,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       9.53,      tdiag_sum =      736.86
- Iteration time [sec]       :      10.74
+ Diagonalization time [sec] :       9.75,      tdiag_sum =      739.34
+ Iteration time [sec]       :      10.93
 
  Eigensolver residual max [Ry] :   1.0678e-03
 
@@ -5642,8 +5644,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       8.92,      tdiag_sum =      745.78
- Iteration time [sec]       :      10.12
+ Diagonalization time [sec] :       9.30,      tdiag_sum =      748.65
+ Iteration time [sec]       :      10.51
 
  Eigensolver residual max [Ry] :   9.9223e-04
 
@@ -5706,8 +5708,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       8.32,      tdiag_sum =      754.11
- Iteration time [sec]       :       9.52
+ Diagonalization time [sec] :       8.71,      tdiag_sum =      757.36
+ Iteration time [sec]       :       9.93
 
  Eigensolver residual max [Ry] :   9.3397e-04
 
@@ -5770,8 +5772,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   8
 
- Diagonalization time [sec] :       7.86,      tdiag_sum =      761.97
- Iteration time [sec]       :       9.04
+ Diagonalization time [sec] :       8.16,      tdiag_sum =      765.52
+ Iteration time [sec]       :       9.39
 
  Eigensolver residual max [Ry] :   8.8906e-04
 
@@ -5834,8 +5836,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   9
 
- Diagonalization time [sec] :       7.23,      tdiag_sum =      769.20
- Iteration time [sec]       :       8.40
+ Diagonalization time [sec] :       7.53,      tdiag_sum =      773.05
+ Iteration time [sec]       :       8.72
 
  Eigensolver residual max [Ry] :   8.5501e-04
 
@@ -5898,8 +5900,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  10
 
- Diagonalization time [sec] :       6.69,      tdiag_sum =      775.89
- Iteration time [sec]       :       7.85
+ Diagonalization time [sec] :       6.90,      tdiag_sum =      779.96
+ Iteration time [sec]       :       8.10
 
  Eigensolver residual max [Ry] :   8.3033e-04
 
@@ -5962,8 +5964,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  11
 
- Diagonalization time [sec] :       6.62,      tdiag_sum =      782.51
- Iteration time [sec]       :       7.81
+ Diagonalization time [sec] :       6.94,      tdiag_sum =      786.89
+ Iteration time [sec]       :       8.14
 
  Eigensolver residual max [Ry] :   8.0644e-04
 
@@ -6026,8 +6028,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  12
 
- Diagonalization time [sec] :       6.66,      tdiag_sum =      789.17
- Iteration time [sec]       :       7.87
+ Diagonalization time [sec] :       6.93,      tdiag_sum =      793.82
+ Iteration time [sec]       :       8.13
 
  Eigensolver residual max [Ry] :   7.8308e-04
 
@@ -6090,8 +6092,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  13
 
- Diagonalization time [sec] :       6.68,      tdiag_sum =      795.85
- Iteration time [sec]       :       7.90
+ Diagonalization time [sec] :       6.89,      tdiag_sum =      800.71
+ Iteration time [sec]       :       8.11
 
  Eigensolver residual max [Ry] :   7.6034e-04
 
@@ -6154,8 +6156,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  14
 
- Diagonalization time [sec] :       6.70,      tdiag_sum =      802.55
- Iteration time [sec]       :       7.91
+ Diagonalization time [sec] :       6.92,      tdiag_sum =      807.62
+ Iteration time [sec]       :       8.13
 
  Eigensolver residual max [Ry] :   7.3899e-04
 
@@ -6218,8 +6220,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  15
 
- Diagonalization time [sec] :       6.72,      tdiag_sum =      809.28
- Iteration time [sec]       :       7.94
+ Diagonalization time [sec] :       6.87,      tdiag_sum =      814.50
+ Iteration time [sec]       :       8.07
 
  Eigensolver residual max [Ry] :   7.1738e-04
 
@@ -6282,8 +6284,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  16
 
- Diagonalization time [sec] :       6.70,      tdiag_sum =      815.97
- Iteration time [sec]       :       7.91
+ Diagonalization time [sec] :       6.88,      tdiag_sum =      821.38
+ Iteration time [sec]       :       8.06
 
  Eigensolver residual max [Ry] :   6.9636e-04
 
@@ -6346,8 +6348,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  17
 
- Diagonalization time [sec] :     231.80,      tdiag_sum =     1047.77
- Iteration time [sec]       :     233.03
+ Diagonalization time [sec] :     238.88,      tdiag_sum =     1060.27
+ Iteration time [sec]       :     240.07
 
  Eigensolver residual max [Ry] :   2.1173e-04
 
@@ -6418,12 +6420,12 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    Total Energy (HSE06)           =         -63.67345261 [Ry]
    Inner SCF: levels converged by 69 eigensolver passes at its last Hamiltonian (last move 9.8E-09 Ry)
    ACE operator: 11/11 orbitals (up/down), max|M - M^T|/max|M| = 3.6E-16
-   Exact exchange: 101 pair-density Poisson solves, 0.34 s of 1.39 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
+   Exact exchange: 101 pair-density Poisson solves, 0.30 s of 1.39 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
 
  SCF iter #   1
 
- Diagonalization time [sec] :       9.49,      tdiag_sum =     1057.26
- Iteration time [sec]       :      10.57
+ Diagonalization time [sec] :       9.76,      tdiag_sum =     1070.03
+ Iteration time [sec]       :      10.92
 
  Eigensolver residual max [Ry] :   2.0519e-04
 
@@ -6486,8 +6488,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       9.47,      tdiag_sum =     1066.73
- Iteration time [sec]       :      10.59
+ Diagonalization time [sec] :       9.82,      tdiag_sum =     1079.85
+ Iteration time [sec]       :      11.01
 
  Eigensolver residual max [Ry] :   1.8734e-04
 
@@ -6550,8 +6552,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       9.41,      tdiag_sum =     1076.14
- Iteration time [sec]       :      10.55
+ Diagonalization time [sec] :       9.80,      tdiag_sum =     1089.65
+ Iteration time [sec]       :      11.00
 
  Eigensolver residual max [Ry] :   1.7148e-04
 
@@ -6614,8 +6616,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       9.43,      tdiag_sum =     1085.57
- Iteration time [sec]       :      10.58
+ Diagonalization time [sec] :       9.87,      tdiag_sum =     1099.53
+ Iteration time [sec]       :      11.10
 
  Eigensolver residual max [Ry] :   1.5735e-04
 
@@ -6678,8 +6680,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       9.46,      tdiag_sum =     1095.03
- Iteration time [sec]       :      10.63
+ Diagonalization time [sec] :       9.87,      tdiag_sum =     1109.39
+ Iteration time [sec]       :      11.10
 
  Eigensolver residual max [Ry] :   1.4452e-04
 
@@ -6742,8 +6744,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       8.89,      tdiag_sum =     1103.92
- Iteration time [sec]       :      10.04
+ Diagonalization time [sec] :       9.32,      tdiag_sum =     1118.71
+ Iteration time [sec]       :      10.53
 
  Eigensolver residual max [Ry] :   1.3462e-04
 
@@ -6806,8 +6808,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       8.40,      tdiag_sum =     1112.32
- Iteration time [sec]       :       9.54
+ Diagonalization time [sec] :       8.68,      tdiag_sum =     1127.39
+ Iteration time [sec]       :       9.91
 
  Eigensolver residual max [Ry] :   1.2675e-04
 
@@ -6877,7 +6879,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    Estimated exchange error      =            4.360E-09 [Ry]   (tolerance 1.0E-08): converged
    Total Energy (HSE06)           =         -63.67345264 [Ry]
    Inner SCF: levels converged by 2 eigensolver passes at its last Hamiltonian (last move 7.3E-09 Ry)
-   Exact exchange: 43 pair-density Poisson solves, 0.15 s of 0.66 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
+   Exact exchange: 43 pair-density Poisson solves, 0.13 s of 0.65 s (FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry))
 
 
  Hybrid functional HSE06: generalized Kohn-Sham energies
@@ -6895,7 +6897,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
    Total Energy (HSE06)        =           -63.67345264 [Ry]
 
  Fock loop converged after 4 outer iterations (estimated exchange error 4.36E-09 Ry < 1.0E-08 Ry).
- Exact exchange: 447 pair-density Poisson solves in 6.35 s (1.55 s in the solver); Fock loop 1204.28 s, 52 SCF iterations of the PBE start
+ Exact exchange: 447 pair-density Poisson solves in 6.20 s (1.36 s in the solver); Fock loop 1218.78 s, 52 SCF iterations of the PBE start
  Pair-density Poisson solver: FFT pair potentials on the 74x74x74 box, exchange kernel: bulk, k-mesh 1x1x1, q+G=0: gygi-baldereschi (x_gamma extrapolation: none, auxiliary exponent 0.0666667 bohr^2, element 389.0709329 Ry)
  Valence band maximum          =          -0.58789060 [Ry] =    -7.998722 [eV] (k-point 1, spin up)
  Conduction band minimum       =          -0.18959136 [Ry] =    -2.579542 [eV] (k-point 1, spin down)
@@ -6903,29 +6905,29 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :    1204.28,    tdiag_sum =     1112.32
-Time spent on Hartree potential [sec] :        0.34
+Time for self-consistent field [sec] :    1218.78,    tdiag_sum =     1127.39
+Time spent on Hartree potential [sec] :        0.32
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.081681
- V_ion diagonal/local         :     0.053925
- V_ion nonlocal projectors    :     0.043899
- Initial V_xc (HSE06)             :     0.271870
- Component subtotal             :     0.451375
+ Finite-difference (-nabla^2) :     0.111433
+ V_ion diagonal/local         :     0.094441
+ V_ion nonlocal projectors    :     0.046054
+ Initial V_xc (HSE06)             :     0.314655
+ Component subtotal             :     0.566583
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.251949
- Initial exchange-correlation   :     0.271870
- Hamiltonian binding subtotal  :     0.012208
- Diagonalization subtotal       :  1112.320194
- Occupation/density subtotal   :     6.088979
- Hartree potential subtotal     :     0.335505
- Exchange-correlation subtotal  :    71.581862
- Mixing/energy subtotal         :     4.089888
- SCF wall time                   :  1204.281879
+ Initial Hartree potential      :     0.313025
+ Initial exchange-correlation   :     0.314655
+ Hamiltonian binding subtotal  :     0.012037
+ Diagonalization subtotal       :  1127.390430
+ Occupation/density subtotal   :     6.213000
+ Hartree potential subtotal     :     0.320135
+ Exchange-correlation subtotal  :    71.151576
+ Mixing/energy subtotal         :     4.163706
+ SCF wall time                   :  1218.779838
  --------------------------------------------------
 
 Forces, dipoles, and MPI statistics
@@ -6933,5 +6935,5 @@ are not calculated by this Python single-point implementation.
 
  =================================================================
  parsec.dat: examples/3d_hybrid_functionals/O2_box/hse06/parsec.dat (potential and density of 2 spin channel(s) on 405224 points, 12 wavefunction(s))
- Total Python wall time [sec] :     1204.64
+ Total Python wall time [sec] :     1219.20
 Text log: examples/3d_hybrid_functionals/O2_box/hse06/parsec.out

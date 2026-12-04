@@ -1,6 +1,6 @@
 # H2 physical comparison result
 
-Date: 2026-11-24 (Python run; the run of 2026-11-05 took the abelian D_2h
+Date: 2026-12-04 (Python run; the run of 2026-11-05 took the abelian D_2h
 sectors and gave -2.29319727 Ry in 17 SCF iterations). The comparison of
 2026-07-28 used an earlier Python program, which diagonalized the full grid with an ARPACK first
 solve and converged in 7 SCF iterations to -2.293197288860 Ry; that program
@@ -13,7 +13,7 @@ order, CA-LDA functional, temperature, state count, and convergence criterion.
 The PARSEC values come from `parsec_reference.out`. The Python values come
 from `parsec_python.out`: `python src\parsec_python\main.py
 examples\h2_full_nonlocal\parsec.in --no-archive --log parsec_python.out`
-with the code of 24 November 2026 on one NVIDIA A100 (no symmetry cache,
+with the code of 4 December 2026 on one NVIDIA A100 (no symmetry cache,
 after one throwaway warm-up run on the GPU, four runs side by side on the
 node; paths shortened to repository paths). The input gives no
 `Cubic_Spline` line, so the H table is interpolated by cubic splines, the
@@ -22,8 +22,8 @@ norms take the quadrature of the logarithmic mesh and the CA correlation
 the continuous coefficients, and since 24 November 2026 the local potential
 and the projectors are Fourier-filtered to the grid (`PARSEC_LOCAL_FILTER`);
 the column "linear tables" is the same command with
-`PARSEC_FORTRAN_NUMERICS=on`, the numerics of PARSEC 1.5 (code of 24 November
-2026, the same digits as on 23 November;
+`PARSEC_FORTRAN_NUMERICS=on`, the numerics of PARSEC 1.5 (code of 4 December
+2026, the digits of 23 and 24 November;
 `PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` gave them on 22
 November). The report prints the energy terms with eight
 decimals. Differences below are Python minus PARSEC.
@@ -48,7 +48,7 @@ Convergence and runtime:
 | Full active grid points | 179,944 | 179,944 |
 | Grid points diagonalized directly | eight symmetry sectors of 22,493 | six weighted sectors of a subgroup of order 8 of D_4h |
 | Nonlocal projector columns | 6 | 6 |
-| Wall time [s] | 19.30 (CPU) | 2.73 (A100 GPU) |
+| Wall time [s] | 19.30 (CPU) | 2.80 (A100 GPU) |
 
 ## Interpretation
 

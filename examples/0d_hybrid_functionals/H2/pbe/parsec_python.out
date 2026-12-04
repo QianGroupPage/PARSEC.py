@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:28:21 -0800
+ starting run on 04-Dec-2026 13:01:28 -0800
  input file: examples/0d_hybrid_functionals/H2/pbe/parsec.in
 
  =================================================================
@@ -37,6 +37,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      2
  Polynomial degree for Chebyshev filtering is     15
@@ -58,6 +59,7 @@
  -----------------
  Exchange-Correlation functional is pbe
  GGA, Perdew-Burke-Ernzerhof parametrization
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -172,21 +174,21 @@
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.003702
- Grid-domain construction      :     0.031201
- Finite-difference construction:     0.009597
- Local ionic potential setup   :     0.007321
- Nonlocal ionic projector setup:     0.001704
- Initial valence-density setup :     0.007337
- Core-density setup            :     0.001428
- Ion-ion energy setup           :     0.000078
- Hartree boundary estimate/tail :     0.066128
- Preparation wall time          :     0.118686
+ Pseudopotential loading       :     0.003623
+ Grid-domain construction      :     0.069337
+ Finite-difference construction:     0.012692
+ Local ionic potential setup   :     0.004855
+ Nonlocal ionic projector setup:     0.001530
+ Initial valence-density setup :     0.006536
+ Core-density setup            :     0.000559
+ Ion-ion energy setup           :     0.000145
+ Hartree boundary estimate/tail :     0.067591
+ Preparation wall time          :     0.162190
  --------------------------------------------------
 
  The symmetry block above lists PARSEC's Abelian subgroup; the orbitals use the weighted sectors that symmetry_detection names below.
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.016172, wait at its join [sec] = 0.000027.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.012041, wait at its join [sec] = 0.000023.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -210,7 +212,7 @@
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 16
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.051749
+ Backend initialization [sec] =     0.037281
 
  Execution resources:
  --------------------
@@ -220,8 +222,8 @@
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.85,      tdiag_sum =        0.85
- Iteration time [sec]       :       0.87
+ Diagonalization time [sec] :       0.93,      tdiag_sum =        0.93
+ Iteration time [sec]       :       0.94
 
  Eigensolver residual max [Ry] :   1.4903e-04
 
@@ -253,8 +255,8 @@
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.06,      tdiag_sum =        0.91
- Iteration time [sec]       :       0.08
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        0.98
+ Iteration time [sec]       :       0.07
 
  Fermi level at    -0.4622 [Ry]
 
@@ -285,7 +287,7 @@
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        0.96
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.03
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3645 [Ry]
@@ -317,7 +319,7 @@
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.01
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.08
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3645 [Ry]
@@ -349,7 +351,7 @@
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.06
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.13
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3636 [Ry]
@@ -381,7 +383,7 @@
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.11
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.19
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3633 [Ry]
@@ -413,7 +415,7 @@
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.16
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.24
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3637 [Ry]
@@ -445,7 +447,7 @@
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.21
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.29
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3639 [Ry]
@@ -477,8 +479,8 @@
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.26
- Iteration time [sec]       :       0.07
+ Diagonalization time [sec] :       0.06,      tdiag_sum =        1.34
+ Iteration time [sec]       :       0.08
 
  Fermi level at    -0.3643 [Ry]
 
@@ -509,7 +511,7 @@
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.32
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.40
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3658 [Ry]
@@ -541,7 +543,7 @@
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.37
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.45
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3659 [Ry]
@@ -573,7 +575,7 @@
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.42
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.50
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3646 [Ry]
@@ -605,7 +607,7 @@
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.47
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.55
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -637,7 +639,7 @@
 
  SCF iter #  14
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.52
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.60
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -669,7 +671,7 @@
 
  SCF iter #  15
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.57
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.65
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -701,7 +703,7 @@
 
  SCF iter #  16
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.62
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.70
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -733,7 +735,7 @@
 
  SCF iter #  17
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.67
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.75
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -765,8 +767,8 @@
 
  SCF iter #  18
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.71
- Iteration time [sec]       :       0.06
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.80
+ Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
 
@@ -797,8 +799,8 @@
 
  SCF iter #  19
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.76
- Iteration time [sec]       :       0.06
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.84
+ Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
 
@@ -829,8 +831,8 @@
 
  SCF iter #  20
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.80
- Iteration time [sec]       :       0.06
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.89
+ Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
 
@@ -861,7 +863,7 @@
 
  SCF iter #  21
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.85
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.94
  Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
@@ -893,7 +895,7 @@
 
  SCF iter #  22
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.90
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        1.98
  Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
@@ -925,7 +927,7 @@
 
  SCF iter #  23
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.94
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.03
  Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
@@ -957,7 +959,7 @@
 
  SCF iter #  24
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        1.99
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.08
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -989,8 +991,8 @@
 
  SCF iter #  25
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.04
- Iteration time [sec]       :       0.07
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.12
+ Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
 
@@ -1021,8 +1023,8 @@
 
  SCF iter #  26
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.08
- Iteration time [sec]       :       0.07
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.17
+ Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
 
@@ -1053,7 +1055,7 @@
 
  SCF iter #  27
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.13
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.22
  Iteration time [sec]       :       0.06
 
  Fermi level at    -0.3644 [Ry]
@@ -1085,7 +1087,7 @@
 
  SCF iter #  28
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.18
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.27
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -1117,7 +1119,7 @@
 
  SCF iter #  29
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.23
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.31
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -1149,7 +1151,7 @@
 
  SCF iter #  30
 
- Diagonalization time [sec] :       0.05,      tdiag_sum =        2.27
+ Diagonalization time [sec] :       0.05,      tdiag_sum =        2.36
  Iteration time [sec]       :       0.07
 
  Fermi level at    -0.3644 [Ry]
@@ -1181,8 +1183,8 @@
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :       3.09,    tdiag_sum =        2.27
-Time spent on Hartree potential [sec] :        0.33
+Time for self-consistent field [sec] :       3.16,    tdiag_sum =        2.36
+Time spent on Hartree potential [sec] :        0.32
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =   0.00000000
@@ -1200,24 +1202,24 @@ Time spent on Hartree potential [sec] :        0.33
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.009597
- V_ion diagonal/local         :     0.007321
- V_ion nonlocal projectors    :     0.001704
- Initial V_xc (PBE)             :     0.015053
- Component subtotal             :     0.033674
+ Finite-difference (-nabla^2) :     0.012692
+ V_ion diagonal/local         :     0.004855
+ V_ion nonlocal projectors    :     0.001530
+ Initial V_xc (PBE)             :     0.004217
+ Component subtotal             :     0.023295
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.067618
- Initial exchange-correlation   :     0.015053
+ Initial Hartree potential      :     0.013106
+ Initial exchange-correlation   :     0.004217
  Hamiltonian binding subtotal  :     0.002445
- Diagonalization subtotal       :     2.273577
- Occupation/density subtotal   :     0.107760
- Hartree potential subtotal     :     0.334333
- Exchange-correlation subtotal  :     0.024798
- Mixing/energy subtotal         :     0.070544
- SCF wall time                   :     2.948830
+ Diagonalization subtotal       :     2.358842
+ Occupation/density subtotal   :     0.106249
+ Hartree potential subtotal     :     0.322464
+ Exchange-correlation subtotal  :     0.027067
+ Mixing/energy subtotal         :     0.071476
+ SCF wall time                   :     3.009977
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -1233,28 +1235,28 @@ are not calculated by this Python single-point implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           30
- Local update time [sec] =     0.002085
+ Local update time [sec] =     0.002094
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            6
- GPU initial-eigensolver synchronized time [sec] =     0.844739
+ GPU initial-eigensolver synchronized time [sec] =     0.922386
  GPU SUBSPACE calls =          174
- GPU SUBSPACE synchronized time [sec] =     1.360446
+ GPU SUBSPACE synchronized time [sec] =     1.367194
  GPU representation scheduler batches =           30
- GPU representation scheduler wall time [sec] =     2.221897
+ GPU representation scheduler wall time [sec] =     2.307380
  Final active states by representation = 7 6 6 6 7 7
- Requested-eigenpair download [sec] =     0.007723
+ Requested-eigenpair download [sec] =     0.007955
  GPU density builds =           90
- GPU density build/download [sec] =     0.020867
- Final wavefunction download [sec] =     0.125633
+ GPU density build/download [sec] =     0.021144
+ Final wavefunction download [sec] =     0.123662
  Accelerated Hartree solves =           31
- Accelerated Hartree total [sec] =     0.401405
- Hartree boundary/RHS [sec] =     0.075519
- Hartree linear solve [sec] =     0.322372
+ Accelerated Hartree total [sec] =     0.335027
+ Hartree boundary/RHS [sec] =     0.020404
+ Hartree linear solve [sec] =     0.310899
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =     2.205186
- Device-to-host time [sec] =     0.007723
- Pre-SCF setup/reporting wall time [sec] :    1.535050
- Post-SCF finalization/reporting [sec] :    0.033837
- Total accelerated Python wall time [sec] :        4.66
+ Device kernel time [sec] =     2.289581
+ Device-to-host time [sec] =     0.007955
+ Pre-SCF setup/reporting wall time [sec] :    2.777280
+ Post-SCF finalization/reporting [sec] :    0.034495
+ Total accelerated Python wall time [sec] :        5.97
  parsec.dat: examples/0d_hybrid_functionals/H2/pbe/parsec.dat (potential and density of 1 spin channel(s) on 1252368 points, 1 wavefunction(s))
 Text log: examples/0d_hybrid_functionals/H2/pbe/parsec.out

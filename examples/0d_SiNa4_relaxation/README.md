@@ -20,7 +20,7 @@ The run computes four structures and ends with exit status 0.
 
 `atom_cor_fortran_reference.out` is the `atom.cor` of Fortran PARSEC for this
 input. Energy per atom in eV and largest force in Ry/bohr (this package: code
-of 24 November 2026 on one NVIDIA A100, 2.2 s after one throwaway warm-up
+of 4 December 2026 on one NVIDIA A100, 2.6 s after one throwaway warm-up
 run on the GPU, three other runs on the node):
 
 | Structure | Fortran PARSEC | This package, PARSEC boundary | This package, default | `PARSEC_FORTRAN_NUMERICS=on` |
@@ -51,7 +51,7 @@ by 6.1e-2 eV per atom, and the relaxation, again four structures, ends 3.2e-2
 eV per atom below the run with `PARSEC_LOCAL_FILTER=off` (-25.31214 eV per
 atom, the default column of 23 November). Neither form is converged at 0.8
 bohr: the first structure on finer grids (both forms, `Force_Min: 10` for a
-single point) gives -23.4921 (0.4 bohr), -23.4821 (0.3) and -23.4725 eV per
+single point) gives -23.4923 (0.4 bohr), -23.4821 (0.3) and -23.4725 eV per
 atom (0.2 bohr), the forms within 5e-4 eV per atom of each other there; at
 0.8 bohr the file's tables lie 2.1e-2 eV per atom above the value at 0.2
 bohr and the filtered ones 4.0e-2 below it, at 0.6 bohr 1.2e-2 and 1.8e-2
@@ -64,7 +64,7 @@ PARSEC_FORTRAN_NUMERICS=on
 in the environment (last column; it gives an input with a radius PARSEC's
 boundary, and PARSEC 1.5's unfiltered tables, Kleinman-Bylander quadrature and CA
 coefficients) every printed digit of the Fortran trajectory is reproduced
-(code of 24 November 2026, as on 23 November; on 22 November PARSEC's boundary with
+(code of 4 December 2026, as on 23 and 24 November; on 22 November PARSEC's boundary with
 `PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` did the same). See "Physical scope" in the
 [package README](../../src/parsec_python/README.md).
 

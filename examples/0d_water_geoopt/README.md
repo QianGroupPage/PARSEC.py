@@ -8,8 +8,8 @@ unchanged: a water molecule in a sphere of 12 bohr on a 0.3 bohr grid, CA-LDA,
 python src\parsec_python\main.py examples\0d_water_geoopt\parsec.in --no-archive
 ```
 
-The run computes seven structures in about 7 s on one NVIDIA A100 (code of
-24 November 2026, after one throwaway warm-up run on the GPU, three other
+The run computes seven structures in about 8 s on one NVIDIA A100 (code of
+4 December 2026, after one throwaway warm-up run on the GPU, three other
 runs on the node) and ends with exit status 0. Beside the input it writes
 `parsec.out`, `atom.cor`, `relax_restart.dat`, `iterate.dat` and
 `relaxation.xyz`; see
@@ -55,8 +55,8 @@ Fortran's. The last column is the same run with
 PARSEC_FORTRAN_NUMERICS=on
 ```
 
-in the environment (PARSEC 1.5's numerics; code of 24 November 2026, the
-same digits as on 23 November and as `PARSEC_CUBIC_SPLINE_DEFAULT=off
+in the environment (PARSEC 1.5's numerics; code of 4 December 2026, the
+same digits as on 23 and 24 November and as `PARSEC_CUBIC_SPLINE_DEFAULT=off
 PARSEC_PROJECTOR_TAIL=off` on 22 November). The input leaves the SCF criterion at PARSEC's default
 of 2e-4 Ry, so the two codes stop their SCF loops at slightly different
 points and the last digits differ (the Chebyshev degree of the later SCF

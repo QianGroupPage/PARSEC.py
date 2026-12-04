@@ -6,10 +6,13 @@ both as correctness checks and as GPU benchmarks.
 
 - `fortran_comparison/` holds k00 to k06 (up to C795H300). Each system was
   computed by Fortran PARSEC and by this code from the same physical input.
+  Its outputs are runs of the code of 4 December 2026 at its defaults on one
+  A100 80 GB.
 - `gpu_benchmark/` holds k06 to k14 (C795H300 to C9449H1572). This is the
   series on which the multi-GPU solver of this code was measured on
-  NVIDIA A100 80 GB GPUs. The tables below give the reference times and GPU
-  memory on 1 to 16 GPUs.
+  NVIDIA A100 80 GB GPUs. Its outputs are runs of the code of 4 December 2026
+  at its defaults on 16 of them; the tables below give the times and GPU
+  memory of the dated series of 5 November 2026 on 1 to 16 GPUs.
 - `performance/` has figures and data of those measurements: time and GPU
   memory against the number of electrons and of GPUs, fitted power laws, where
   the time goes, and what limits the size of a system.
@@ -28,9 +31,9 @@ All inputs share the following settings:
 Every cluster has the point group Td about its central carbon (24 signed
 permutations of the axes). PARSEC splits the eigenproblem into the four
 sectors of its abelian subgroup D2 (the twofold rotations about the x, y and
-z axes), and so did this code when the reference outputs of both folders
-were made, except those of k05 and k06 in `fortran_comparison/` (28 November
-2026, on the default route below). Since 15 November 2026 this code solves by
+z axes), and so did this code when the earlier outputs of `fortran_comparison/`
+were made; the outputs of both folders are now on the default route below (the
+code of 4 December 2026). Since 15 November 2026 this code solves by
 default the four weighted one-dimensional sectors of D2d instead, about a
 quarter of the basis of D2 (`PARSEC_ORBITAL_GROUP=abelian` keeps the D2
 route; "Weighted sectors of a larger subgroup" in
@@ -49,11 +52,12 @@ reproduce them ([`structures/README.md`](structures/README.md)).
 
 k06 appears in both folders with the same atoms. The two inputs differ in
 solver controls and in the Hartree boundary (see the notes below), so their
-total energies differ: by 3.2e-2 Ry between the output of `gpu_benchmark/`
-(5 November 2026) and the earlier output of `fortran_comparison/` (14 October
-2026), both with the numerics of PARSEC 1.5, and by 2.5e-2 Ry between it and
-the present output of `fortran_comparison/`, which has the numerics of the
-defaults of 28 November 2026 (below). The benchmark inputs use first-step filter
+total energies differ by 3.2e-2 Ry: -9437.81265255 Ry in `gpu_benchmark/`
+against -9437.84498838 Ry in `fortran_comparison/`, both at the defaults of
+the code of 4 December 2026. The dated output of
+`gpu_benchmark/` of 5 November 2026 and the earlier one of
+`fortran_comparison/` of 14 October 2026, both with the numerics of PARSEC
+1.5, differed by the same 3.2e-2 Ry. The benchmark inputs use first-step filter
 settings that keep the large clusters at 9 to 12 SCF steps.
 
 ```text
@@ -61,13 +65,14 @@ settings that keep the large clusters at 9 to 12 SCF steps.
   C_POTRE.DAT, H_POTRE.DAT      potentials read by every input below
   fortran_comparison/kNN_<formula>/
     parsec.in                   input of this code
-    parsec_reference.out        its output on one A100 80 GB: k00-k04 master 529bab9e
-                                (14 October 2026), k05 and k06 the code of 28 November 2026
+    parsec_reference.out        its output on one A100 80 GB, the code of
+                                4 December 2026 at its defaults
     parsec_fortran.in           Fortran PARSEC input of the same system
     fortran_reference.out       Fortran PARSEC output (commit f432777, 28 MPI ranks)
   gpu_benchmark/kNN_<formula>/
     parsec.in                   input of this code
-    parsec_reference.out        its output on 16 A100 80 GB (four nodes)
+    parsec_reference.out        its output on 16 A100 80 GB (four nodes), the code of
+                                4 December 2026 at its defaults
 ```
 
 The output headers are unchanged except that machine paths were shortened to
@@ -112,16 +117,18 @@ November 2026 depart from those of PARSEC 1.5 where that is more accurate
 So every case has references for both settings, and a run is compared with
 those of its own numerics:
 
-- **The code's numerics** (the default): runs of the code of 28 November 2026
-  on A100, in the weighted sectors of D2d and in the four sectors of D2:
-  `main.py` on one GPU for `fortran_comparison/` (for k05 and k06 on D2d the
-  outputs of the folder), the runner on 16 GPUs for `gpu_benchmark/`.
+- **The code's numerics** (the default), in the weighted sectors of D2d and in
+  the four sectors of D2: on the D2d route the outputs of the two folders (the
+  runner on 16 GPUs for `gpu_benchmark/`, `main.py` on one GPU for
+  `fortran_comparison/`, the code of 4 December 2026), on the D2 route values
+  of that date for `fortran_comparison/` and of 28 November 2026 for
+  `gpu_benchmark/`.
 - **PARSEC 1.5's numerics** (`--fortran-numerics`, or
-  `PARSEC_FORTRAN_NUMERICS=on` in the environment): the dated outputs, all on
-  the D2 route: `parsec_reference.out` of `fortran_comparison/` k00 to k04
-  (14 October 2026) and of `gpu_benchmark/` (5 November 2026), and for k05 and
-  k06 of `fortran_comparison/` their earlier outputs of 14 October 2026 (the
-  Fortran comparison below). The cases of `gpu_benchmark/` then keep the
+  `PARSEC_FORTRAN_NUMERICS=on` in the environment): values that
+  `run_benchmark.sh` holds in its table, on the D2 route and on the D2d route:
+  for `fortran_comparison/` runs of the code of 4 December 2026 (the Fortran
+  comparison below), for `gpu_benchmark/` the dated series of 5 November 2026
+  on the D2 route. The cases of `gpu_benchmark/` then keep the
   Hartree boundary of their inputs (`PARSEC_HARTREE_BOUNDARY_TOLERANCE=1e-3`,
   `PARSEC_HARTREE_ATOMIC_TAIL=auto`, the defaults of the keywords), which
   `PARSEC_FORTRAN_NUMERICS=on` alone replaces with PARSEC's for inputs that
@@ -143,7 +150,7 @@ the D2 energies of `main.py` and the runner lie up to 6.0e-5 Ry apart (k06 of
 `fortran_comparison/` on one A100; 1.0e-5 Ry for k06 of `gpu_benchmark/` on
 four), while each launcher repeats its own to 1e-8 Ry (the runner on 1, 4 and
 16 GPUs, k06 to k08), so these references serve the launcher that made
-them. The dated outputs serve both: with `--fortran-numerics --abelian` the
+them. The dated values serve both: with `--fortran-numerics --abelian` the
 code of 28 November 2026 gives them to the printed digits, k00 to k06 of
 `fortran_comparison/` with `main.py` and with the runner on one A100, k06 of
 `gpu_benchmark/` with both on four A100 (`main.py` in 34.0 s, without the
@@ -155,9 +162,11 @@ series of 5 November 2026 for `gpu_benchmark/` (on the D2 route, with the
 numerics of PARSEC 1.5 and the code of that date) and the times of
 `parsec_reference.out` for `fortran_comparison/`, blank where the case did
 not fit on that many 80 GB GPUs. A run of the default route is faster than
-they are (k14 on 16 A100 with the code of 28 November 2026: 52.3 to 53.3 s
-in four runs against 208.5 s, 18.4 against 60.0 GiB at the fullest GPU; on
-the D2 route 208.0 s and 59.9 GiB).
+they are: the outputs of `gpu_benchmark/` (the code of 4 December 2026 on
+16 A100, one run each) took 4.2, 4.2, 5.6, 8.3, 11.9, 15.7, 22.5, 29.9 and
+51.9 s for k06 to k14 and peaked at 0.9, 1.3, 1.6, 2.9, 5.1, 6.4, 9.0, 11.4
+and 18.4 GiB on the fullest GPU, where the dated series needed 4.9 to 208.5 s
+and 1.7 to 60.0 GiB on the D2 route.
 
 Before the table, the smallest case of the set runs once on the same GPUs.
 That run compiles the CUDA kernels into CuPy's cache, as the warm-up runs
@@ -231,34 +240,42 @@ the two potential files. Run the PARSEC executable there. The references used
 
 | Case | Formula | Atoms | Valence electrons | Fortran: SCF steps | Fortran: total energy (Ry) | This code: SCF steps | This code: total energy (Ry) | Difference (Ry) | Fortran wall time, 28 MPI ranks (s) | This code, one A100 (s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| k00 | C1H4 | 5 | 8 | 10 | -16.05943063 | 10 | -16.05943063 | +0.0e+00 | 2.6 | 35.5 |
-| k01 | C5H12 | 17 | 32 | 16 | -71.08399739 | 16 | -71.08399749 | -1.0e-07 | 5.7 | 7.5 |
-| k02 | C35H36 | 71 | 176 | 15 | -441.84362635 | 13 | -441.84362610 | +2.5e-07 | 32.6 | 12.5 |
-| k03 | C87H76 | 163 | 424 | 14 | -1082.61328284 | 16 | -1082.61328393 | -1.1e-06 | 121.5 | 18.4 |
-| k04 | C185H124 | 309 | 864 | 11 | -2258.73457597 | 11 | -2258.73457616 | -1.9e-07 | 463.7 | 17.4 |
-| k05 | C459H204 | 663 | 2,040 | 34 | -5484.94139248 | 12 | -5484.93806020 | +3.3e-03 | 3,945.0 | 5.0 |
-| k06 | C795H300 | 1,095 | 3,480 | 38 | -9437.85232766 | 12 | -9437.84498838 | +7.3e-03 | 11,213.8 | 6.6 |
+| k00 | C1H4 | 5 | 8 | 10 | -16.05943063 | 10 | -16.06634416 | -6.9e-03 | 2.6 | 1.6 |
+| k01 | C5H12 | 17 | 32 | 16 | -71.08399739 | 10 | -71.07525160 | +8.7e-03 | 5.7 | 1.4 |
+| k02 | C35H36 | 71 | 176 | 15 | -441.84362635 | 12 | -441.88115774 | -3.8e-02 | 32.6 | 2.5 |
+| k03 | C87H76 | 163 | 424 | 14 | -1082.61328284 | 11 | -1082.66196627 | -4.9e-02 | 121.5 | 2.9 |
+| k04 | C185H124 | 309 | 864 | 11 | -2258.73457597 | 11 | -2258.80056171 | -6.6e-02 | 463.7 | 3.7 |
+| k05 | C459H204 | 663 | 2,040 | 34 | -5484.94139248 | 12 | -5484.93806020 | +3.3e-03 | 3,945.0 | 5.3 |
+| k06 | C795H300 | 1,095 | 3,480 | 38 | -9437.85232766 | 12 | -9437.84498838 | +7.3e-03 | 11,213.8 | 7.2 |
 
 The Fortran times are for 28 MPI ranks on a 16-core AMD Ryzen 9 8945HX
 workstation; this code ran on one A100 80 GB of a Perlmutter node at NERSC.
 The two columns therefore compare complete runs on different hardware, not
 kernels.
 
-k00 to k04 are runs of the code of 14 October 2026 (master 529bab9e), one
-after another on one A100, with the numerics of PARSEC 1.5. k00 was the first
-run of this code version on that node: its time includes compiling the CUDA
-kernels into CuPy's cache (the next case, k01, took 7.5 s). The code of
-28 November 2026 gives the SCF steps and total energies of k00 to k04 to the
-printed digits with `PARSEC_FORTRAN_NUMERICS=on PARSEC_ORBITAL_GROUP=abelian`
-in the environment (`run_benchmark.sh --fortran-numerics --abelian`).
+All seven are runs of the code of 4 December 2026 at its defaults
+(`main.py --device gpu --gpus 1`, 16 CPU threads), four processes side by side
+on one node with one A100 each, after two throwaway runs of k04 on every GPU,
+one with `Eigensolver: chebff` and one as the input gives it, which compile the
+kernels of both first solves into CuPy's cache. The differences above are those
+of the numerics; with PARSEC 1.5's numerics on the route of the Fortran runs
+(`run_benchmark.sh --fortran-numerics --abelian`, the same code) the two
+programs agree:
 
-k05 and k06 are runs of the code of 28 November 2026 at its defaults
-(`main.py --device gpu --gpus 1`, 28 CPU threads), one after the other on one
-A100 after a discarded run of k04 with `Eigensolver: chebff` on that GPU
-(it compiles the kernels of the CHEBFF first solve), with a second process on
-another GPU of the node at the same time. Their differences from Fortran
-PARSEC come from the numerics, their steps and times mostly from the first
-solve:
+| Case | SCF steps | Total energy (Ry) | Difference from Fortran PARSEC (Ry) |
+|---|---:|---:|---:|
+| k00 | 10 | -16.05943063 | +0.0e+00 |
+| k01 | 16 | -71.08399749 | -1.0e-07 |
+| k02 | 13 | -441.84362610 | +2.5e-07 |
+| k03 | 16 | -1082.61328393 | -1.1e-06 |
+| k04 | 11 | -2258.73457616 | -1.9e-07 |
+| k05 | 44 | -5484.94139062 | +1.9e-06 |
+| k06 | 35 | -9437.85232426 | +3.4e-06 |
+
+These seven are the references of `run_benchmark.sh` under PARSEC 1.5's
+numerics, and k00 to k04 are what this folder held as its outputs before
+4 December 2026. The differences of the first table come from the numerics, and
+the steps and times of k05 and k06 mostly from the first solve:
 
 - **Numerics.** Since 22 to 25 November 2026 the defaults of the code depart
   from PARSEC 1.5 where that is more accurate (`PARSEC_FORTRAN_NUMERICS` in
@@ -278,21 +295,19 @@ solve:
   numerics, on the default route of weighted D2d sectors and from random first
   vectors) the same code gives -5484.94140657 Ry in 51 steps and
   -9437.85231669 Ry in 24 steps, -1.4e-5 and +1.1e-5 Ry from Fortran PARSEC;
-  with `PARSEC_ORBITAL_GROUP=abelian` added (the route of the earlier outputs
-  of 14 October 2026; `PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ` at 1 or 0 alike)
-  it gives those outputs to the printed digits: -5484.94139062 Ry in 44 steps
-  and -9437.85232426 Ry in 35 steps, +1.9e-6 and +3.4e-6 Ry from Fortran
-  PARSEC. These are the references of `run_benchmark.sh` for k05 and k06 under
-  PARSEC 1.5's numerics.
+  `PARSEC_ORBITAL_GROUP=abelian` added gives the route of the Fortran runs and
+  the values of the table above (`PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ` at 1 or
+  0 alike). Both sets are references of `run_benchmark.sh` under PARSEC 1.5's
+  numerics.
 - **First solve.** Since 28 November 2026 the CHEBFF first solve starts from
   the pseudo-atomic orbitals of the tables (`PARSEC_ATOMIC_START=auto`) and
   solves the Rayleigh-Ritz problem of its cycles in the filtered basis
-  (`PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1`). Against the same code with
-  `PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=0 PARSEC_ATOMIC_START=off`, run side by
-  side on the same node, k05 takes 12 instead of 41 SCF steps and 5.0 instead
-  of 12.5 s, k06 12 instead of 24 steps and 6.6 instead of 14.0 s, with total
-  energies 3.7e-6 and 1.1e-5 Ry above those runs (the SCF criterion is 2e-4
-  Ry). The earlier outputs took 94.7 and 129.2 s; the rest of the difference
+  (`PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1`). Against the code of 28 November
+  2026 with `PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=0 PARSEC_ATOMIC_START=off`,
+  run side by side on the same node, k05 took 12 instead of 41 SCF steps and
+  5.0 instead of 12.5 s, k06 12 instead of 24 steps and 6.6 instead of 14.0 s,
+  with total energies 3.7e-6 and 1.1e-5 Ry above those runs (the SCF criterion
+  is 2e-4 Ry). The earlier outputs took 94.7 and 129.2 s; the rest of the difference
   comes from the other changes of the code between 14 October and 27 November
   2026, the weighted D2d sectors among them.
 
@@ -304,15 +319,24 @@ needs 12 SCF steps instead of 11 and its basis is there in host memory.
 
 | Case | Formula | Valence electrons | Grid points | States computed | SCF steps | Total energy (Ry) | 1 GPU | 2 GPUs | 4 GPUs | 8 GPUs | 16 GPUs |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| k06 | C795H300 | 3,480 | 2,710,168 | 1,767 | 10 | -9437.81996163 | 18.8 | 12.2 | 9.0 | 5.9 | 4.9 |
-| k07 | C1213H412 | 5,264 | 4,125,288 | 2,659 | 10 | -14346.75100522 | 38.9 | 23.3 | 14.7 | 9.4 | 7.2 |
-| k08 | C1653H508 | 7,120 | 4,778,880 | 3,587 | 9 | -19488.31722277 | 56.6 | 32.3 | 19.5 | 12.3 | 9.0 |
-| k09 | C2455H636 | 10,456 | 7,699,168 | 5,255 | 12 | -28808.04030869 | 359.2 (a) | 87.1 | 49.2 | 30.2 | 20.5 |
-| k10 | C3469H804 | 14,680 | 10,419,384 | 7,368 | 10 | -40596.27456801 |  | 152.8 | 83.9 | 49.8 | 31.2 |
-| k11 | C4601H988 | 19,392 | 11,493,600 | 9,724 | 10 | -53752.09127159 |  |  | 132.2 | 76.8 | 45.7 |
-| k12 | C5659H1132 | 23,768 | 15,147,328 | 11,911 | 10 | -66016.14126698 |  |  |  | 129.0 | 73.9 |
-| k13 | C7067H1308 | 29,576 | 16,522,040 | 14,815 | 11 | -82319.08244905 |  |  |  | 196.8 | 111.2 |
-| k14 | C9449H1572 | 39,368 | 22,640,800 | 19,711 | 10 | -109862.37132558 |  |  |  |  | 208.5 |
+| k06 | C795H300 | 3,480 | 2,710,168 | 1,767 | 10 | -9437.81265255 | 18.8 | 12.2 | 9.0 | 5.9 | 4.9 |
+| k07 | C1213H412 | 5,264 | 4,125,288 | 2,659 | 10 | -14346.81846912 | 38.9 | 23.3 | 14.7 | 9.4 | 7.2 |
+| k08 | C1653H508 | 7,120 | 4,778,880 | 3,587 | 10 | -19488.30454746 | 56.6 | 32.3 | 19.5 | 12.3 | 9.0 |
+| k09 | C2455H636 | 10,456 | 7,699,168 | 5,255 | 10 | -28807.98632802 | 359.2 (a) | 87.1 | 49.2 | 30.2 | 20.5 |
+| k10 | C3469H804 | 14,680 | 10,419,384 | 7,368 | 10 | -40596.34024843 |  | 152.8 | 83.9 | 49.8 | 31.2 |
+| k11 | C4601H988 | 19,392 | 11,493,600 | 9,724 | 10 | -53752.38282052 |  |  | 132.2 | 76.8 | 45.7 |
+| k12 | C5659H1132 | 23,768 | 15,147,328 | 11,911 | 10 | -66016.74505438 |  |  |  | 129.0 | 73.9 |
+| k13 | C7067H1308 | 29,576 | 16,522,040 | 14,815 | 10 | -82319.84310243 |  |  |  | 196.8 | 111.2 |
+| k14 | C9449H1572 | 39,368 | 22,640,800 | 19,711 | 10 | -109863.32401939 |  |  |  |  | 208.5 |
+
+The SCF steps and the total energies are those of the outputs of the folder,
+runs of the code of 4 December 2026 at its defaults on 16 GPUs (the weighted
+D2d sectors); the states computed and the times are of the dated series of
+5 November 2026 (the four sectors of D2 with the numerics of PARSEC 1.5),
+where k08 took 9 SCF steps, k09 12 and k13 11 and the total energies were
+-9437.81996163, -14346.75100522, -19488.31722277, -28808.04030869,
+-40596.27456801, -53752.09127159, -66016.14126698, -82319.08244905 and
+-109862.37132558 Ry.
 
 Measured on Perlmutter at NERSC: nodes of four A100-SXM4-80GB, one MPI rank
 per node, launched with `scripts/run_multi_gpu_scf.sh`. Runs on 1, 2 and
@@ -377,15 +401,17 @@ Notes:
   the end of input parsing to the final report and includes CUDA
   initialization.
 - **Version of the benchmark references.** The times and memory peaks of the
-  two GPU tables (the A100 columns of `run_benchmark.sh`), the total energies
-  in the table and the `gpu_benchmark/` outputs (the runs on 16 GPUs, the
-  references of `run_benchmark.sh` under PARSEC 1.5's numerics) are a dated
+  two GPU tables (the A100 columns of `run_benchmark.sh`) and the total
+  energies that `run_benchmark.sh` holds for PARSEC 1.5's numerics are a dated
   series, kept as it was measured on 5 November 2026: inputs with
   `FF_MaxIter: 3` and `Chebyshev_Degree_Decrease_After` at its default 4, the
   orbitals in the four sectors of D2 and the numerics of PARSEC 1.5 (the
-  defaults of that date), the first solves from random vectors. A case takes
+  defaults of that date), the first solves from random vectors. The
+  `gpu_benchmark/` outputs are of 4 December 2026, the code at its defaults on
+  16 GPUs. A case takes
   the same number of SCF steps at every GPU count, with total energies within
-  1e-10 Ry of each other. Against the series of 23 October 2026 (`FF_MaxIter: 4`,
+  1e-10 Ry of each other (k07 at the defaults gives -14346.81846912 Ry in 10
+  steps on 8 GPUs as well as on 16). Against the series of 23 October 2026 (`FF_MaxIter: 4`,
   `Chebyshev_Degree_Decrease_After` 5) the first eigensolve is 24 to 36 %
   shorter (13 % for k09 on one GPU), k08 and k10 take one SCF step fewer and
   k09 and k13 one more, the total energies move by -3.0e-5 to +1.1e-4 Ry

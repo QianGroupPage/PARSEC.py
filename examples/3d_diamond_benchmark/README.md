@@ -35,7 +35,12 @@ exchange-correlation potential its zero average (`Zero_Average_Vxc`). Total ener
 convention; eigenvalues are now those of Fortran PARSEC 1.5. So is the Fermi level wherever the count of electrons
 fixes it; in a gap Fortran prints the level where its bisection stops, anywhere the thermal tails are below its
 tolerance of 1e-10, and this code the root of the count (`PARSEC_FERMI_GAP_ROOT`, default `on`; `off` keeps the level
-of the bisection).
+of the bisection). Since 30 November 2026 a bulk cell of the command line or of the k-point pools decides its mixing
+by its class (`PARSEC_BULK_METAL_PRECONDITIONER=auto`, `src/parsec_python/Mixer/metal_class.py`): the header and a
+NOTE of the first iteration report the check, which for diamond finds no state that screens as a metal and keeps the
+plain Anderson mixer of these inputs (a 64-atom cell: 8 SCF steps at -729.40540283 Ry, the same as with the rule
+switched off). The MPI full-SCF runner of the Gamma cells takes the plain mixer with no line of the rule: the density
+command of that runner gives no local density of states for its checks.
 
 ## Running
 
@@ -61,12 +66,21 @@ stages of the periodic preparation.
 Every run is a first calculation in a new process (no SCF or symmetry cache), with the software on node-local
 storage and one warm-up run per allocation; program time is the code's own wall time from start to the end of the
 SCF. GPU memory is the largest nvidia-smi reading of any GPU (it includes CuPy's pool cache), host memory the largest
-resident memory of any rank. Code: the round's integration head (244c4ccd for most rows, d1391c63 for n = 9 and
-k3 n = 7; the two differ in no code path these runs take). All tables below predate 22 November 2026, since when a
-`martins_new` projector is zero beyond the largest cutoff radius of its channels (`PARSEC_PROJECTOR_TAIL=auto`;
-`off` restores the former projector): the carbon projector of these inputs changes by 2.1e-5 of its size and the
-energy per atom by 1.1e-7 Ry ("Energy per atom" below); the cubic-spline default of that day does not reach these
-inputs, which name `Cubic_Spline`.
+resident memory of any rank.
+
+The times, the memory and the SCF counts of the tables of this section are those of November 2026 and keep the code
+they name: the round's integration head (244c4ccd for most rows, d1391c63 for n = 9 and k3 n = 7; the two differ in
+no code path these runs take). They predate the numerics of the code since 22 November 2026: a `martins_new`
+projector that is zero beyond the largest cutoff radius of its channels (`PARSEC_PROJECTOR_TAIL=auto`; `off`
+restores the former projector; the carbon projector of these inputs changes by 2.1e-5 of its size), the exact
+Kleinman-Bylander quadrature on the logarithmic mesh (23 November 2026) and the local potential and projectors
+Fourier-filtered to the grid (24 November 2026), and the report lines of 29 and 30 November 2026; the cubic-spline
+default of 22 November does not reach these inputs, which name `Cubic_Spline`. Together these raise the energy per
+atom of every cell of this page by 4.27e-4 Ry (0.006 eV), 4.22e-4 Ry of it the filter: carbon on this grid of
+0.198 Angstrom per point carries a large egg-box term of the placement of its atoms, which the filter removes
+("Energy per atom" below). The energies of this page - the agreements of the symmetry routes of each section and the
+"Energy per atom" table at the end - are of the code of 4 December 2026, which has all of these; where a number of
+this page comes from the runs of November, the text says so.
 
 ### Gamma point
 
@@ -110,8 +124,12 @@ the code with the periodic Hartree solve by the FFT of the stencil symbol and th
 
 n = 16 was the largest cube that fits with the point group alone (n = 17 would need about 1.4 times the memory;
 with the translations below n = 20 fits). The energy per atom is
--11.4039349 Ry from n = 10 on; the energies of the two codes agree within 3e-10 Ry. SCF to 1e-7 Ry, the sectors
-give the energy of the one sector of the identity within 4e-14 Ry (n = 1), 5e-13 Ry (n = 2) and 9e-13 Ry (n = 3).
+-11.4039349 Ry from n = 10 on in those runs (-11.4035082 Ry with the code of 4 December 2026, below); the energies of
+the two codes agree within 3e-10 Ry. SCF to 1e-7 Ry,
+the sectors give the energy of the one sector of the identity to the last digit printed, 1e-8 Ry: -90.09436024
+(n = 1), -729.40540343 (n = 2) and -2463.03236535 Ry (n = 3), each in the same number of SCF steps on both routes
+(A100, 4 December 2026; in the runs of November 2026, which compared them in full precision, they agreed within
+4e-14, 5e-13 and 9e-13 Ry).
 
 Of the 690.7 s of n = 16 on code 51b2e6b0, the setup took 239.6 s (153 s the local ionic potential of the root,
 on the host; 30 s the finite differences) and the periodic Hartree solves 84 s (CG on the GPU, about 9 s a step).
@@ -154,10 +172,14 @@ and settings as above, first runs; "before" is the program time of the table abo
 
 n = 20 is the largest cube that fits (n = 22 would need about 1.8 times the memory; an odd n has the three
 translations only, so n = 15 takes more time and memory than n = 16). The energy per atom is -11.4039349 Ry from
-n = 10 on, as above. SCF to 1e-7 Ry, the translations give the energy of the point group alone within 1e-14 Ry
-(n = 1, 96 operations), 2e-13 Ry (n = 2), 2e-12 Ry (n = 3) and 2e-12 Ry (n = 4); at the 2e-4 Ry of the series the
-two SCFs take different paths (7 to 8 steps instead of 9 to 10) and their energies differ by up to 5e-4 Ry for
-32,768 atoms (1.5e-8 Ry per atom). The ten sectors of n = 16 hold 2,054 states each, on 16 GPUs six of them on two
+n = 10 on in these runs, as above (-11.4035082 Ry with the code of 4 December 2026). SCF to 1e-7 Ry, the
+translations give the energy of the point group alone to the last digit printed, 1e-8 Ry, for n = 1 (96 operations),
+2, 3 and 4, the energies of the section above (A100, 4 December 2026; n = 4 in 16 SCF steps against 17 with the
+point group alone; in the runs of November 2026, in full precision, within 1e-14, 2e-13, 2e-12 and 2e-12 Ry); at
+the 2e-4 Ry of the
+series the two SCFs take different paths (7 to 8 steps instead of 9 to 10) and their energies differed by up to
+5e-4 Ry for 32,768 atoms (1.5e-8 Ry per atom) in those runs. The ten sectors of n = 16 hold 2,054 states each, on
+16 GPUs six of them on two
 GPUs and four on one (the placement by count of these runs, `PARSEC_SECTOR_PLACEMENT=cyclic` since 2026-11-18; the
 default placement by the cost of the sectors groups them otherwise, `src/parsec_python/acceleration/MULTI_GPU.md`);
 its first eigensolve takes 71 s and a later SCF step 12 s.
@@ -185,8 +207,12 @@ above (code 6275754b):
 
 (*) the first item of the allocation: its first eigensolve (13.4 s) compiles the GPU kernels of the code; the same
 cell took 4.1 s after another one. The energies are those of the table above within 2e-9 Ry; SCF to 1e-7 Ry the
-projectors of one atom per orbit give those of every atom within 1e-14 (8 and 64 atoms), 5e-11 (216) and 1.2e-10 Ry
-(512). At n = 16 the SCF is 30.2 s instead of 142.9 s (the first eigensolve 11.7 s instead of 70.7, a later step
+projectors of one atom per orbit and the binned density give the energy of every atom and of the readable sum
+(`PARSEC_SECTOR_PROJECTOR_ORBITS=off`, `PARSEC_PERIODIC_DENSITY_BINS=off`) to the last digit printed, 1e-8 Ry, for
+8, 64, 216 and 512 atoms, in the same number of SCF steps (A100, 4 December 2026; in the runs of November 2026, in
+full precision, the projectors of one atom per orbit agreed within 1e-14 (8 and 64 atoms), 5e-11 (216) and
+1.2e-10 Ry (512)). At n = 16 the SCF is 30.2 s instead of 142.9 s (the first eigensolve 11.7 s instead of 70.7, a
+later step
 2.8 s instead of 11.8): the projectors of every atom in each of the ten sectors had cost more than the stencil. The
 setup is now the larger part (n = 20: 70.2 s of 195.5, of it 8.2 s the density instead of 36.4).
 With the defaults of 2026-11-21, among them the runner's 24 MiB floor for sharing a sector among the GPUs of a rank
@@ -377,17 +403,29 @@ the sectors agree with one sector of the identity (`PARSEC_PERIODIC_SYMMETRY=off
 
 ### Energy per atom
 
-| case | E/atom (Ry) |
-|---|---|
-| Gamma n = 6, 7, 8, 9 | -11.4039330, -11.4039345, -11.4039348, -11.4039348 |
-| 2x2x2 n = 6, 7 | -11.4039108, -11.4039172 |
-| 3x3x3 n = 6, 7 | -11.4039207, -11.4039244 |
-| 4x4x4 n = 6 | -11.4039169 |
+The code of 4 December 2026 at its defaults, 16 A100 (the Gamma cells with `run_mpi_case.py`, one rank per node on
+its four GPUs; the meshes with `run_mpi_kpoints.py`, one rank per GPU), and the same runs of November 2026 beside
+them:
 
-With the projector tail rule of 22 November 2026 (code of that day, one node of four A100) Gamma n = 6 gives
--11.4039329 and 2x2x2 n = 6 -11.4039107 Ry/atom, 1.1e-7 Ry/atom above the table, in 7 and 8 SCF steps as with
-`PARSEC_PROJECTOR_TAIL=off`, which gave the values of the table to every digit (since 23 November 2026 together
-with `PARSEC_KB_QUADRATURE=trapezoid`).
+| case | E/atom (Ry) | E/atom, November 2026 (Ry) |
+|---|---|---|
+| Gamma n = 6, 7, 8, 9 | -11.4035063, -11.4035078, -11.4035081, -11.4035081 | -11.4039330, -11.4039345, -11.4039348, -11.4039348 |
+| 2x2x2 n = 6, 7 | -11.4034842, -11.4034906 | -11.4039108, -11.4039172 |
+| 3x3x3 n = 6, 7 | -11.4034940, -11.4034978 | -11.4039207, -11.4039244 |
+| 4x4x4 n = 6 | -11.4034902 | -11.4039169 |
+
+The Gamma value is -11.4035082 Ry/atom from n = 10 on (n = 10 and 12 at the defaults), where November's runs gave
+-11.4039349. The whole column lies 4.27e-4 Ry per atom above November's, the same shift everywhere, so every
+difference between the cases of the table is the same to 1e-8 Ry per atom: it is the constant per-atom offset of the
+numerics of 23 and 24 November 2026. With the three switches that restore them and the projector of before, n = 6 at
+Gamma gives -11.4039333 and n = 8 -11.4039350 Ry/atom, the November values within 3e-7 Ry per atom
+(`PARSEC_KB_QUADRATURE=trapezoid`, `PARSEC_LOCAL_FILTER=off`, `PARSEC_PROJECTOR_TAIL=off`; A100, 4 December 2026,
+the same 7 and 8 SCF steps). Of the shift, 4.22e-4 Ry per atom is the Fourier filter of the local potential and the
+projectors alone (`PARSEC_LOCAL_FILTER=off` on the defaults: -11.4039278 Ry/atom at n = 6) - the egg-box term of
+carbon on this coarse grid, which the filter removes - and 5.5e-6 Ry per atom the exact Kleinman-Bylander quadrature
+with the projector tail rule of 22 November 2026, which by itself moved the energy per atom by 1.1e-7 Ry (code of
+that day, one node of four A100: Gamma n = 6 -11.4039329 and 2x2x2 n = 6 -11.4039107 Ry/atom, in 7 and 8 SCF steps
+as with `PARSEC_PROJECTOR_TAIL=off`).
 
 A Gamma-centred m x m x m mesh on an n-cell supercell samples the same k-points as the Gamma point of the
 (m n)-cell supercell, but the k-point runs discretize the Bloch operator `-(grad + ik)^2` on u, which differs from

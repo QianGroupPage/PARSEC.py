@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 23-Nov-2026 04:12:34 -0800
+ starting run on 04-Dec-2026 13:16:09 -0800
  input file: examples/ml_initial_density/small_molecules/C3H8O/sad/parsec.in
 
  =================================================================
@@ -58,6 +58,7 @@
  -----------------
  Exchange-Correlation functional is pbe
  GGA, Perdew-Burke-Ernzerhof parametrization
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
 
  Other input data:
  -----------------
@@ -78,6 +79,7 @@
   pseudopotential file   : examples/ml_initial_density/pseudopotentials/H_POTRE.DAT
   radial points/channels : 773 / 1
   selected local channel : l=0
+  Fourier filter         : local potential filtered to the grid, projectors as the file gives them (PARSEC_LOCAL_FILTER=off: the tables)
  There are      8 H  atoms
  and their initial coordinates are:
 
@@ -99,6 +101,7 @@
   radial points/channels : 921 / 3
   selected local channel : l=1
   KB quadrature          : logarithmic mesh (default); PARSEC_KB_QUADRATURE=trapezoid: pseudo.f90
+  Fourier filter         : local potential and projectors filtered to the grid (PARSEC_LOCAL_FILTER=off: the tables)
  There are      3 C  atoms
  and their initial coordinates are:
 
@@ -115,6 +118,7 @@
   radial points/channels : 945 / 3
   selected local channel : l=1
   KB quadrature          : logarithmic mesh (default); PARSEC_KB_QUADRATURE=trapezoid: pseudo.f90
+  Fourier filter         : local potential and projectors filtered to the grid (PARSEC_LOCAL_FILTER=off: the tables)
  There are      1 O  atoms
  and their initial coordinates are:
 
@@ -212,19 +216,19 @@
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.056590
- Grid-domain construction      :     0.013103
- Finite-difference construction:     0.001853
- Local ionic potential setup   :     0.257890
- Nonlocal ionic projector setup:     0.007068
- Initial valence-density setup :     0.006966
- Core-density setup            :     0.000319
- Ion-ion energy setup           :     0.000260
- Hartree boundary estimate/tail :     0.063597
- Preparation wall time          :     0.142890
+ Pseudopotential loading       :     0.062194
+ Grid-domain construction      :     0.013266
+ Finite-difference construction:     0.001781
+ Local ionic potential setup   :     0.141626
+ Nonlocal ionic projector setup:     0.006856
+ Initial valence-density setup :     0.057985
+ Core-density setup            :     0.000178
+ Ion-ion energy setup           :     0.000272
+ Hartree boundary estimate/tail :     0.115514
+ Preparation wall time          :     0.253723
  --------------------------------------------------
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.265280, wait at its join [sec] = 0.000032.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.199878, wait at its join [sec] = 0.000027.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -248,7 +252,7 @@
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 28
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.043018
+ Backend initialization [sec] =     0.050021
 
  Execution resources:
  --------------------
@@ -258,642 +262,688 @@
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.35,      tdiag_sum =        0.35
- Iteration time [sec]       :       0.38
+ Diagonalization time [sec] :       0.30,      tdiag_sum =        0.30
+ Iteration time [sec]       :       0.32
 
- Eigensolver residual max [Ry] :   1.5825e-02
+ Eigensolver residual max [Ry] :   1.5665e-02
 
- Fermi level at    -0.4805 [Ry]
+ Fermi level at    -0.4811 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -2.2219807863       -30.2318261828    1.0000        1
-    2        -1.8492894675       -25.1610626375    1.0000        1
-    3        -1.6035372982       -21.8174077713    1.0000        1
-    4        -1.4637961950       -19.9161182701    1.0000        1
-    5        -1.2570696568       -17.1034383365    1.0000        1
-    6        -1.2241300252       -16.6552682975    1.0000        2
-    7        -1.1563519836       -15.7330938178    1.0000        1
-    8        -1.0940202618       -14.8850208780    1.0000        1
-    9        -1.0787444419       -14.6771811277    1.0000        2
-   10        -1.0228350034       -13.9164884891    1.0000        1
-   11        -0.9570930276       -13.0220163154    1.0000        2
-   12        -0.9461365833       -12.8729451246    1.0000        1
-   13        -0.8028549157       -10.9234834124    1.0000        2
-   14        -0.1580887035        -2.1509232820    0.0000        1
-   15        -0.1456196583        -1.9812719467    0.0000        1
-   16        -0.0966442377        -1.3149221688    0.0000        1
-   17        -0.0898270034        -1.2221682435    0.0000        2
-   18        -0.0383199563        -0.5213736613    0.0000        1
-   19         0.0005075615         0.0069057808    0.0000        2
+    1        -2.2217517871       -30.2287104650    1.0000        1
+    2        -1.8490842145       -25.1582700053    1.0000        1
+    3        -1.6028999117       -21.8087356181    1.0000        1
+    4        -1.4624376249       -19.8976338365    1.0000        1
+    5        -1.2544634175       -17.0679783654    1.0000        1
+    6        -1.2232845787       -16.6437653213    1.0000        2
+    7        -1.1557817133       -15.7253348343    1.0000        1
+    8        -1.0927282472       -14.8674419855    1.0000        1
+    9        -1.0779767928       -14.6667366477    1.0000        2
+   10        -1.0211929351       -13.8941468359    1.0000        1
+   11        -0.9563140303       -13.0114174340    1.0000        2
+   12        -0.9434095632       -12.8358418350    1.0000        1
+   13        -0.8040077833       -10.9391690976    1.0000        2
+   14        -0.1580469990        -2.1503558588    0.0000        1
+   15        -0.1453722423        -1.9779056549    0.0000        1
+   16        -0.0961749425        -1.3085370324    0.0000        1
+   17        -0.0896608052        -1.2199069834    0.0000        2
+   18        -0.0382410894        -0.5203006144    0.0000        1
+   19         0.0007095810         0.0096544168    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.1930E+00   8.7366E-15
+ Max and min values of charge density [e/bohr^3]:   1.1950E+00   8.5139E-15
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -33.35567929 [Ry]
-   Hartree Energy                =         224.11267039 [Ry]
-   Integral_{Vxc*rho}            =         -31.98094632 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -24.64460709 [Ry]
-   Electron-Ion energy           =        -502.00236215 [Ry]
+   Eigenvalue Energy             =         -33.33066520 [Ry]
+   Hartree Energy                =         224.03093327 [Ry]
+   Integral_{Vxc*rho}            =         -31.96406417 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -24.63165339 [Ry]
+   Electron-Ion energy           =        -501.83256575 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
 
-   Total Energy =           -75.16514442 [Ry]
-   Energy/atom  =           -85.22349350 [eV]
+   Total Energy =           -75.14994017 [Ry]
+   Energy/atom  =           -85.20625466 [eV]
 
-  0-  1    SRE of pot. & charge weighted pot =  11.1709973658   0.8093018378
+  0-  1    SRE of pot. & charge weighted pot =  11.1438446826   0.8054028220
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.03,      tdiag_sum =        0.38
+ Diagonalization time [sec] :       0.03,      tdiag_sum =        0.33
  Iteration time [sec]       :       0.05
 
- Fermi level at    -0.3302 [Ry]
+ Fermi level at    -0.3317 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.9866797977       -27.0303679914    1.0000        1
-    2        -1.6006616609       -21.7782824253    1.0000        1
-    3        -1.3768388264       -18.7329937043    1.0000        1
-    4        -1.2569571102       -17.1019070494    1.0000        1
-    5        -1.0363865542       -14.1008681789    1.0000        1
-    6        -1.0239814984       -13.9320874705    1.0000        2
-    7        -0.9175470992       -12.4839623229    1.0000        1
-    8        -0.8816466023       -11.9955073409    1.0000        1
-    9        -0.8754064768       -11.9106054418    1.0000        2
-   10        -0.8006142067       -10.8929967739    1.0000        1
-   11        -0.7627983148       -10.3784813114    1.0000        2
-   12        -0.7082931966        -9.6368955737    1.0000        1
-   13        -0.5809949480        -7.9049010639    1.0000        2
-   14        -0.0793340799        -1.0794036247    0.0000        1
-   15        -0.0691450825        -0.9407741638    0.0000        1
-   16        -0.0260502430        -0.3544343968    0.0000        2
-   17        -0.0208183552        -0.2832503776    0.0000        1
-   18         0.0186407965         0.2536229494    0.0000        1
-   19         0.0528268640         0.7187517463    0.0000        2
+    1        -1.9884322914       -27.0542120699    1.0000        1
+    2        -1.6008992114       -21.7815144905    1.0000        1
+    3        -1.3767400899       -18.7316503153    1.0000        1
+    4        -1.2563810061       -17.0940686927    1.0000        1
+    5        -1.0351906205       -14.0845965439    1.0000        1
+    6        -1.0235026858       -13.9255728425    1.0000        2
+    7        -0.9176816688       -12.4857932500    1.0000        1
+    8        -0.8811419453       -11.9886410794    1.0000        1
+    9        -0.8750837406       -11.9062143579    1.0000        2
+   10        -0.8001712982       -10.8869706487    1.0000        1
+   11        -0.7622855497       -10.3715047318    1.0000        2
+   12        -0.7072732346        -9.6230181752    1.0000        1
+   13        -0.5841220547        -7.9474478517    1.0000        2
+   14        -0.0790752496        -1.0758820309    0.0000        1
+   15        -0.0691425370        -0.9407395303    0.0000        1
+   16        -0.0259589921        -0.3531928554    0.0000        2
+   17        -0.0208491280        -0.2836690659    0.0000        1
+   18         0.0185545292         0.2524492132    0.0000        1
+   19         0.0528913625         0.7196293001    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.1050E+00   1.7333E-12
+ Max and min values of charge density [e/bohr^3]:   1.1083E+00   1.7303E-12
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -27.61761258 [Ry]
-   Hartree Energy                =         218.43111125 [Ry]
-   Integral_{Vxc*rho}            =         -30.99831422 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.89018349 [Ry]
-   Electron-Ion energy           =        -492.92289467 [Ry]
+   Eigenvalue Energy             =         -27.61781079 [Ry]
+   Hartree Energy                =         218.38196555 [Ry]
+   Integral_{Vxc*rho}            =         -30.98925926 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.88327291 [Ry]
+   Electron-Ion energy           =        -492.81528043 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.50805840 [eV]
+   (E(new)-E(old))/atom  =            -0.50269362 [eV]
 
-   Total Energy =           -75.61324015 [Ry]
-   Energy/atom  =           -85.73155190 [eV]
+   Total Energy =           -75.59330428 [Ry]
+   Energy/atom  =           -85.70894828 [eV]
 
-  0-  2    SRE of pot. & charge weighted pot =   4.9281126471   0.3189016366
+  0-  2    SRE of pot. & charge weighted pot =   4.9164373700   0.3177577786
 
  SCF iter #   3
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.35
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2411 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8434255567       -25.0812794392    1.0000        1
+    2        -1.4360885766       -19.5391339559    1.0000        1
+    3        -1.2188277426       -16.5831264998    1.0000        1
+    4        -1.1069173166       -15.0604956267    1.0000        1
+    5        -0.8913477373       -12.1274990439    1.0000        1
+    6        -0.8824323482       -12.0061980433    1.0000        2
+    7        -0.7623863945       -10.3728768069    1.0000        1
+    8        -0.7328169618        -9.9705610193    1.0000        1
+    9        -0.7313838802        -9.9510627977    1.0000        2
+   10        -0.6496369544        -8.8388304740    1.0000        1
+   11        -0.6235244847        -8.4835494336    1.0000        2
+   12        -0.5505307080        -7.4904107067    1.0000        1
+   13        -0.4420067512        -6.0138554558    1.0000        2
+   14        -0.0400875466        -0.5454231410    0.0000        1
+   15        -0.0297489159        -0.4047577997    0.0000        1
+   16         0.0030303798         0.0412307418    0.0000        2
+   17         0.0139966434         0.1904355311    0.0000        1
+   18         0.0500416247         0.6808563375    0.0000        1
+   19         0.0702013686         0.9551457805    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0639E+00   4.0328E-12
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.74265083 [Ry]
+   Hartree Energy                =         214.46935605 [Ry]
+   Integral_{Vxc*rho}            =         -30.30929023 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.36111638 [Ry]
+   Electron-Ion energy           =        -486.79942546 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.09914487 [eV]
+
+   Total Energy =           -75.68074775 [Ry]
+   Energy/atom  =           -85.80809315 [eV]
+
+  0-  3    SRE of pot. & charge weighted pot =   0.9778705887   0.0396019378
+
+ SCF iter #   4
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.37
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2432 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8542388904       -25.2284034952    1.0000        1
+    2        -1.4406944283       -19.6018002528    1.0000        1
+    3        -1.2147999389       -16.5283250086    1.0000        1
+    4        -1.0994854910       -14.9593796939    1.0000        1
+    5        -0.8942623626       -12.1671548530    1.0000        1
+    6        -0.8766753450       -11.9278694092    1.0000        2
+    7        -0.7657872203       -10.4191477615    1.0000        1
+    8        -0.7278551583        -9.9030517123    1.0000        1
+    9        -0.7248136031        -9.8616689210    1.0000        2
+   10        -0.6470255947        -8.8033008366    1.0000        1
+   11        -0.6128688852        -8.3385714779    1.0000        2
+   12        -0.5554792161        -7.5577391177    1.0000        1
+   13        -0.4451173334        -6.0561774150    1.0000        2
+   14        -0.0412267751        -0.5609232571    0.0000        1
+   15        -0.0292703094        -0.3982459763    0.0000        1
+   16         0.0012015695         0.0163483145    0.0000        2
+   17         0.0101042419         0.1374762942    0.0000        1
+   18         0.0479454710         0.6523364894    0.0000        1
+   19         0.0672976877         0.9156388792    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0641E+00   9.9074E-13
+
+ Hartree potential time [sec]:       0.02
+
+   Eigenvalue Energy             =         -23.71820693 [Ry]
+   Hartree Energy                =         214.51479976 [Ry]
+   Integral_{Vxc*rho}            =         -30.28568075 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.34250578 [Ry]
+   Electron-Ion energy           =        -486.93314547 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00924850 [eV]
+
+   Total Energy =           -75.68890472 [Ry]
+   Energy/atom  =           -85.81734165 [eV]
+
+  0-  4    SRE of pot. & charge weighted pot =   0.4674538983   0.0145471177
+
+ SCF iter #   5
 
  Diagonalization time [sec] :       0.02,      tdiag_sum =        0.40
  Iteration time [sec]       :       0.05
 
- Fermi level at    -0.2394 [Ry]
+ Fermi level at    -0.2420 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.8409823261       -25.0480373325    1.0000        1
-    2        -1.4355732144       -19.5321220408    1.0000        1
-    3        -1.2186401628       -16.5805743275    1.0000        1
-    4        -1.1071489517       -15.0636472077    1.0000        1
-    5        -0.8919628488       -12.1358681283    1.0000        1
-    6        -0.8826698824       -12.0094298863    1.0000        2
-    7        -0.7619435930       -10.3668521376    1.0000        1
-    8        -0.7328781976        -9.9713941811    1.0000        1
-    9        -0.7314095598        -9.9514121892    1.0000        2
-   10        -0.6497271374        -8.8400574855    1.0000        1
-   11        -0.6238944455        -8.4885830472    1.0000        2
-   12        -0.5506148394        -7.4915553816    1.0000        1
-   13        -0.4383463383        -5.9640526097    1.0000        2
-   14        -0.0402896849        -0.5481733954    0.0000        1
-   15        -0.0297601053        -0.4049100403    0.0000        1
-   16         0.0029804637         0.0405515924    0.0000        2
-   17         0.0140117096         0.1906405190    0.0000        1
-   18         0.0501692340         0.6825925644    0.0000        1
-   19         0.0701481670         0.9544219307    0.0000        2
+    1        -1.8529148797       -25.2103892704    1.0000        1
+    2        -1.4372844021       -19.5554041177    1.0000        1
+    3        -1.2110309868       -16.4770453999    1.0000        1
+    4        -1.0953397582       -14.9029736825    1.0000        1
+    5        -0.8916230767       -12.1312452573    1.0000        1
+    6        -0.8724118012       -11.8698604854    1.0000        2
+    7        -0.7630537837       -10.3819571697    1.0000        1
+    8        -0.7240181349        -9.8508459402    1.0000        1
+    9        -0.7206959662        -9.8056451768    1.0000        2
+   10        -0.6432021995        -8.7512804855    1.0000        1
+   11        -0.6080227584        -8.2726360459    1.0000        2
+   12        -0.5528858935        -7.5224548898    1.0000        1
+   13        -0.4426519443        -6.0226338236    1.0000        2
+   14        -0.0413782526        -0.5629842293    0.0000        1
+   15        -0.0287158981        -0.3907027658    0.0000        1
+   16         0.0016935574         0.0230422031    0.0000        2
+   17         0.0081012070         0.1102234026    0.0000        1
+   18         0.0467851760         0.6365497478    0.0000        1
+   19         0.0674961582         0.9183392286    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.0600E+00   4.0918E-12
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =         -23.73158299 [Ry]
-   Hartree Energy                =         214.49763521 [Ry]
-   Integral_{Vxc*rho}            =         -30.31391836 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.36462573 [Ry]
-   Electron-Ion energy           =        -486.87181477 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.10004990 [eV]
-
-   Total Energy =           -75.70148184 [Ry]
-   Energy/atom  =           -85.83160180 [eV]
-
-  0-  3    SRE of pot. & charge weighted pot =   0.9831298655   0.0398928985
-
- SCF iter #   4
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.43
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2418 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8523214313       -25.2023149301    1.0000        1
-    2        -1.4401606588       -19.5945378916    1.0000        1
-    3        -1.2146808394       -16.5267045649    1.0000        1
-    4        -1.0997996503       -14.9636540814    1.0000        1
-    5        -0.8951634586       -12.1794149855    1.0000        1
-    6        -0.8769095908       -11.9310565098    1.0000        2
-    7        -0.7654342761       -10.4143456738    1.0000        1
-    8        -0.7280181856        -9.9052698300    1.0000        1
-    9        -0.7248170502        -9.8617158215    1.0000        2
-   10        -0.6471570395        -8.8050892477    1.0000        1
-   11        -0.6132104214        -8.3432183513    1.0000        2
-   12        -0.5558921720        -7.5633577133    1.0000        1
-   13        -0.4420690407        -6.0147029536    1.0000        2
-   14        -0.0414995444        -0.5646345010    0.0000        1
-   15        -0.0293791885        -0.3997273631    0.0000        1
-   16         0.0011383203         0.0154877586    0.0000        2
-   17         0.0100837001         0.1371968074    0.0000        1
-   18         0.0479274474         0.6520912635    0.0000        1
-   19         0.0672153287         0.9145183196    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0603E+00   1.0011E-12
+ Max and min values of charge density [e/bohr^3]:   1.0596E+00   3.8481E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -23.71126763 [Ry]
-   Hartree Energy                =         214.54668419 [Ry]
-   Integral_{Vxc*rho}            =         -30.29120169 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.34670953 [Ry]
-   Electron-Ion energy           =        -487.01281619 [Ry]
+   Eigenvalue Energy             =         -23.63027117 [Ry]
+   Hartree Energy                =         214.29851533 [Ry]
+   Integral_{Vxc*rho}            =         -30.23908486 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.30650642 [Ry]
+   Electron-Ion energy           =        -486.57007134 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00930666 [eV]
+   (E(new)-E(old))/atom  =            -0.00097692 [eV]
 
-   Total Energy =           -75.70969009 [Ry]
-   Energy/atom  =           -85.84090846 [eV]
+   Total Energy =           -75.68976633 [Ry]
+   Energy/atom  =           -85.81831857 [eV]
 
-  0-  4    SRE of pot. & charge weighted pot =   0.4686572735   0.0145935105
-
- SCF iter #   5
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.45
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2406 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8509444183       -25.1835795669    1.0000        1
-    2        -1.4367046643       -19.5475163220    1.0000        1
-    3        -1.2108719714       -16.4748818684    1.0000        1
-    4        -1.0956124344       -14.9066836593    1.0000        1
-    5        -0.8924794633       -12.1428970821    1.0000        1
-    6        -0.8726058571       -11.8725007711    1.0000        2
-    7        -0.7626518552       -10.3764886117    1.0000        1
-    8        -0.7241435553        -9.8525523846    1.0000        1
-    9        -0.7206527923        -9.8050577611    1.0000        2
-   10        -0.6432892637        -8.7524650641    1.0000        1
-   11        -0.6083229885        -8.2767209165    1.0000        2
-   12        -0.5532422649        -7.5273036076    1.0000        1
-   13        -0.4395895180        -5.9809670644    1.0000        2
-   14        -0.0416427962        -0.5665835568    0.0000        1
-   15        -0.0288410157        -0.3924050910    0.0000        1
-   16         0.0016314580         0.0221972912    0.0000        2
-   17         0.0080817433         0.1099585831    0.0000        1
-   18         0.0467200691         0.6356639156    0.0000        1
-   19         0.0674112551         0.9171840541    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0557E+00   3.8288E-13
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =         -23.62222209 [Ry]
-   Hartree Energy                =         214.32838133 [Ry]
-   Integral_{Vxc*rho}            =         -30.24423215 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.31042318 [Ry]
-   Electron-Ion energy           =        -486.64604222 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00098037 [eV]
-
-   Total Energy =           -75.71055476 [Ry]
-   Energy/atom  =           -85.84188883 [eV]
-
-  0-  5    SRE of pot. & charge weighted pot =   0.5229065757   0.0165297167
+  0-  5    SRE of pot. & charge weighted pot =   0.5214680159   0.0164570151
 
  SCF iter #   6
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.42
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2434 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8546842459       -25.2344629124    1.0000        1
+    2        -1.4385562842       -19.5727090917    1.0000        1
+    3        -1.2126401279       -16.4989390516    1.0000        1
+    4        -1.0968637860       -14.9237092998    1.0000        1
+    5        -0.8931452151       -12.1519551670    1.0000        1
+    6        -0.8735642970       -11.8855411124    1.0000        2
+    7        -0.7646362679       -10.4034881333    1.0000        1
+    8        -0.7255367112        -9.8715073846    1.0000        1
+    9        -0.7220935706        -9.8246607022    1.0000        2
+   10        -0.6445655253        -8.7698296238    1.0000        1
+   11        -0.6092574764        -8.2894353722    1.0000        2
+   12        -0.5545604027        -7.5452379274    1.0000        1
+   13        -0.4443868457        -6.0462385448    1.0000        2
+   14        -0.0423146050        -0.5757240526    0.0000        1
+   15        -0.0292945644        -0.3985759846    0.0000        1
+   16         0.0014993889         0.0204003859    0.0000        2
+   17         0.0059558610         0.0810342536    0.0000        1
+   18         0.0451898971         0.6148447024    0.0000        1
+   19         0.0674792939         0.9181097775    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0587E+00   1.1677E-13
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.66898151 [Ry]
+   Hartree Energy                =         214.24384596 [Ry]
+   Integral_{Vxc*rho}            =         -30.22829148 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.29823750 [Ry]
+   Electron-Ion energy           =        -486.50206299 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00027898 [eV]
+
+   Total Energy =           -75.69001239 [Ry]
+   Energy/atom  =           -85.81859754 [eV]
+
+  0-  6    SRE of pot. & charge weighted pot =   0.5975012559   0.0169256713
+
+ SCF iter #   7
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.44
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2423 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8530017100       -25.2115706657    1.0000        1
+    2        -1.4368185039       -19.5490652001    1.0000        1
+    3        -1.2100377069       -16.4635310326    1.0000        1
+    4        -1.0940629998       -14.8856023628    1.0000        1
+    5        -0.8911120853       -12.1242928103    1.0000        1
+    6        -0.8711647208       -11.8528929578    1.0000        2
+    7        -0.7626494666       -10.3764561127    1.0000        1
+    8        -0.7229381479        -9.8361518526    1.0000        1
+    9        -0.7194298012        -9.7884179887    1.0000        2
+   10        -0.6422456736        -8.7382661863    1.0000        1
+   11        -0.6063941649        -8.2504777285    1.0000        2
+   12        -0.5525549581        -7.5179522492    1.0000        1
+   13        -0.4421269888        -6.0154913840    1.0000        2
+   14        -0.0425122447        -0.5784130996    0.0000        1
+   15        -0.0291360171        -0.3964188216    0.0000        1
+   16         0.0009246451         0.0125805359    0.0000        2
+   17         0.0049124340         0.0668375942    0.0000        1
+   18         0.0442382080         0.6018962097    0.0000        1
+   19         0.0663163920         0.9022875658    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0574E+00   6.2232E-14
+
+ Hartree potential time [sec]:       0.02
+
+   Eigenvalue Energy             =         -23.60907386 [Ry]
+   Hartree Energy                =         214.19049725 [Ry]
+   Integral_{Vxc*rho}            =         -30.21437901 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.28745397 [Ry]
+   Electron-Ion energy           =        -486.41619417 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00007126 [eV]
+
+   Total Energy =           -75.69007524 [Ry]
+   Energy/atom  =           -85.81866881 [eV]
+
+  0-  7    SRE of pot. & charge weighted pot =   0.8461328702   0.0189743027
+
+ SCF iter #   8
 
  Diagonalization time [sec] :       0.02,      tdiag_sum =        0.47
  Iteration time [sec]       :       0.05
 
- Fermi level at    -0.2420 [Ry]
+ Fermi level at    -0.2523 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.8527164860       -25.2076899650    1.0000        1
-    2        -1.4379923729       -19.5650366266    1.0000        1
-    3        -1.2124986384       -16.4970139748    1.0000        1
-    4        -1.0971496731       -14.9275990225    1.0000        1
-    5        -0.8940117159       -12.1637446038    1.0000        1
-    6        -0.8737701613       -11.8883420603    1.0000        2
-    7        -0.7642503527       -10.3982374486    1.0000        1
-    8        -0.7256800923        -9.8734581994    1.0000        1
-    9        -0.7220647652        -9.8242687828    1.0000        2
-   10        -0.6446631251        -8.7711575471    1.0000        1
-   11        -0.6095664313        -8.2936389512    1.0000        2
-   12        -0.5549274044        -7.5502312782    1.0000        1
-   13        -0.4413341804        -6.0047045920    1.0000        2
-   14        -0.0425753251        -0.5792713581    0.0000        1
-   15        -0.0294340578        -0.4004739036    0.0000        1
-   16         0.0014377494         0.0195617314    0.0000        2
-   17         0.0059361606         0.0807662138    0.0000        1
-   18         0.0451042955         0.6136800236    0.0000        1
-   19         0.0673994222         0.9170230586    0.0000        2
+    1        -1.8784253688       -25.5574798828    1.0000        1
+    2        -1.4544589869       -19.7890780840    1.0000        1
+    3        -1.2281853092       -16.7104436804    1.0000        1
+    4        -1.1104827411       -15.1090060784    1.0000        1
+    5        -0.9103433124       -12.3859490404    1.0000        1
+    6        -0.8839941381       -12.0274474448    1.0000        2
+    7        -0.7827963926       -10.6505711579    1.0000        1
+    8        -0.7395176229       -10.0617288736    1.0000        1
+    9        -0.7345338096        -9.9939201065    1.0000        2
+   10        -0.6585672588        -8.9603344104    1.0000        1
+   11        -0.6183344620        -8.4129350234    1.0000        2
+   12        -0.5738084226        -7.8071226361    1.0000        1
+   13        -0.4632326738        -6.3026511126    1.0000        2
+   14        -0.0413925088        -0.5631781956    0.0000        1
+   15        -0.0288952810        -0.3931434148    0.0000        1
+   16         0.0057744596         0.0785661424    0.0000        1
+   17         0.0061811949         0.0841001017    0.0000        2
+   18         0.0472043618         0.6422531058    0.0000        1
+   19         0.0754400278         1.0264219302    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.0548E+00   1.2513E-13
+ Max and min values of charge density [e/bohr^3]:   1.0684E+00   7.5460E-14
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -23.66125080 [Ry]
-   Hartree Energy                =         214.27383590 [Ry]
-   Integral_{Vxc*rho}            =         -30.23346778 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.30217742 [Ry]
-   Electron-Ion energy           =        -486.57837298 [Ry]
+   Eigenvalue Energy             =         -24.07336100 [Ry]
+   Hartree Energy                =         214.79107551 [Ry]
+   Integral_{Vxc*rho}            =         -30.31722607 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.36639353 [Ry]
+   Electron-Ion energy           =        -487.42501753 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00028256 [eV]
+   (E(new)-E(old))/atom  =            -0.00006390 [eV]
 
-   Total Energy =           -75.71080397 [Ry]
-   Energy/atom  =           -85.84217139 [eV]
+   Total Energy =           -75.69013160 [Ry]
+   Energy/atom  =           -85.81873271 [eV]
 
-  0-  6    SRE of pot. & charge weighted pot =   0.5988686554   0.0169945414
+  0-  8    SRE of pot. & charge weighted pot =   0.7954734705   0.0309861530
 
- SCF iter #   7
+ SCF iter #   9
 
  Diagonalization time [sec] :       0.02,      tdiag_sum =        0.49
  Iteration time [sec]       :       0.05
 
- Fermi level at    -0.2409 [Ry]
+ Fermi level at    -0.2456 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.8510432811       -25.1849246745    1.0000        1
-    2        -1.4361892110       -19.5405031664    1.0000        1
-    3        -1.2097709115       -16.4599010674    1.0000        1
-    4        -1.0941967288       -14.8874218520    1.0000        1
-    5        -0.8919144142       -12.1352091365    1.0000        1
-    6        -0.8712170529       -11.8536049783    1.0000        2
-    7        -0.7621983722       -10.3703186129    1.0000        1
-    8        -0.7229502924        -9.8363170880    1.0000        1
-    9        -0.7192366711        -9.7857903003    1.0000        2
-   10        -0.6422312761        -8.7380702965    1.0000        1
-   11        -0.6065067735        -8.2520098589    1.0000        2
-   12        -0.5528811250        -7.5223900104    1.0000        1
-   13        -0.4390175239        -5.9731846273    1.0000        2
-   14        -0.0427516385        -0.5816702435    0.0000        1
-   15        -0.0292587985        -0.3980893605    0.0000        1
-   16         0.0008525224         0.0115992498    0.0000        2
-   17         0.0049162344         0.0668893023    0.0000        1
-   18         0.0441579656         0.6008044479    0.0000        1
-   19         0.0661833972         0.9004780663    0.0000        2
+    1        -1.8649867779       -25.3746371027    1.0000        1
+    2        -1.4435449800       -19.6405842882    1.0000        1
+    3        -1.2162271004       -16.5477426822    1.0000        1
+    4        -1.0989408081       -14.9519688470    1.0000        1
+    5        -0.8987708366       -12.2284962482    1.0000        1
+    6        -0.8741065944       -11.8929195017    1.0000        2
+    7        -0.7708540530       -10.4880860747    1.0000        1
+    8        -0.7282216131        -9.9080376238    1.0000        1
+    9        -0.7235375816        -9.8443076272    1.0000        2
+   10        -0.6475808241        -8.8108551764    1.0000        1
+   11        -0.6082021387        -8.2750766592    1.0000        2
+   12        -0.5614384487        -7.6388192451    1.0000        1
+   13        -0.4505994887        -6.1307665231    1.0000        2
+   14        -0.0406451989        -0.5530104467    0.0000        1
+   15        -0.0275552636        -0.3749114058    0.0000        1
+   16         0.0050176040         0.0682685163    0.0000        2
+   17         0.0059994339         0.0816270984    0.0000        1
+   18         0.0466861986         0.6352030814    0.0000        1
+   19         0.0723712825         0.9846691951    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.0536E+00   6.5029E-14
+ Max and min values of charge density [e/bohr^3]:   1.0637E+00   2.0667E-14
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -23.59870727 [Ry]
-   Hartree Energy                =         214.22451208 [Ry]
-   Integral_{Vxc*rho}            =         -30.21998440 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.29171659 [Ry]
-   Electron-Ion energy           =        -486.49964636 [Ry]
+   Eigenvalue Energy             =         -23.77402249 [Ry]
+   Hartree Energy                =         214.59868263 [Ry]
+   Integral_{Vxc*rho}            =         -30.27726113 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.33548668 [Ry]
+   Electron-Ion energy           =        -487.07637583 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00010347 [eV]
+   (E(new)-E(old))/atom  =            -0.00072139 [eV]
 
-   Total Energy =           -75.71089523 [Ry]
-   Energy/atom  =           -85.84227486 [eV]
+   Total Energy =           -75.69076785 [Ry]
+   Energy/atom  =           -85.81945410 [eV]
 
-  0-  7    SRE of pot. & charge weighted pot =   0.8588277287   0.0187706748
-
- SCF iter #   8
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.51
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2505 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8748403900       -25.5087033778    1.0000        1
-    2        -1.4527839197       -19.7662874541    1.0000        1
-    3        -1.2269883331       -16.6941578621    1.0000        1
-    4        -1.1098631434       -15.1005759560    1.0000        1
-    5        -0.9100638186       -12.3821463030    1.0000        1
-    6        -0.8835905700       -12.0219565767    1.0000        2
-    7        -0.7811491358       -10.6281589120    1.0000        1
-    8        -0.7387276559       -10.0509807400    1.0000        1
-    9        -0.7337185858        -9.9828283348    1.0000        2
-   10        -0.6576782008        -8.9482380639    1.0000        1
-   11        -0.6181076138        -8.4098485716    1.0000        2
-   12        -0.5728620768        -7.7942468449    1.0000        1
-   13        -0.4591008064        -6.2464337518    1.0000        2
-   14        -0.0418386397        -0.5692481636    0.0000        1
-   15        -0.0291510743        -0.3966236873    0.0000        1
-   16         0.0055389855         0.0753623289    0.0000        1
-   17         0.0056386652         0.0767185512    0.0000        2
-   18         0.0467536700         0.6361210837    0.0000        1
-   19         0.0746795220         1.0160746408    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0636E+00   6.0872E-14
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =         -24.03894850 [Ry]
-   Hartree Energy                =         214.76958592 [Ry]
-   Integral_{Vxc*rho}            =         -30.31408389 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.36396686 [Ry]
-   Electron-Ion energy           =        -487.41462076 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00025821 [eV]
-
-   Total Energy =           -75.71112297 [Ry]
-   Energy/atom  =           -85.84253307 [eV]
-
-  0-  8    SRE of pot. & charge weighted pot =   0.6786817324   0.0274207227
-
- SCF iter #   9
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.54
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2442 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8630249488       -25.3479448486    1.0000        1
-    2        -1.4428010529       -19.6304625661    1.0000        1
-    3        -1.2158623303       -16.5427796932    1.0000        1
-    4        -1.0989803297       -14.9525065704    1.0000        1
-    5        -0.8995150942       -12.2386224689    1.0000        1
-    6        -0.8740879449       -11.8926657610    1.0000        2
-    7        -0.7703229713       -10.4808602826    1.0000        1
-    8        -0.7281353012        -9.9068632810    1.0000        1
-    9        -0.7232632679        -9.8405753709    1.0000        2
-   10        -0.6474511015        -8.8090901969    1.0000        1
-   11        -0.6082143167        -8.2752423507    1.0000        2
-   12        -0.5616865111        -7.6421943331    1.0000        1
-   13        -0.4475636768        -6.0894618738    1.0000        2
-   14        -0.0408547544        -0.5558616175    0.0000        1
-   15        -0.0276568161        -0.3762931084    0.0000        1
-   16         0.0049576498         0.0674527919    0.0000        2
-   17         0.0060194489         0.0818994178    0.0000        1
-   18         0.0466214632         0.6343223043    0.0000        1
-   19         0.0722923880         0.9835957732    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0599E+00   1.9188E-14
-
- Hartree potential time [sec]:       0.02
-
-   Eigenvalue Energy             =         -23.76181769 [Ry]
-   Hartree Energy                =         214.62218505 [Ry]
-   Integral_{Vxc*rho}            =         -30.28123442 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.33850431 [Ry]
-   Electron-Ion energy           =        -487.14560115 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00051185 [eV]
-
-   Total Energy =           -75.71157441 [Ry]
-   Energy/atom  =           -85.84304493 [eV]
-
-  0-  9    SRE of pot. & charge weighted pot =   0.1785651390   0.0102780622
+  0-  9    SRE of pot. & charge weighted pot =   0.1871691444   0.0106502854
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.56
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2406 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8544455586       -25.2312153815    1.0000        1
-    2        -1.4368250806       -19.5491546817    1.0000        1
-    3        -1.2096942672       -16.4588582611    1.0000        1
-    4        -1.0933137453       -14.8754081556    1.0000        1
-    5        -0.8929673456       -12.1495351108    1.0000        1
-    6        -0.8693476942       -11.8281708582    1.0000        2
-    7        -0.7635408422       -10.3885839914    1.0000        1
-    8        -0.7224729937        -9.8298230574    1.0000        1
-    9        -0.7178669692        -9.7671544098    1.0000        2
-   10        -0.6418659446        -8.7330996689    1.0000        1
-   11        -0.6037329799        -8.2142701776    1.0000        2
-   12        -0.5545077988        -7.5445222091    1.0000        1
-   13        -0.4401881387        -5.9891117779    1.0000        2
-   14        -0.0409522921        -0.5571886954    0.0000        1
-   15        -0.0274172816        -0.3730340503    0.0000        1
-   16         0.0038484516         0.0523612635    0.0000        2
-   17         0.0055884094         0.0760347800    0.0000        1
-   18         0.0457074491         0.6218864112    0.0000        1
-   19         0.0701614498         0.9546026536    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0576E+00   5.2342E-14
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =         -23.60153872 [Ry]
-   Hartree Energy                =         214.44979581 [Ry]
-   Integral_{Vxc*rho}            =         -30.25097179 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.31528024 [Ry]
-   Electron-Ion energy           =        -486.87469955 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00008586 [eV]
-
-   Total Energy =           -75.71165014 [Ry]
-   Energy/atom  =           -85.84313079 [eV]
-
-  0- 10    SRE of pot. & charge weighted pot =   0.2622377379   0.0044273701
-
- SCF iter #  11
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.58
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2413 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8559528866       -25.2517237844    1.0000        1
-    2        -1.4381336358       -19.5669586225    1.0000        1
-    3        -1.2112679674       -16.4802697109    1.0000        1
-    4        -1.0948618605       -14.8964715021    1.0000        1
-    5        -0.8943786976       -12.1687376834    1.0000        1
-    6        -0.8705612229       -11.8446818868    1.0000        2
-    7        -0.7650041748       -10.4084938018    1.0000        1
-    8        -0.7239342017        -9.8497039620    1.0000        1
-    9        -0.7192741516        -9.7863002521    1.0000        2
-   10        -0.6432570192        -8.7520263524    1.0000        1
-   11        -0.6050098665        -8.2316432413    1.0000        2
-   12        -0.5559652050        -7.5643513863    1.0000        1
-   13        -0.4416504587        -6.0090078112    1.0000        2
-   14        -0.0409584719        -0.5572727772    0.0000        1
-   15        -0.0274830885        -0.3739294060    0.0000        1
-   16         0.0042724268         0.0581297848    0.0000        2
-   17         0.0054502124         0.0741544999    0.0000        1
-   18         0.0457777321         0.6228426674    0.0000        1
-   19         0.0710350811         0.9664891061    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0575E+00   2.0108E-14
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =         -23.63850270 [Ry]
-   Hartree Energy                =         214.45753050 [Ry]
-   Integral_{Vxc*rho}            =         -30.25214296 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.31618208 [Ry]
-   Electron-Ion energy           =        -486.88917385 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00001731 [eV]
-
-   Total Energy =           -75.71166540 [Ry]
-   Energy/atom  =           -85.84314809 [eV]
-
-  0- 11    SRE of pot. & charge weighted pot =   0.1051733547   0.0028531417
-
- SCF iter #  12
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.60
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.51
  Iteration time [sec]       :       0.05
 
  Fermi level at    -0.2420 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.8576011108       -25.2741491936    1.0000        1
-    2        -1.4390986071       -19.5800878291    1.0000        1
-    3        -1.2122777022       -16.4940079602    1.0000        1
-    4        -1.0957814868       -14.9089837527    1.0000        1
-    5        -0.8955398830       -12.1845365405    1.0000        1
-    6        -0.8712802508       -11.8544648358    1.0000        2
-    7        -0.7661917132       -10.4246512108    1.0000        1
-    8        -0.7247987109        -9.8614663003    1.0000        1
-    9        -0.7201224382        -9.7978418691    1.0000        2
-   10        -0.6441422889        -8.7640711545    1.0000        1
-   11        -0.6056458706        -8.2402965856    1.0000        2
-   12        -0.5572497404        -7.5818285174    1.0000        1
-   13        -0.4430366810        -6.0278684743    1.0000        2
-   14        -0.0410080905        -0.5579478779    0.0000        1
-   15        -0.0275630063        -0.3750167518    0.0000        1
-   16         0.0044157054         0.0600792043    0.0000        2
-   17         0.0053337369         0.0725697576    0.0000        1
-   18         0.0457583054         0.6225783516    0.0000        1
-   19         0.0713929082         0.9713576303    0.0000        2
+    1        -1.8563260596       -25.2568011023    1.0000        1
+    2        -1.4374780252       -19.5580385151    1.0000        1
+    3        -1.2099129499       -16.4618336140    1.0000        1
+    4        -1.0931201631       -14.8727743150    1.0000        1
+    5        -0.8921183549       -12.1379839128    1.0000        1
+    6        -0.8692672977       -11.8270769993    1.0000        2
+    7        -0.7639656603       -10.3943639808    1.0000        1
+    8        -0.7224119034        -9.8289918748    1.0000        1
+    9        -0.7180166114        -9.7691904108    1.0000        2
+   10        -0.6418636799        -8.7330688556    1.0000        1
+   11        -0.6035887089        -8.2123072561    1.0000        2
+   12        -0.5541388809        -7.5395027851    1.0000        1
+   13        -0.4431491452        -6.0293986397    1.0000        2
+   14        -0.0407603614        -0.5545773258    0.0000        1
+   15        -0.0273113248        -0.3715924225    0.0000        1
+   16         0.0038385490         0.0522265293    0.0000        2
+   17         0.0055457578         0.0754544711    0.0000        1
+   18         0.0457364010         0.6222803242    0.0000        1
+   19         0.0701454932         0.9543855510    0.0000        2
 
- Max and min values of charge density [e/bohr^3]:   1.0581E+00   7.1327E-15
-
- Hartree potential time [sec]:       0.02
-
-   Eigenvalue Energy             =         -23.66553297 [Ry]
-   Hartree Energy                =         214.48772277 [Ry]
-   Integral_{Vxc*rho}            =         -30.25719540 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.32005912 [Ry]
-   Electron-Ion energy           =        -486.94127810 [Ry]
-   Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00001473 [eV]
-
-   Total Energy =           -75.71167839 [Ry]
-   Energy/atom  =           -85.84316282 [eV]
-
-  0- 12    SRE of pot. & charge weighted pot =   0.0418465595   0.0008656627
-
- SCF iter #  13
-
- Diagonalization time [sec] :       0.02,      tdiag_sum =        0.63
- Iteration time [sec]       :       0.05
-
- Fermi level at    -0.2419 [Ry]
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1        -1.8574247757       -25.2717500127    1.0000        1
-    2        -1.4386171903       -19.5735377680    1.0000        1
-    3        -1.2116915253       -16.4860325545    1.0000        1
-    4        -1.0951700418       -14.9006645553    1.0000        1
-    5        -0.8951447521       -12.1791604681    1.0000        1
-    6        -0.8706909966       -11.8464475616    1.0000        2
-    7        -0.7657795448       -10.4190433307    1.0000        1
-    8        -0.7241778352        -9.8530187898    1.0000        1
-    9        -0.7195118223        -9.7895339518    1.0000        2
-   10        -0.6435864371        -8.7565083466    1.0000        1
-   11        -0.6049579676        -8.2309371153    1.0000        2
-   12        -0.5568665796        -7.5766153081    1.0000        1
-   13        -0.4427084056        -6.0234020245    1.0000        2
-   14        -0.0410382741        -0.5583585499    0.0000        1
-   15        -0.0275466356        -0.3747940151    0.0000        1
-   16         0.0043085780         0.0586216508    0.0000        2
-   17         0.0052333084         0.0712033475    0.0000        1
-   18         0.0456549754         0.6211724643    0.0000        1
-   19         0.0712418305         0.9693020968    0.0000        2
-
- Max and min values of charge density [e/bohr^3]:   1.0582E+00   7.0776E-15
+ Max and min values of charge density [e/bohr^3]:   1.0616E+00   5.5368E-14
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =         -23.65265575 [Ry]
-   Hartree Energy                =         214.49310717 [Ry]
-   Integral_{Vxc*rho}            =         -30.25729540 [Ry]
-   Exc = Integral{eps_xc*rho}    =         -23.32010972 [Ry]
-   Electron-Ion energy           =        -486.95039475 [Ry]
+   Eigenvalue Energy             =         -23.61071488 [Ry]
+   Hartree Energy                =         214.42186558 [Ry]
+   Integral_{Vxc*rho}            =         -30.24621046 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.31165846 [Ry]
+   Electron-Ion energy           =        -486.80194507 [Ry]
    Ion-Ion Energy                =         155.49355475 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000288 [eV]
+   (E(new)-E(old))/atom  =            -0.00009890 [eV]
 
-   Total Energy =           -75.71168094 [Ry]
-   Energy/atom  =           -85.84316571 [eV]
+   Total Energy =           -75.69085508 [Ry]
+   Energy/atom  =           -85.81955300 [eV]
 
-  0- 13    SRE of pot. & charge weighted pot =   0.0180380554   0.0001781147
+  0- 10    SRE of pot. & charge weighted pot =   0.2699451337   0.0043485285
+
+ SCF iter #  11
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.53
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2425 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8575248853       -25.2731120850    1.0000        1
+    2        -1.4385459643       -19.5725686812    1.0000        1
+    3        -1.2112230680       -16.4796588187    1.0000        1
+    4        -1.0944080055       -14.8902964412    1.0000        1
+    5        -0.8932668624       -12.1536102770    1.0000        1
+    6        -0.8702345328       -11.8402370069    1.0000        2
+    7        -0.7651656158       -10.4106903357    1.0000        1
+    8        -0.7236203824        -9.8454341992    1.0000        1
+    9        -0.7191593408        -9.7847381589    1.0000        2
+   10        -0.6430110688        -8.7486799998    1.0000        1
+   11        -0.6046127340        -8.2262399367    1.0000        2
+   12        -0.5553147382        -7.5555012651    1.0000        1
+   13        -0.4442992002        -6.0450460579    1.0000        2
+   14        -0.0407234068        -0.5540745278    0.0000        1
+   15        -0.0273206987        -0.3717199623    0.0000        1
+   16         0.0042908649         0.0583806500    0.0000        2
+   17         0.0054443214         0.0740743480    0.0000        1
+   18         0.0458428005         0.6237279748    0.0000        1
+   19         0.0710199443         0.9662831576    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0612E+00   2.2524E-14
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.64077280 [Ry]
+   Hartree Energy                =         214.42273691 [Ry]
+   Integral_{Vxc*rho}            =         -30.24602203 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.31151292 [Ry]
+   Electron-Ion energy           =        -486.80377107 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00001356 [eV]
+
+   Total Energy =           -75.69086704 [Ry]
+   Energy/atom  =           -85.81956656 [eV]
+
+  0- 11    SRE of pot. & charge weighted pot =   0.1154575243   0.0032896314
+
+ SCF iter #  12
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.56
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2434 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8594789260       -25.2996983717    1.0000        1
+    2        -1.4397044513       -19.5883308229    1.0000        1
+    3        -1.2124258487       -16.4960236126    1.0000        1
+    4        -1.0955021662       -14.9051833729    1.0000        1
+    5        -0.8946463307       -12.1723790468    1.0000        1
+    6        -0.8710973918       -11.8519768936    1.0000        2
+    7        -0.7665751977       -10.4298688249    1.0000        1
+    8        -0.7246632009        -9.8596225782    1.0000        1
+    9        -0.7201746897        -9.7985527932    1.0000        2
+   10        -0.6440740894        -8.7631432457    1.0000        1
+   11        -0.6053816038        -8.2367010246    1.0000        2
+   12        -0.5568450555        -7.5763224558    1.0000        1
+   13        -0.4459299494        -6.0672337060    1.0000        2
+   14        -0.0407683793        -0.5546864148    0.0000        1
+   15        -0.0274062370        -0.3728837792    0.0000        1
+   16         0.0044713926         0.0608368733    0.0000        2
+   17         0.0053350010         0.0725869565    0.0000        1
+   18         0.0458441004         0.6237456613    0.0000        1
+   19         0.0714388075         0.9719821264    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0620E+00   7.2125E-15
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.67299780 [Ry]
+   Hartree Energy                =         214.45835946 [Ry]
+   Integral_{Vxc*rho}            =         -30.25203449 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.31612814 [Ry]
+   Electron-Ion energy           =        -486.86595361 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00001850 [eV]
+
+   Total Energy =           -75.69088336 [Ry]
+   Energy/atom  =           -85.81958507 [eV]
+
+  0- 12    SRE of pot. & charge weighted pot =   0.0454673516   0.0008404137
+
+ SCF iter #  13
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.58
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2433 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8594538560       -25.2993572743    1.0000        1
+    2        -1.4393572455       -19.5836068107    1.0000        1
+    3        -1.2119968433       -16.4901866506    1.0000        1
+    4        -1.0950500280       -14.8990316711    1.0000        1
+    5        -0.8943949990       -12.1689594772    1.0000        1
+    6        -0.8706544978       -11.8459509668    1.0000        2
+    7        -0.7663058540       -10.4262041877    1.0000        1
+    8        -0.7241931596        -9.8532272904    1.0000        1
+    9        -0.7197238365        -9.7924185742    1.0000        2
+   10        -0.6436628220        -8.7575476236    1.0000        1
+   11        -0.6048511161        -8.2294833159    1.0000        2
+   12        -0.5566089954        -7.5731106695    1.0000        1
+   13        -0.4457573178        -6.0648849150    1.0000        2
+   14        -0.0408041537        -0.5551731541    0.0000        1
+   15        -0.0274037151        -0.3728494676    0.0000        1
+   16         0.0043886007         0.0597104239    0.0000        2
+   17         0.0052313191         0.0711762817    0.0000        1
+   18         0.0457510913         0.6224801976    0.0000        1
+   19         0.0713463450         0.9707241011    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0620E+00   7.0853E-15
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.66402114 [Ry]
+   Hartree Energy                =         214.46501533 [Ry]
+   Integral_{Vxc*rho}            =         -30.25242592 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.31640427 [Ry]
+   Electron-Ion energy           =        -486.87614770 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000274 [eV]
+
+   Total Energy =           -75.69088577 [Ry]
+   Energy/atom  =           -85.81958780 [eV]
+
+  0- 13    SRE of pot. & charge weighted pot =   0.0240881797   0.0003608055
+
+ SCF iter #  14
+
+ Diagonalization time [sec] :       0.02,      tdiag_sum =        0.60
+ Iteration time [sec]       :       0.05
+
+ Fermi level at    -0.2431 [Ry]
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1        -1.8590648660       -25.2940647544    1.0000        1
+    2        -1.4390966453       -19.5800611370    1.0000        1
+    3        -1.2117000209       -16.4861481443    1.0000        1
+    4        -1.0947542218       -14.8950069910    1.0000        1
+    5        -0.8940852246       -12.1647447485    1.0000        1
+    6        -0.8704049479       -11.8425556399    1.0000        2
+    7        -0.7659988606       -10.4220272979    1.0000        1
+    8        -0.7239356767        -9.8497240294    1.0000        1
+    9        -0.7194443917        -9.7886165050    1.0000        2
+   10        -0.6433972982        -8.7539349604    1.0000        1
+   11        -0.6046031230        -8.2261091707    1.0000        2
+   12        -0.5562890023        -7.5687569080    1.0000        1
+   13        -0.4453972387        -6.0599857498    1.0000        2
+   14        -0.0408213844        -0.5554075922    0.0000        1
+   15        -0.0273954806        -0.3727374304    0.0000        1
+   16         0.0042862092         0.0583173046    0.0000        2
+   17         0.0051685215         0.0703218699    0.0000        1
+   18         0.0455818241         0.6201771827    0.0000        1
+   19         0.0711327090         0.9678174122    0.0000        2
+
+ Max and min values of charge density [e/bohr^3]:   1.0620E+00   4.4725E-15
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =         -23.65634304 [Ry]
+   Hartree Energy                =         214.46006079 [Ry]
+   Integral_{Vxc*rho}            =         -30.25146287 [Ry]
+   Exc = Integral{eps_xc*rho}    =         -23.31566403 [Ry]
+   Electron-Ion energy           =        -486.86858414 [Ry]
+   Ion-Ion Energy                =         155.49355475 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000037 [eV]
+
+   Total Energy =           -75.69088610 [Ry]
+   Energy/atom  =           -85.81958817 [eV]
+
+  0- 14    SRE of pot. & charge weighted pot =   0.0203286992   0.0001985476
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :       1.12,    tdiag_sum =        0.63
-Time spent on Hartree potential [sec] :        0.19
+Time for self-consistent field [sec] :       1.08,    tdiag_sum =        0.60
+Time spent on Hartree potential [sec] :        0.20
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =   0.00000000
  Dipole components [Debye]:
  x-component =   0.00000000
- y-component =   1.07923242
- z-component =  -1.55325937
+ y-component =   1.07191512
+ z-component =  -1.55555687
 
- Density at the sphere: the sphere adds an estimated 4.0E-08 Ry to the total energy (decay constant 0.67 /bohr: a factor 10 per 0.91 ang)
+ Density at the sphere: the sphere adds an estimated 3.4E-08 Ry to the total energy (decay constant 0.70 /bohr: a factor 10 per 0.88 ang)
    Wall share of Domain_Energy_Tolerance (5.0E-04 Ry): within it.
    For this system the wall share would be met by:
        Boundary_Sphere_Radius: 6.5 ang   # the step is limited to 2.5 ang; a smaller sphere may do
        Hartree_Boundary_Tolerance: 1.0e-03 Ry
-   NOTE: lowest empty level -0.0410 Ry; the rule does not cover empty levels, which need more vacuum.
+   NOTE: lowest empty level -0.0408 Ry; the rule does not cover empty levels, which need more vacuum.
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.001853
- V_ion diagonal/local         :     0.257890
- V_ion nonlocal projectors    :     0.007068
- Initial V_xc (PBE)             :     0.009176
- Component subtotal             :     0.275988
+ Finite-difference (-nabla^2) :     0.001781
+ V_ion diagonal/local         :     0.141626
+ V_ion nonlocal projectors    :     0.006856
+ Initial V_xc (PBE)             :     0.003065
+ Component subtotal             :     0.153328
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.072190
- Initial exchange-correlation   :     0.009176
- Hamiltonian binding subtotal  :     0.002190
- Diagonalization subtotal       :     0.625395
- Occupation/density subtotal   :     0.040129
- Hartree potential subtotal     :     0.188674
- Exchange-correlation subtotal  :     0.016851
- Mixing/energy subtotal         :     0.076771
- SCF wall time                   :     1.048324
+ Initial Hartree potential      :     0.018123
+ Initial exchange-correlation   :     0.003065
+ Hamiltonian binding subtotal  :     0.002233
+ Diagonalization subtotal       :     0.603098
+ Occupation/density subtotal   :     0.043466
+ Hartree potential subtotal     :     0.204885
+ Exchange-correlation subtotal  :     0.020332
+ Mixing/energy subtotal         :     0.087158
+ SCF wall time                   :     0.997654
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -904,33 +954,33 @@ are not calculated by this Python single-point implementation.
  Accelerated Hamiltonian statistics:
  -----------------------------------
  Backend = cupy
- H applications =         1396
- Orbital vectors applied =         7122
+ H applications =         1461
+ Orbital vectors applied =         7424
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
- Local-potential updates =           13
- Local update time [sec] =     0.002036
+ Local-potential updates =           14
+ Local update time [sec] =     0.002046
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            2
- GPU initial-eigensolver synchronized time [sec] =     0.351398
- GPU SUBSPACE calls =           24
- GPU SUBSPACE synchronized time [sec] =     0.258204
- GPU representation scheduler batches =           13
- GPU representation scheduler wall time [sec] =     0.612450
+ GPU initial-eigensolver synchronized time [sec] =     0.300326
+ GPU SUBSPACE calls =           26
+ GPU SUBSPACE synchronized time [sec] =     0.284871
+ GPU representation scheduler batches =           14
+ GPU representation scheduler wall time [sec] =     0.588345
  Final active states by representation = 15 11
- Requested-eigenpair download [sec] =     0.001194
- GPU density builds =           26
- GPU density build/download [sec] =     0.009102
- Final wavefunction download [sec] =     0.067377
- Accelerated Hartree solves =           14
- Accelerated Hartree total [sec] =     0.260534
- Hartree boundary/RHS [sec] =     0.064212
- Hartree linear solve [sec] =     0.193425
+ Requested-eigenpair download [sec] =     0.001335
+ GPU density builds =           28
+ GPU density build/download [sec] =     0.009862
+ Final wavefunction download [sec] =     0.071188
+ Accelerated Hartree solves =           15
+ Accelerated Hartree total [sec] =     0.222587
+ Hartree boundary/RHS [sec] =     0.009690
+ Hartree linear solve [sec] =     0.209796
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =     0.609602
- Device-to-host time [sec] =     0.001194
- Pre-SCF setup/reporting wall time [sec] :    1.023979
- Post-SCF finalization/reporting [sec] :    0.012665
- Total accelerated Python wall time [sec] :        2.16
+ Device kernel time [sec] =     0.585197
+ Device-to-host time [sec] =     0.001335
+ Pre-SCF setup/reporting wall time [sec] :    1.405236
+ Post-SCF finalization/reporting [sec] :    0.013324
+ Total accelerated Python wall time [sec] :        2.50
  parsec.dat: examples/ml_initial_density/small_molecules/C3H8O/sad/parsec.dat (potential and density of 1 spin channel(s) on 382336 points, 13 wavefunction(s))
 Text log: examples/ml_initial_density/small_molecules/C3H8O/sad/parsec.out

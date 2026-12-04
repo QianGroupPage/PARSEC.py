@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:28:18 -0800
+ starting run on 04-Dec-2026 13:35:34 -0800
  input file: examples/0_CH4_CF4/python_pbe_b3lyp/CF4/IS/parsec.in
 
  =================================================================
@@ -58,6 +58,7 @@
  -----------------
  Exchange-Correlation functional is pbe
  GGA, Perdew-Burke-Ernzerhof parametrization
+ Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density / mean of the six axis neighbours (W from 0 at 0.02 to 1 at 0.1), s the reduced gradient (V from 1 at 1.5 to 0 at 6) (PARSEC_GGA_HOLE_WEIGHT=on)
  Post-SCF energy refinement: B3LYP exchange-correlation energy of the converged orbitals (one non-self-consistent evaluation)
 
  Other input data:
@@ -153,19 +154,19 @@ Abelian subgroup contains only the Identity operation
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.035542
- Grid-domain construction      :     0.071458
- Finite-difference construction:     1.235315
- Local ionic potential setup   :     0.253026
- Nonlocal ionic projector setup:     0.028842
- Initial valence-density setup :     0.023918
- Core-density setup            :     0.003536
- Ion-ion energy setup           :     0.000179
- Hartree boundary estimate/tail :     0.076179
- Preparation wall time          :     1.478050
+ Pseudopotential loading       :     0.041040
+ Grid-domain construction      :     0.098779
+ Finite-difference construction:     1.242618
+ Local ionic potential setup   :     0.158817
+ Nonlocal ionic projector setup:     0.026865
+ Initial valence-density setup :     0.025421
+ Core-density setup            :     0.002756
+ Ion-ion energy setup           :     0.000301
+ Hartree boundary estimate/tail :     0.088240
+ Preparation wall time          :     1.531343
  --------------------------------------------------
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.280591, wait at its join [sec] = 0.000032.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.187110, wait at its join [sec] = 0.000233.
 
  Acceleration backend:
  ---------------------
@@ -184,18 +185,18 @@ Abelian subgroup contains only the Identity operation
  hartree_symmetry = full grid
  native_openmp_max_threads = 28
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     3.084168
+ Backend initialization [sec] =     3.033487
 
  Execution resources:
  --------------------
  Device            = GPU (auto, the default: a usable GPU was found)
  GPUs              = 1 of 1 visible, index 0; all visible, the default
- CPU threads       = 28 of 32 CPUs allowed (affinity of the process); the default: allowed CPUs less 4
+ CPU threads       = 28 of 64 CPUs allowed (affinity of the process); OMP_NUM_THREADS=28
 
  SCF iter #   1
 
- Diagonalization time [sec] :       3.97,      tdiag_sum =        3.97
- Iteration time [sec]       :      14.50
+ Diagonalization time [sec] :       0.81,      tdiag_sum =        0.81
+ Iteration time [sec]       :       8.33
 
  Fermi level at     3.7727 [Ry]
 
@@ -269,7 +270,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.6685E-01   4.6375E-06
 
- Hartree potential time [sec]:      10.46
+ Hartree potential time [sec]:       7.45
 
    Eigenvalue Energy             =         109.24768434 [Ry]
    Hartree Energy                =         115.75450155 [Ry]
@@ -285,8 +286,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.47,      tdiag_sum =        4.44
- Iteration time [sec]       :      11.36
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        1.04
+ Iteration time [sec]       :       7.75
 
  Fermi level at    -0.3016 [Ry]
 
@@ -360,7 +361,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.4545E+00   1.6296E-06
 
- Hartree potential time [sec]:      10.81
+ Hartree potential time [sec]:       7.44
 
    Eigenvalue Energy             =         -66.12897598 [Ry]
    Hartree Energy                =         220.06759063 [Ry]
@@ -377,8 +378,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.24,      tdiag_sum =        4.68
- Iteration time [sec]       :      11.14
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        1.27
+ Iteration time [sec]       :       8.01
 
  Fermi level at    -3.2062 [Ry]
 
@@ -452,7 +453,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.1935E+00   4.0121E-07
 
- Hartree potential time [sec]:      10.80
+ Hartree potential time [sec]:       7.68
 
    Eigenvalue Energy             =        -165.83284072 [Ry]
    Hartree Energy                =         338.11411891 [Ry]
@@ -469,8 +470,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        4.91
- Iteration time [sec]       :      11.14
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        1.49
+ Iteration time [sec]       :       8.06
 
  Fermi level at    -3.8748 [Ry]
 
@@ -544,7 +545,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.3922E+00   1.0225E-07
 
- Hartree potential time [sec]:      10.77
+ Hartree potential time [sec]:       7.70
 
    Eigenvalue Energy             =        -170.27182218 [Ry]
    Hartree Energy                =         399.24903558 [Ry]
@@ -561,8 +562,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        5.14
- Iteration time [sec]       :      11.18
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        1.72
+ Iteration time [sec]       :       8.15
 
  Fermi level at    -3.3698 [Ry]
 
@@ -636,7 +637,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.3048E+00   4.7712E-08
 
- Hartree potential time [sec]:      10.78
+ Hartree potential time [sec]:       7.77
 
    Eigenvalue Energy             =        -145.34581745 [Ry]
    Hartree Energy                =         419.88272043 [Ry]
@@ -653,8 +654,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        5.37
- Iteration time [sec]       :      10.91
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        1.94
+ Iteration time [sec]       :       7.90
 
  Fermi level at    -2.5673 [Ry]
 
@@ -664,7 +665,7 @@ Abelian subgroup contains only the Identity operation
     2        -4.8268808584       -65.6735755832    1.0000        1
     3        -4.7972560143       -65.2705058791    1.0000        1
     4        -4.7763391342       -64.9859149922    1.0000        1
-    5        -3.6549544010       -49.7285785890    1.0000        1
+    5        -3.6549544010       -49.7285785889    1.0000        1
     6        -3.4951881689       -47.5548311881    1.0000        1
     7        -3.4505479222       -46.9474649192    1.0000        1
     8        -3.4062257910       -46.3444268668    1.0000        1
@@ -728,7 +729,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.1610E+00   1.7667E-08
 
- Hartree potential time [sec]:      10.52
+ Hartree potential time [sec]:       7.52
 
    Eigenvalue Energy             =        -116.69130637 [Ry]
    Hartree Energy                =         423.52489781 [Ry]
@@ -745,8 +746,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        5.60
- Iteration time [sec]       :      11.24
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        2.17
+ Iteration time [sec]       :       7.93
 
  Fermi level at    -2.2959 [Ry]
 
@@ -783,7 +784,7 @@ Abelian subgroup contains only the Identity operation
    29        -0.1935537050        -2.6334530000    0.0000        1
    30        -0.1376100062        -1.8722942221    0.0000        1
    31        -0.1038261720        -1.4126381315    0.0000        1
-   32        -0.0863171136        -1.1744133838    0.0000        1
+   32        -0.0863171136        -1.1744133837    0.0000        1
    33        -0.0788263539        -1.0724956055    0.0000        1
    34        -0.0643523585        -0.8755653199    0.0000        1
    35        -0.0562115828        -0.7648035533    0.0000        1
@@ -820,7 +821,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   2.1093E+00   7.9540E-09
 
- Hartree potential time [sec]:      10.83
+ Hartree potential time [sec]:       7.55
 
    Eigenvalue Energy             =        -107.05591320 [Ry]
    Hartree Energy                =         425.18442785 [Ry]
@@ -837,8 +838,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        5.83
- Iteration time [sec]       :      10.97
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        2.40
+ Iteration time [sec]       :       7.88
 
  Fermi level at    -0.6517 [Ry]
 
@@ -846,12 +847,12 @@ Abelian subgroup contains only the Identity operation
 
     1        -2.9615147513       -40.2937774031    1.0000        1
     2        -2.7631403986       -37.5947356351    1.0000        1
-    3        -2.7493964883       -37.4077387408    1.0000        1
-    4        -2.7248778383       -37.0741428930    1.0000        1
+    3        -2.7493964883       -37.4077387407    1.0000        1
+    4        -2.7248778383       -37.0741428929    1.0000        1
     5        -1.7329240351       -23.5778178370    1.0000        1
     6        -1.5571461234       -21.1862187264    1.0000        1
     7        -1.5490555187       -21.0761395766    1.0000        1
-    8        -1.5303288746       -20.8213486024    1.0000        1
+    8        -1.5303288746       -20.8213486023    1.0000        1
     9        -1.2914602263       -17.5713495468    1.0000        1
    10        -1.2880972904       -17.5255941137    1.0000        1
    11        -1.2432496529       -16.9154061280    1.0000        1
@@ -863,7 +864,7 @@ Abelian subgroup contains only the Identity operation
    17        -0.1710528478        -2.3273108364    0.0000        1
    18        -0.1256590119        -1.7096913835    0.0000        1
    19        -0.1077673719        -1.4662613092    0.0000        1
-   20        -0.0996826889        -1.3562627292    0.0000        1
+   20        -0.0996826889        -1.3562627291    0.0000        1
    21         0.0447970828         0.6095001494    0.0000        1
    22         0.1203348415         1.6372517870    0.0000        1
    23         0.1370910397         1.8652332676    0.0000        1
@@ -912,7 +913,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.9303E+00   5.1050E-09
 
- Hartree potential time [sec]:      10.59
+ Hartree potential time [sec]:       7.50
 
    Eigenvalue Energy             =         -54.60246240 [Ry]
    Hartree Energy                =         411.39169502 [Ry]
@@ -929,8 +930,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        6.06
- Iteration time [sec]       :      11.17
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        2.62
+ Iteration time [sec]       :       7.91
 
  Fermi level at     0.1260 [Ry]
 
@@ -944,17 +945,17 @@ Abelian subgroup contains only the Identity operation
     6        -0.4317190503        -5.8738830541    1.0000        1
     7        -0.4292018824        -5.8396349717    1.0000        1
     8        -0.4232432441        -5.7585629304    1.0000        1
-    9        -0.1696231888        -2.3078591823    1.0000        1
+    9        -0.1696231888        -2.3078591824    1.0000        1
    10        -0.1668576173        -2.2702313697    1.0000        1
    11        -0.1234054444        -1.6790297950    1.0000        1
-   12        -0.1183705117        -1.6105255087    1.0000        1
+   12        -0.1183705117        -1.6105255088    1.0000        1
    13        -0.1073399704        -1.4604461694    1.0000        1
-   14        -0.0132763208        -0.1806349651    1.0000        1
+   14        -0.0132763208        -0.1806349652    1.0000        1
    15         0.0003041539         0.0041382566    1.0000        1
    16         0.0131716344         0.1792106237    1.0000        1
    17         0.2375114664         3.2315335092    0.0000        1
    18         0.3390630201         4.6132236387    0.0000        1
-   19         0.3739006687         5.0872177185    0.0000        1
+   19         0.3739006687         5.0872177184    0.0000        1
    20         0.3885074183         5.2859542318    0.0000        1
    21         0.4229792404         5.7549709491    0.0000        1
    22         0.4486586889         6.1043603896    0.0000        1
@@ -997,14 +998,14 @@ Abelian subgroup contains only the Identity operation
    59         1.2539496414        17.0609880306    0.0000        1
    60         1.2863020363        17.5011682453    0.0000        1
    61         1.3168195424        17.9163833296    0.0000        1
-   62         1.3375868046        18.1989385459    0.0000        1
-   63         1.3701342271        18.6417722667    0.0000        1
+   62         1.3375868046        18.1989385458    0.0000        1
+   63         1.3701342271        18.6417722666    0.0000        1
    64         1.4237017172        19.3706008241    0.0000        1
    65         1.4527375326        19.7656563211    0.0000        1
 
  Max and min values of charge density [e/bohr^3]:   1.5773E+00   8.9727E-09
 
- Hartree potential time [sec]:      10.78
+ Hartree potential time [sec]:       7.52
 
    Eigenvalue Energy             =         -17.82757452 [Ry]
    Hartree Energy                =         379.53707699 [Ry]
@@ -1021,8 +1022,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        6.29
- Iteration time [sec]       :      11.19
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        2.85
+ Iteration time [sec]       :       7.93
 
  Fermi level at    -0.4615 [Ry]
 
@@ -1030,26 +1031,26 @@ Abelian subgroup contains only the Identity operation
 
     1        -2.6982589868       -36.7119721229    1.0000        1
     2        -2.4877420850       -33.8477212598    1.0000        1
-    3        -2.4771646254       -33.7038064596    1.0000        1
+    3        -2.4771646253       -33.7038064596    1.0000        1
     4        -2.4694327193       -33.5986076917    1.0000        1
     5        -1.5013352007       -20.4268664733    1.0000        1
     6        -1.3204776671       -17.9661550436    1.0000        1
     7        -1.3187121836       -17.9421342280    1.0000        1
     8        -1.3147749425       -17.8885649132    1.0000        1
-    9        -1.0412907922       -14.1675942601    1.0000        1
+    9        -1.0412907922       -14.1675942600    1.0000        1
    10        -1.0407558764       -14.1603163028    1.0000        1
    11        -0.9982782686       -13.5823744665    1.0000        1
    12        -0.9950229883       -13.5380837746    1.0000        1
    13        -0.9938984977       -13.5227841797    1.0000        1
    14        -0.9091698432       -12.3699830524    1.0000        1
-   15        -0.9073030374       -12.3445836669    1.0000        1
-   16        -0.8926363252       -12.1450313132    1.0000        1
+   15        -0.9073030374       -12.3445836668    1.0000        1
+   16        -0.8926363252       -12.1450313131    1.0000        1
    17        -0.0318751594        -0.4336870432    0.0000        1
-   18         0.0665486801         0.9054480319    0.0000        1
+   18         0.0665486801         0.9054480320    0.0000        1
    19         0.0709175121         0.9648894858    0.0000        1
    20         0.0834493524         1.1353951991    0.0000        1
    21         0.1209010806         1.6449559224    0.0000        1
-   22         0.1389910266         1.8910841101    0.0000        1
+   22         0.1389910266         1.8910841102    0.0000        1
    23         0.1567609665         2.1328583577    0.0000        1
    24         0.2008928579         2.7333080460    0.0000        1
    25         0.2175048008         2.9593268194    0.0000        1
@@ -1082,8 +1083,8 @@ Abelian subgroup contains only the Identity operation
    52         0.7488970269        10.1893431683    0.0000        1
    53         0.7614854390        10.3606185865    0.0000        1
    54         0.7721480491        10.5056919262    0.0000        1
-   55         0.7776719884        10.5808495395    0.0000        1
-   56         0.7913850816        10.7674271430    0.0000        1
+   55         0.7776719884        10.5808495396    0.0000        1
+   56         0.7913850816        10.7674271431    0.0000        1
    57         0.8175911360        11.1239814778    0.0000        1
    58         0.8424687801        11.4624617277    0.0000        1
    59         0.8613958965        11.7199802884    0.0000        1
@@ -1092,11 +1093,11 @@ Abelian subgroup contains only the Identity operation
    62         0.9354977517        12.7281953096    0.0000        1
    63         0.9490656797        12.9127978251    0.0000        1
    64         0.9585330625        13.0416091423    0.0000        1
-   65         0.9754085408        13.2712135242    0.0000        1
+   65         0.9754085408        13.2712135243    0.0000        1
 
  Max and min values of charge density [e/bohr^3]:   1.7674E+00   2.4964E-09
 
- Hartree potential time [sec]:      10.80
+ Hartree potential time [sec]:       7.55
 
    Eigenvalue Energy             =         -46.73250808 [Ry]
    Hartree Energy                =         405.71059632 [Ry]
@@ -1113,8 +1114,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        6.52
- Iteration time [sec]       :      11.26
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        3.07
+ Iteration time [sec]       :       8.05
 
  Fermi level at    -0.4736 [Ry]
 
@@ -1135,7 +1136,7 @@ Abelian subgroup contains only the Identity operation
    13        -1.0043192755       -13.6645671984    1.0000        1
    14        -0.9194513176       -12.5098707373    1.0000        1
    15        -0.9181863487       -12.4926598226    1.0000        1
-   16        -0.9050988269       -12.3145936188    1.0000        1
+   16        -0.9050988269       -12.3145936187    1.0000        1
    17        -0.0439943672        -0.5985785609    0.0000        1
    18         0.0564101090         0.7675046608    0.0000        1
    19         0.0602435361         0.8196615034    0.0000        1
@@ -1167,7 +1168,7 @@ Abelian subgroup contains only the Identity operation
    45         0.5714447103         7.7749624392    0.0000        1
    46         0.5979422689         8.1354829226    0.0000        1
    47         0.6029991976         8.2042864825    0.0000        1
-   48         0.6197081739         8.4316254724    0.0000        1
+   48         0.6197081739         8.4316254725    0.0000        1
    49         0.6322096165         8.6017176005    0.0000        1
    50         0.6434775063         8.7550262547    0.0000        1
    51         0.6732146542         9.1596239414    0.0000        1
@@ -1188,7 +1189,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7581E+00   1.8743E-09
 
- Hartree potential time [sec]:      10.86
+ Hartree potential time [sec]:       7.67
 
    Eigenvalue Energy             =         -47.02630506 [Ry]
    Hartree Energy                =         406.39687111 [Ry]
@@ -1205,8 +1206,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        6.75
- Iteration time [sec]       :      11.22
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        3.30
+ Iteration time [sec]       :       8.07
 
  Fermi level at    -0.4169 [Ry]
 
@@ -1280,7 +1281,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7483E+00   1.4808E-09
 
- Hartree potential time [sec]:      10.84
+ Hartree potential time [sec]:       7.69
 
    Eigenvalue Energy             =         -44.26778173 [Ry]
    Hartree Energy                =         405.65020738 [Ry]
@@ -1297,8 +1298,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        6.98
- Iteration time [sec]       :      11.19
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        3.52
+ Iteration time [sec]       :       8.03
 
  Fermi level at    -0.3853 [Ry]
 
@@ -1372,7 +1373,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7409E+00   9.8530E-10
 
- Hartree potential time [sec]:      10.81
+ Hartree potential time [sec]:       7.65
 
    Eigenvalue Energy             =         -42.63253153 [Ry]
    Hartree Energy                =         405.21740415 [Ry]
@@ -1389,8 +1390,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  14
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        7.21
- Iteration time [sec]       :      11.23
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        3.75
+ Iteration time [sec]       :       8.07
 
  Fermi level at    -0.3759 [Ry]
 
@@ -1464,7 +1465,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7380E+00   5.8975E-10
 
- Hartree potential time [sec]:      10.85
+ Hartree potential time [sec]:       7.68
 
    Eigenvalue Energy             =         -42.07429043 [Ry]
    Hartree Energy                =         405.19491031 [Ry]
@@ -1481,8 +1482,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  15
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        7.44
- Iteration time [sec]       :      11.11
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        3.97
+ Iteration time [sec]       :       8.06
 
  Fermi level at    -0.3723 [Ry]
 
@@ -1556,7 +1557,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7392E+00   3.5899E-10
 
- Hartree potential time [sec]:      10.72
+ Hartree potential time [sec]:       7.68
 
    Eigenvalue Energy             =         -41.85098334 [Ry]
    Hartree Energy                =         405.35432478 [Ry]
@@ -1573,8 +1574,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  16
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        7.67
- Iteration time [sec]       :      11.19
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        4.20
+ Iteration time [sec]       :       8.03
 
  Fermi level at    -0.3724 [Ry]
 
@@ -1648,7 +1649,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7401E+00   2.2911E-10
 
- Hartree potential time [sec]:      10.80
+ Hartree potential time [sec]:       7.65
 
    Eigenvalue Energy             =         -41.79375324 [Ry]
    Hartree Energy                =         405.47956206 [Ry]
@@ -1665,8 +1666,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  17
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        7.90
- Iteration time [sec]       :      11.15
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        4.42
+ Iteration time [sec]       :       8.00
 
  Fermi level at    -0.3770 [Ry]
 
@@ -1740,7 +1741,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7400E+00   1.5477E-10
 
- Hartree potential time [sec]:      10.77
+ Hartree potential time [sec]:       7.62
 
    Eigenvalue Energy             =         -41.92243400 [Ry]
    Hartree Energy                =         405.55062699 [Ry]
@@ -1757,8 +1758,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  18
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        8.13
- Iteration time [sec]       :      11.00
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        4.65
+ Iteration time [sec]       :       7.95
 
  Fermi level at    -0.3814 [Ry]
 
@@ -1832,7 +1833,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7395E+00   1.0922E-10
 
- Hartree potential time [sec]:      10.61
+ Hartree potential time [sec]:       7.57
 
    Eigenvalue Energy             =         -42.03574105 [Ry]
    Hartree Energy                =         405.57178273 [Ry]
@@ -1849,8 +1850,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  19
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        8.36
- Iteration time [sec]       :      11.01
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        4.88
+ Iteration time [sec]       :       7.93
 
  Fermi level at    -0.3826 [Ry]
 
@@ -1924,7 +1925,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7390E+00   7.9929E-11
 
- Hartree potential time [sec]:      10.62
+ Hartree potential time [sec]:       7.55
 
    Eigenvalue Energy             =         -42.01798351 [Ry]
    Hartree Energy                =         405.56349157 [Ry]
@@ -1941,8 +1942,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  20
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        8.59
- Iteration time [sec]       :      11.08
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        5.10
+ Iteration time [sec]       :       8.01
 
  Fermi level at    -0.3841 [Ry]
 
@@ -1970,7 +1971,7 @@ Abelian subgroup contains only the Identity operation
    20         0.1108142616         1.5077166805    0.0000        1
    21         0.1615902049         2.1985640099    0.0000        1
    22         0.1767673301         2.4050609401    0.0000        1
-   23         0.1938162348         2.6370249280    0.0000        1
+   23         0.1938162348         2.6370249279    0.0000        1
    24         0.2034700058         2.7683722049    0.0000        1
    25         0.2211624115         3.0090915380    0.0000        1
    26         0.2287501726         3.1123290977    0.0000        1
@@ -2016,7 +2017,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7384E+00   6.1037E-11
 
- Hartree potential time [sec]:      10.69
+ Hartree potential time [sec]:       7.63
 
    Eigenvalue Energy             =         -42.01869112 [Ry]
    Hartree Energy                =         405.53783875 [Ry]
@@ -2033,8 +2034,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  21
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        8.82
- Iteration time [sec]       :      10.93
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        5.33
+ Iteration time [sec]       :       7.83
 
  Fermi level at    -0.3849 [Ry]
 
@@ -2092,7 +2093,7 @@ Abelian subgroup contains only the Identity operation
    50         0.5186777097         7.0570251825    0.0000        1
    51         0.5213082935         7.0928163803    0.0000        1
    52         0.5287532300         7.1941106968    0.0000        1
-   53         0.5453126569         7.4194149474    0.0000        1
+   53         0.5453126569         7.4194149473    0.0000        1
    54         0.5642085602         7.6765088283    0.0000        1
    55         0.6130824673         8.3414774333    0.0000        1
    56         0.6190796626         8.4230740737    0.0000        1
@@ -2108,7 +2109,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7384E+00   4.7741E-11
 
- Hartree potential time [sec]:      10.64
+ Hartree potential time [sec]:       7.56
 
    Eigenvalue Energy             =         -42.00646879 [Ry]
    Hartree Energy                =         405.53057674 [Ry]
@@ -2125,8 +2126,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  22
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        9.05
- Iteration time [sec]       :      11.08
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        5.55
+ Iteration time [sec]       :       8.04
 
  Fermi level at    -0.3858 [Ry]
 
@@ -2200,7 +2201,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7393E+00   3.8646E-11
 
- Hartree potential time [sec]:      10.77
+ Hartree potential time [sec]:       7.74
 
    Eigenvalue Energy             =         -42.06707198 [Ry]
    Hartree Energy                =         405.61089579 [Ry]
@@ -2217,8 +2218,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  23
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =        9.27
- Iteration time [sec]       :      11.14
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        5.77
+ Iteration time [sec]       :       8.16
 
  Fermi level at    -0.3854 [Ry]
 
@@ -2292,7 +2293,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7408E+00   3.3058E-11
 
- Hartree potential time [sec]:      10.82
+ Hartree potential time [sec]:       7.84
 
    Eigenvalue Energy             =         -42.09898426 [Ry]
    Hartree Energy                =         405.69760672 [Ry]
@@ -2309,8 +2310,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  24
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =        9.49
- Iteration time [sec]       :      11.00
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        5.98
+ Iteration time [sec]       :       7.99
 
  Fermi level at    -0.3845 [Ry]
 
@@ -2384,7 +2385,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7417E+00   2.6222E-11
 
- Hartree potential time [sec]:      10.64
+ Hartree potential time [sec]:       7.64
 
    Eigenvalue Energy             =         -42.08689917 [Ry]
    Hartree Energy                =         405.74480048 [Ry]
@@ -2401,8 +2402,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  25
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =        9.71
- Iteration time [sec]       :      11.03
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.19
+ Iteration time [sec]       :       8.06
 
  Fermi level at    -0.3844 [Ry]
 
@@ -2476,7 +2477,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7420E+00   1.9609E-11
 
- Hartree potential time [sec]:      10.65
+ Hartree potential time [sec]:       7.69
 
    Eigenvalue Energy             =         -42.06575403 [Ry]
    Hartree Energy                =         405.74978758 [Ry]
@@ -2493,8 +2494,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  26
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =        9.93
- Iteration time [sec]       :      11.08
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.41
+ Iteration time [sec]       :       8.04
 
  Fermi level at    -0.3846 [Ry]
 
@@ -2568,7 +2569,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   1.4475E-11
 
- Hartree potential time [sec]:      10.70
+ Hartree potential time [sec]:       7.67
 
    Eigenvalue Energy             =         -42.05582282 [Ry]
    Hartree Energy                =         405.74829536 [Ry]
@@ -2585,8 +2586,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  27
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       10.15
- Iteration time [sec]       :      10.90
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.62
+ Iteration time [sec]       :       7.98
 
  Fermi level at    -0.3850 [Ry]
 
@@ -2660,7 +2661,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   1.0710E-11
 
- Hartree potential time [sec]:      10.52
+ Hartree potential time [sec]:       7.62
 
    Eigenvalue Energy             =         -42.04737294 [Ry]
    Hartree Energy                =         405.73913958 [Ry]
@@ -2677,8 +2678,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  28
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       10.36
- Iteration time [sec]       :      11.28
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.83
+ Iteration time [sec]       :       8.26
 
  Fermi level at    -0.3854 [Ry]
 
@@ -2752,7 +2753,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   7.9952E-12
 
- Hartree potential time [sec]:      10.90
+ Hartree potential time [sec]:       7.89
 
    Eigenvalue Energy             =         -42.04421054 [Ry]
    Hartree Energy                =         405.73254400 [Ry]
@@ -2769,8 +2770,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  29
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       10.58
- Iteration time [sec]       :      10.88
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        7.05
+ Iteration time [sec]       :       8.16
 
  Fermi level at    -0.3858 [Ry]
 
@@ -2844,7 +2845,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   6.0936E-12
 
- Hartree potential time [sec]:      10.50
+ Hartree potential time [sec]:       7.79
 
    Eigenvalue Energy             =         -42.04507429 [Ry]
    Hartree Energy                =         405.72769701 [Ry]
@@ -2861,8 +2862,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  30
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       10.80
- Iteration time [sec]       :      10.69
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        7.27
+ Iteration time [sec]       :       8.05
 
  Fermi level at    -0.3860 [Ry]
 
@@ -2936,7 +2937,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   4.7759E-12
 
- Hartree potential time [sec]:      10.31
+ Hartree potential time [sec]:       7.68
 
    Eigenvalue Energy             =         -42.04052469 [Ry]
    Hartree Energy                =         405.72285685 [Ry]
@@ -2953,8 +2954,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  31
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       11.02
- Iteration time [sec]       :      10.99
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.48
+ Iteration time [sec]       :       8.27
 
  Fermi level at    -0.3862 [Ry]
 
@@ -3028,7 +3029,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7421E+00   3.8304E-12
 
- Hartree potential time [sec]:      10.61
+ Hartree potential time [sec]:       7.90
 
    Eigenvalue Energy             =         -42.03743597 [Ry]
    Hartree Energy                =         405.71761698 [Ry]
@@ -3045,8 +3046,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  32
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       11.24
- Iteration time [sec]       :      10.90
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.69
+ Iteration time [sec]       :       8.13
 
  Fermi level at    -0.3864 [Ry]
 
@@ -3120,7 +3121,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7420E+00   3.1666E-12
 
- Hartree potential time [sec]:      10.51
+ Hartree potential time [sec]:       7.76
 
    Eigenvalue Energy             =         -42.03515458 [Ry]
    Hartree Energy                =         405.71139684 [Ry]
@@ -3137,8 +3138,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  33
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       11.46
- Iteration time [sec]       :      10.82
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.91
+ Iteration time [sec]       :       8.22
 
  Fermi level at    -0.3865 [Ry]
 
@@ -3212,7 +3213,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7420E+00   2.6986E-12
 
- Hartree potential time [sec]:      10.44
+ Hartree potential time [sec]:       7.85
 
    Eigenvalue Energy             =         -42.03437137 [Ry]
    Hartree Energy                =         405.70592106 [Ry]
@@ -3229,8 +3230,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  34
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       11.68
- Iteration time [sec]       :      10.72
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.12
+ Iteration time [sec]       :       8.13
 
  Fermi level at    -0.3866 [Ry]
 
@@ -3304,7 +3305,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   2.2776E-12
 
- Hartree potential time [sec]:      10.34
+ Hartree potential time [sec]:       7.76
 
    Eigenvalue Energy             =         -42.03756143 [Ry]
    Hartree Energy                =         405.70159097 [Ry]
@@ -3321,8 +3322,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  35
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       11.89
- Iteration time [sec]       :      11.03
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.33
+ Iteration time [sec]       :       8.26
 
  Fermi level at    -0.3867 [Ry]
 
@@ -3396,7 +3397,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   1.9572E-12
 
- Hartree potential time [sec]:      10.66
+ Hartree potential time [sec]:       7.89
 
    Eigenvalue Energy             =         -42.04130643 [Ry]
    Hartree Energy                =         405.69879952 [Ry]
@@ -3413,8 +3414,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  36
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       12.12
- Iteration time [sec]       :      10.48
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.55
+ Iteration time [sec]       :       8.04
 
  Fermi level at    -0.3869 [Ry]
 
@@ -3488,7 +3489,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   1.7306E-12
 
- Hartree potential time [sec]:      10.10
+ Hartree potential time [sec]:       7.67
 
    Eigenvalue Energy             =         -42.04345434 [Ry]
    Hartree Energy                =         405.69716991 [Ry]
@@ -3505,8 +3506,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  37
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       12.33
- Iteration time [sec]       :      10.54
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.76
+ Iteration time [sec]       :       8.20
 
  Fermi level at    -0.3871 [Ry]
 
@@ -3580,7 +3581,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   1.5596E-12
 
- Hartree potential time [sec]:      10.16
+ Hartree potential time [sec]:       7.83
 
    Eigenvalue Energy             =         -42.04523461 [Ry]
    Hartree Energy                =         405.69594959 [Ry]
@@ -3597,8 +3598,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  38
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       12.55
- Iteration time [sec]       :      10.52
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.97
+ Iteration time [sec]       :       8.46
 
  Fermi level at    -0.3872 [Ry]
 
@@ -3672,7 +3673,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   1.3843E-12
 
- Hartree potential time [sec]:      10.15
+ Hartree potential time [sec]:       8.09
 
    Eigenvalue Energy             =         -42.04706424 [Ry]
    Hartree Energy                =         405.69514746 [Ry]
@@ -3689,8 +3690,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  39
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       12.77
- Iteration time [sec]       :      10.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        9.19
+ Iteration time [sec]       :       8.36
 
  Fermi level at    -0.3874 [Ry]
 
@@ -3764,7 +3765,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   1.1208E-12
 
- Hartree potential time [sec]:      10.06
+ Hartree potential time [sec]:       7.99
 
    Eigenvalue Energy             =         -42.04926558 [Ry]
    Hartree Energy                =         405.69495936 [Ry]
@@ -3781,8 +3782,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #  40
 
- Diagonalization time [sec] :       0.22,      tdiag_sum =       12.99
- Iteration time [sec]       :      10.47
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        9.40
+ Iteration time [sec]       :       8.15
 
  Fermi level at    -0.3875 [Ry]
 
@@ -3856,7 +3857,7 @@ Abelian subgroup contains only the Identity operation
 
  Max and min values of charge density [e/bohr^3]:   1.7419E+00   9.2706E-13
 
- Hartree potential time [sec]:      10.10
+ Hartree potential time [sec]:       7.78
 
    Eigenvalue Energy             =         -42.05226806 [Ry]
    Hartree Energy                =         405.69558089 [Ry]
@@ -3873,8 +3874,8 @@ Abelian subgroup contains only the Identity operation
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :     451.44,    tdiag_sum =       12.99
-Time spent on Hartree potential [sec] :      424.31
+Time for self-consistent field [sec] :     329.79,    tdiag_sum =        9.40
+Time spent on Hartree potential [sec] :      307.71
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =  -0.00000000
@@ -3896,24 +3897,24 @@ Reference-corrected all-electron total      :      -11909.67764253 [eV]
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     1.235315
- V_ion diagonal/local         :     0.253026
- V_ion nonlocal projectors    :     0.028842
- Initial V_xc (PBE)             :     0.075415
- Component subtotal             :     1.592599
+ Finite-difference (-nabla^2) :     1.242618
+ V_ion diagonal/local         :     0.158817
+ V_ion nonlocal projectors    :     0.026865
+ Initial V_xc (PBE)             :     0.029770
+ Component subtotal             :     1.458070
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     8.083264
- Initial exchange-correlation   :     0.075415
- Hamiltonian binding subtotal  :     0.250988
- Diagonalization subtotal       :    12.992766
- Occupation/density subtotal   :     0.166931
- Hartree potential subtotal     :   424.306303
- Exchange-correlation subtotal  :     0.422963
- Mixing/energy subtotal         :     4.665203
- SCF wall time                   :   451.438583
+ Initial Hartree potential      :     6.893041
+ Initial exchange-correlation   :     0.029770
+ Hamiltonian binding subtotal  :     0.250881
+ Diagonalization subtotal       :     9.398762
+ Occupation/density subtotal   :     0.148186
+ Hartree potential subtotal     :   307.714184
+ Exchange-correlation subtotal  :     0.384837
+ Mixing/energy subtotal         :     4.564464
+ SCF wall time                   :   329.782463
  --------------------------------------------------
 
  Forces from ion-ion interaction:
@@ -3977,7 +3978,8 @@ Reference-corrected all-electron total      :      -11909.67764253 [eV]
 
  tot. torque [Ry/radian] :     0.000930   -0.000267    0.002235 
 
-Time for forces [sec] :        0.08
+Time for forces [sec] :        0.09
+  (phases [sec]: ion_ion 0.00, local_points 3103688.00, local 0.04, nonlocal 0.05, symmetrization 0.00)
 
 MPI statistics
 are not calculated by this Python implementation.
@@ -3992,24 +3994,24 @@ are not calculated by this Python implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           40
- Local update time [sec] =     0.200505
+ Local update time [sec] =     0.204080
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            1
- GPU initial-eigensolver synchronized time [sec] =     3.966229
+ GPU initial-eigensolver synchronized time [sec] =     0.813665
  GPU SUBSPACE calls =           39
- GPU SUBSPACE synchronized time [sec] =     9.019739
- Requested-eigenpair download [sec] =     0.001875
+ GPU SUBSPACE synchronized time [sec] =     8.577123
+ Requested-eigenpair download [sec] =     0.001838
  GPU density builds =           40
- GPU density build/download [sec] =     0.149742
+ GPU density build/download [sec] =     0.131324
  Accelerated Hartree solves =           41
- Accelerated Hartree total [sec] =   432.384292
- Hartree boundary/RHS [sec] =     4.885846
- Hartree linear solve [sec] =   427.498067
+ Accelerated Hartree total [sec] =   314.601720
+ Hartree boundary/RHS [sec] =     3.535021
+ Hartree linear solve [sec] =   311.066347
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =    12.985968
- Device-to-host time [sec] =     0.001875
+ Device kernel time [sec] =     9.390788
+ Device-to-host time [sec] =     0.001838
 
-Time for movement    0 is [sec]:     451.60
+Time for movement    0 is [sec]:     329.94
 
  =================================================================
 
@@ -4018,34 +4020,25 @@ Time for movement    0 is [sec]:     451.60
  Largest force on a movable atom:     0.028632 [Ry/bohr]
 
  Wall time of the ionic steps [sec]:
-   SCF loops                  :      451.44
-   forces                     :        0.08
+   SCF loops                  :      329.79
+   forces                     :        0.09
    mover                      :        0.00
    rebuilding for moved atoms :        0.00
-   log and files              :        0.07
+   log and files              :        0.05
 
  Files: atom.cor, relaxation.xyz
 
  Energy refinement: evaluating the B3LYP exchange-correlation energy of the converged orbitals
- Energy refinement: 8 of 136 pair-density Poisson solves done after 63.7 s
- Energy refinement: 15 of 136 pair-density Poisson solves done after 125.0 s
- Energy refinement: 22 of 136 pair-density Poisson solves done after 190.6 s
- Energy refinement: 29 of 136 pair-density Poisson solves done after 254.2 s
- Energy refinement: 36 of 136 pair-density Poisson solves done after 317.7 s
- Energy refinement: 43 of 136 pair-density Poisson solves done after 379.6 s
- Energy refinement: 50 of 136 pair-density Poisson solves done after 440.3 s
- Energy refinement: 57 of 136 pair-density Poisson solves done after 505.4 s
- Energy refinement: 63 of 136 pair-density Poisson solves done after 565.8 s
- Energy refinement: 70 of 136 pair-density Poisson solves done after 630.5 s
- Energy refinement: 77 of 136 pair-density Poisson solves done after 699.2 s
- Energy refinement: 84 of 136 pair-density Poisson solves done after 768.0 s
- Energy refinement: 91 of 136 pair-density Poisson solves done after 834.3 s
- Energy refinement: 98 of 136 pair-density Poisson solves done after 899.8 s
- Energy refinement: 105 of 136 pair-density Poisson solves done after 966.8 s
- Energy refinement: 112 of 136 pair-density Poisson solves done after 1034.3 s
- Energy refinement: 119 of 136 pair-density Poisson solves done after 1097.2 s
- Energy refinement: 126 of 136 pair-density Poisson solves done after 1161.7 s
- Energy refinement: 133 of 136 pair-density Poisson solves done after 1225.2 s
+ Energy refinement: 13 of 136 pair-density Poisson solves done after 63.0 s
+ Energy refinement: 25 of 136 pair-density Poisson solves done after 128.2 s
+ Energy refinement: 38 of 136 pair-density Poisson solves done after 193.1 s
+ Energy refinement: 51 of 136 pair-density Poisson solves done after 257.9 s
+ Energy refinement: 63 of 136 pair-density Poisson solves done after 321.1 s
+ Energy refinement: 75 of 136 pair-density Poisson solves done after 382.3 s
+ Energy refinement: 87 of 136 pair-density Poisson solves done after 444.4 s
+ Energy refinement: 100 of 136 pair-density Poisson solves done after 508.9 s
+ Energy refinement: 112 of 136 pair-density Poisson solves done after 569.4 s
+ Energy refinement: 125 of 136 pair-density Poisson solves done after 631.9 s
 
  Energy refinement: B3LYP exchange-correlation energy of the PBE orbitals and density
  ------------------------------------------------------------------------------------
@@ -4073,14 +4066,14 @@ B3LYP-refined all-electron total            :      -11912.31252856 [eV]
  Exact exchange: 16 occupied orbitals, 136 pair-density Poisson solves, 75754 CG iterations
  Pair-density Poisson solver: C++/OpenMP conjugate gradients, 28 threads (the solver of the SCF Hartree potential); C++/OpenMP multipole boundary of order 9
 
-Time for energy refinement [sec] :    1254.08,    exact exchange =    1252.76,    density functionals =     0.87
-Time per pair-density Poisson solve [sec] :      9.204
-Process memory high water [GiB] :    8.781 after the refinement,    7.903 before it
+Time for energy refinement [sec] :     683.85,    exact exchange =     682.56,    density functionals =     0.83
+Time per pair-density Poisson solve [sec] :      5.012
+Process memory high water [GiB] :    6.763 after the refinement,    5.792 before it
 
- Pre-SCF setup/reporting wall time [sec] :    6.199240
- Post-SCF finalization/reporting [sec] :    0.000001
- Post-SCF energy refinement [sec] : 1254.425861
- Total accelerated Python wall time [sec] :     1712.24
+ Pre-SCF setup/reporting wall time [sec] :    6.367745
+ Post-SCF finalization/reporting [sec] :    0.000000
+ Post-SCF energy refinement [sec] :  684.207703
+ Total accelerated Python wall time [sec] :     1020.52
  NOTE: parsec.dat holds no wavefunctions: the occupied states of this full grid could take up to 1539 MiB (limit 512 MiB); give Save_Wfn_Bands or Output_All_States to write them
  parsec.dat: examples/0_CH4_CF4/python_pbe_b3lyp/CF4/IS/parsec.dat (potential and density of 1 spin channel(s) on 3103688 points, 0 wavefunction(s))
 Text log: examples/0_CH4_CF4/python_pbe_b3lyp/CF4/IS/parsec.out

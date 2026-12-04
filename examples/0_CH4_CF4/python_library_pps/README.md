@@ -58,8 +58,8 @@ beside the potential.
 The kept logs are first runs without cache, double precision, with the Poisson
 solves on the GPU (`PARSEC_HARTREE_LINEAR_BACKEND=cupy`, the default since 2026-11-07), on A100 GPUs with
 80 GB, one run per GPU, four side by side on a node after one throwaway
-warm-up run on each GPU (code of 24 November 2026): 6–8 s per CH4 case,
-40–50 s per CF4 case (3.1 million grid points). On a laptop with an RTX 5070
+warm-up run on each GPU (code of 4 December 2026): 6–7 s per CH4 case,
+36–46 s per CF4 case (3.1 million grid points). On a laptop with an RTX 5070
 Laptop GPU (8 GB) the same cases took 20–33 s and 336–402 s with the library files as they were
 before 12 October 2026 (see `src/pp_generation/README.md`).
 

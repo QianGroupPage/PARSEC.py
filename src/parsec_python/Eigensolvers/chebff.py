@@ -27,7 +27,7 @@ reached it.  ``ChebFFSettings.residual_tolerance`` selects that mode
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -304,6 +304,9 @@ def run_chebff(
     *,
     settings: ChebFFSettings = ChebFFSettings(),
     residual_states: int | None = None,
+    converged: Callable[[np.ndarray, np.ndarray], bool] | None = None,
+    extra_cycles: int = 0,
+    locking: Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None = None,
 ) -> ChebFFResult:
     """Build PARSEC's initial approximate eigensubspace.
 
@@ -320,6 +323,20 @@ def run_chebff(
         With ``settings.residual_tolerance``: how many leading states the
         residual test covers (the requested ``States_Num``, PARSEC 1.5's
         whole working space; ``None`` tests every working state).
+    converged, extra_cycles
+        A converged first solve (the band k-points,
+        :class:`parsec_python.Eigensolvers.eigval.ConvergedFirstSolveSettings`):
+        after ``settings.filter_cycles`` cycles, ``converged(eigenvalues,
+        residual_norms)`` of the Rayleigh--Ritz pairs of the working space is
+        asked after every cycle, and up to ``extra_cycles`` more cycles run
+        until it is true.  ``None`` (the default): the fixed cycles of before.
+    locking
+        With ``converged``: ``locking(eigenvalues, residual_norms)`` after a
+        cycle that ``converged`` found unconverged gives the columns (a boolean
+        mask of the working space: the converged leading ones) that the next
+        cycle keeps as they are (``PARSEC_FIRST_SOLVE_LOCKING``); the others
+        are filtered together, in memory blocks of their own.  ``None``: every
+        column is filtered.
 
     Notes
     -----
@@ -381,23 +398,42 @@ def run_chebff(
     lower_bound = _initial_filter_lower_bound(smallest_ritz, upper_bound)
     eigenvalues = np.empty(wanted_states, dtype=float)
     cycle_records: list[ChebFFCycle] = []
+    total_cycles = settings.filter_cycles + (max(0, int(extra_cycles)) if converged is not None else 0)
+    kept = None
 
-    for cycle_number in range(1, settings.filter_cycles + 1):
+    for cycle_number in range(1, total_cycles + 1):
         lower_in = lower_bound
         upper_in = upper_bound
         # Stage 3a: amplify states below lower_bound while damping the
         # unwanted interval [lower_bound, upper_bound].  H is applied through
         # the matrix-free Kohn--Sham LinearOperator supplied by SCF.
-        vectors = chebff_filter(
-            operator,
-            vectors,
-            degree=settings.polynomial_degree,
-            lower_bound=lower_bound,
-            upper_bound=upper_bound,
-            reference_eigenvalue=smallest_ritz,
-            block_size=settings.block_size,
-            reset_recurrence_per_block=settings.reset_recurrence_per_block,
-        )
+        if kept is None:
+            vectors = chebff_filter(
+                operator,
+                vectors,
+                degree=settings.polynomial_degree,
+                lower_bound=lower_bound,
+                upper_bound=upper_bound,
+                reference_eigenvalue=smallest_ritz,
+                block_size=settings.block_size,
+                reset_recurrence_per_block=settings.reset_recurrence_per_block,
+            )
+        else:
+            # PARSEC_FIRST_SOLVE_LOCKING: the converged columns as they are
+            moving = np.flatnonzero(~kept)
+            filtered = np.array(vectors, copy=True)
+            if moving.size:
+                filtered[:, moving] = chebff_filter(
+                    operator,
+                    vectors[:, moving],
+                    degree=settings.polynomial_degree,
+                    lower_bound=lower_bound,
+                    upper_bound=upper_bound,
+                    reference_eigenvalue=smallest_ritz,
+                    block_size=settings.block_size,
+                    reset_recurrence_per_block=settings.reset_recurrence_per_block,
+                )
+            vectors = filtered
         # Stage 3b: repair the filtered basis, then diagonalize H only in this
         # small working subspace.  The same LAPACK stream is retained for the
         # rare random-replacement branch of orthonormalization.
@@ -455,6 +491,11 @@ def run_chebff(
                 raise ChebFFResidualError(
                     maximum_residual, settings.residual_tolerance, cycle_number
                 )
+        if converged is not None and cycle_number >= settings.filter_cycles:
+            if converged(eigenvalues, np.asarray(ritz.residual_norms, dtype=float)):
+                break
+            if locking is not None and cycle_number < total_cycles:
+                kept = locking(eigenvalues, np.asarray(ritz.residual_norms, dtype=float))
 
     state = ChebFFState(
         operator_dimension=dimension,

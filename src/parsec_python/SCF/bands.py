@@ -10,8 +10,11 @@ diagonalization in the converged self-consistent potential:
   Bloch-phase nonlocal and spin-orbit projectors) is built from the SCF
   potential and diagonalized from scratch by the SCF's *first* eigensolver,
   CHEBFF (``solver%eig_init = .false.`` in ``calc_bands``), i.e.
-  ``FF_MaxIter`` Chebyshev filter cycles of degree ``Chebdav_Degree``.  CHEBFF
-  has no convergence test; raise ``FF_MaxIter`` for tighter bands.  The largest
+  ``FF_MaxIter`` Chebyshev filter cycles of degree ``Chebdav_Degree``.  PARSEC's
+  CHEBFF has no convergence test there (its ``Diag_Tolerance`` default -1 for
+  CHEBFF); here ``PARSEC_BAND_CONVERGENCE=auto`` (the default since 2026-11-21,
+  :func:`band_convergence_setting`) continues the cycles to CHEBDAV's residual
+  test, and ``off`` keeps PARSEC's fixed cycles.  The largest
   residual ``|H v - e v|`` is reported for every k-point as a diagnostic.
 
 Extension beyond Fortran: CHEBDAV adds ``Matvec_Blocksize`` vectors per Davidson
@@ -47,6 +50,170 @@ from .kpoint_solver import device_solver_supports, map_tasks
 from .kpoints_soc import _eigval_settings, _k_point_operators, _spinor_hamiltonian
 
 MODES = ("scalar", "spin_polarized", "soc", "soc_spin_polarized", "noncollinear")
+
+BAND_CONVERGENCE_SWITCH = "PARSEC_BAND_CONVERGENCE"
+BAND_REPORTED_RESIDUALS_SWITCH = "PARSEC_BAND_REPORTED_RESIDUALS"
+BAND_BUFFER_SWITCH = "PARSEC_BAND_BUFFER"
+#: The working buffer of a whole-grid band k-point under ``PARSEC_BAND_BUFFER=auto``, as a fraction of its states.
+BAND_BUFFER_FRACTION = 0.6
+
+
+def band_convergence_setting() -> str:
+    """``PARSEC_BAND_CONVERGENCE``: ``auto`` (the default since 2026-11-21) makes the CHEBFF first solve of every
+    band and ``nscf`` k-point (``Eigensolver: chebff``) a converged one: after the ``Bands_FF_MaxIter`` cycles
+    (``FF_MaxIter``), CHEBFF cycles go on until the residuals of the reported bands pass CHEBDAV's relative test
+    with the input's ``Diag_Tolerance`` (times their largest ``|e|``; ``1e-4`` where the input gives none or
+    PARSEC's CHEBFF default ``-1``) or ``PARSEC_KPOINT_EXTRA_CYCLES`` (24) more cycles were made, as the
+    device-resident first solve of ``Eigensolver: chebdav`` does
+    (:class:`parsec_python.Eigensolvers.eigval.ConvergedFirstSolveSettings`).  A k-point converged after the fixed
+    cycles keeps its levels bit for bit.  ``off``: the fixed cycles, PARSEC 1.5's ``calc_bands`` with its CHEBFF
+    default ``Diag_Tolerance -1``, as before (1000 diamond atoms: largest residual 0.10 Ry at the 3 cycles)."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(BAND_CONVERGENCE_SWITCH, "auto")
+    if value not in ("auto", "off"):
+        raise ValueError(f"{BAND_CONVERGENCE_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def band_reported_residuals_setting() -> str:
+    """``PARSEC_BAND_REPORTED_RESIDUALS``: which states the residual test of a converged first solve covers at a band
+    k-point solved in the sectors of its little group.  ``auto``: the levels the k-point reports and the pairs that a
+    residual bound leaves possibly among them, a heuristic that does not prove that no level is missing
+    (:meth:`parsec_python.acceleration.SCF.kpoint_sectors.SectorKPointSolver.solve_reported`).  A k-point that stays
+    whole keeps the test of all its states at ``Diag_Tolerance``.  ``off``: every state of every sector, with the
+    margin no k-point reports, as before."""
+
+    import os
+
+    value = os.environ.get(BAND_REPORTED_RESIDUALS_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{BAND_REPORTED_RESIDUALS_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def band_buffer_setting() -> float | None:
+    """``PARSEC_BAND_BUFFER``: the working buffer of the converged first solve of a band or ``nscf`` k-point solved on
+    the whole grid.  ``auto``: at least :data:`BAND_BUFFER_FRACTION` of its states (``Subspace_Buffer_Size`` where that
+    is more), so that the top reported levels are not next to the edge of the working space, where the CHEBFF cycles
+    converge them slowly; a number in ``(0, 2]``: that fraction; ``off``: ``Subspace_Buffer_Size``, as before and as
+    PARSEC 1.5's ``calc_bands`` (``nstate + winsize``).  Returns the fraction, ``None`` for ``off``."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(BAND_BUFFER_SWITCH, "auto")
+    if value == "off":
+        return None
+    if value == "auto":
+        return BAND_BUFFER_FRACTION
+    try:
+        fraction = float(value)
+    except ValueError:
+        fraction = float("nan")
+    if not 0.0 < fraction <= 2.0:
+        raise ValueError(f"{BAND_BUFFER_SWITCH} must be auto, off or a fraction in (0, 2], not {value!r}")
+    return fraction
+
+
+def band_working_buffer(eigval_settings, number_of_states: int, *, host_chebdav: bool = False) -> int:
+    """The working buffer of a whole-grid band k-point (:func:`band_buffer_setting`): ``Subspace_Buffer_Size`` for a
+    first solve with fixed cycles, for the host CHEBDAV (``host_chebdav``: it converges every working state, so more
+    of them only cost time) or under ``off``, else the larger of it and the fraction of ``number_of_states``."""
+
+    import math
+
+    from ..Eigensolvers.eigval import first_solve_converges
+
+    buffer = int(eigval_settings.safety_buffer)
+    fraction = band_buffer_setting()
+    if fraction is None or host_chebdav or not first_solve_converges(eigval_settings):
+        return buffer
+    return max(buffer, int(math.ceil(fraction * int(number_of_states))))
+
+
+def band_stage_route(backend=None, workers=None, n_tasks: int = 1, problem_size: int | None = None):
+    """``(device, host chebdav in sectors, bytes)`` of the band stage
+    (:func:`parsec_python.acceleration.SCF.kpoint_parallel.band_stage_route`); without the accelerated solvers the
+    host eigensolvers in this process with the available host memory."""
+
+    from .kpoint_solver import parallel_backend_installed
+
+    if parallel_backend_installed():
+        from ..acceleration.SCF.kpoint_parallel import band_stage_route as accelerated
+
+        return accelerated(backend, workers, n_tasks, problem_size)
+    try:
+        from ..acceleration.Eigensolvers.spill_buffers import host_available_bytes
+    except ImportError:
+        return False, False, _host_available_bytes()
+    return False, False, host_available_bytes()
+
+
+#: The share of the memory of one solve (:func:`band_stage_route`: a device, or the available host memory, divided
+#: by the solves that share it) the bases of a band k-point may take before the buffer of PARSEC_BAND_BUFFER is cut
+#: back, and the bases the first solve holds (the Ritz basis and the filtered block, with room for the chunks of the
+#: filter and the Rayleigh-Ritz pass).
+BAND_BUFFER_MEMORY_SHARE = 0.5
+BAND_BUFFER_COPIES = 3
+
+
+def affordable_band_buffer(wanted: int, base: int, requested: int, rows: int, memory_bytes) -> int:
+    """``wanted`` (the buffer of :func:`band_working_buffer`) cut back so that :data:`BAND_BUFFER_COPIES` complex bases
+    of ``rows`` x (``requested`` + buffer) stay within :data:`BAND_BUFFER_MEMORY_SHARE` of ``memory_bytes``, but never
+    below ``base`` (``Subspace_Buffer_Size``, the buffer of before); ``memory_bytes`` ``None``: not cut."""
+
+    wanted, base = int(wanted), int(base)
+    if wanted <= base or memory_bytes is None:
+        return wanted
+    fits = int(BAND_BUFFER_MEMORY_SHARE * float(memory_bytes) // (BAND_BUFFER_COPIES * 16 * max(int(rows), 1)))
+    return max(base, min(wanted, fits - int(requested)))
+
+
+def _host_available_bytes() -> int | None:
+    """``MemAvailable`` of ``/proc/meminfo`` in bytes (``None`` where there is none)."""
+
+    try:
+        with open("/proc/meminfo", encoding="ascii") as info:
+            for line in info:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def validate_band_settings() -> None:
+    """Read the switches of the first solve of the band and ``nscf`` k-points (``PARSEC_BAND_CONVERGENCE``,
+    ``PARSEC_BAND_REPORTED_RESIDUALS``, ``PARSEC_KPOINT_EXTRA_CYCLES``), so that a value they do not know is refused
+    before the SCF."""
+
+    from ..Eigensolvers.eigval import first_solve_extra_cycles
+
+    band_convergence_setting()
+    band_reported_residuals_setting()
+    band_buffer_setting()
+    first_solve_extra_cycles()
+
+
+def converged_band_settings(eigval_settings, converge: bool | None = None, tolerance: float | None = None):
+    """``eigval_settings`` of the band k-points: :class:`ConvergedFirstSolveSettings` for a CHEBFF first solve
+    under ``converge`` (``None``: ``PARSEC_BAND_CONVERGENCE=auto``), else the same values as a
+    :class:`BandStageSettings` (the stage that ``PARSEC_FIRST_SOLVE_LOCKING=auto`` locks the converged first solve
+    of ``Eigensolver: chebdav`` in).  ``tolerance`` (the input's ``Diag_Tolerance``) is the relative residual its
+    cycles go on to; ``None`` keeps that of ``eigval_settings.chebdav``."""
+
+    from ..Eigensolvers.eigval import BandStageSettings, ConvergedFirstSolveSettings, EigvalSettings
+
+    if converge is None:
+        converge = band_convergence_setting() == "auto"
+    values = {item.name: getattr(eigval_settings, item.name) for item in dataclasses.fields(EigvalSettings)}
+    if not converge or eigval_settings.initial_method != "chebff":
+        return BandStageSettings(**values)
+    if tolerance is not None and float(tolerance) > 0.0:
+        # the settings of a CHEBFF SCF carry CHEBDAV's defaults: the test takes the tolerance of the input
+        values["chebdav"] = dataclasses.replace(values["chebdav"], convergence_tolerance=float(tolerance))
+    return ConvergedFirstSolveSettings(**values)
 
 
 def band_mode(problem) -> str:
@@ -153,6 +320,33 @@ def load_scf_for_bands(archive_path, problem, system, mode: str):
         eigenvalue_key = "eigenvalues_up_ry" if mode == "spin_polarized" else "eigenvalues_ry"
         k_count = int(archive["n_kpoints"]) if "n_kpoints" in files else 1
         number_of_states = int(np.asarray(archive[eigenvalue_key]).size // k_count)
+        if "run_states_per_kpoint" in files:
+            # the states of a k-point of the run (a mesh solved as its supercell lists fewer levels at some)
+            number_of_states = int(archive["run_states_per_kpoint"])
+        elif mode == "scalar" and k_count == 1:
+            # A Gamma SCF in the sectors of the point group lists every weighted level for each partner, so that its
+            # last level may complete a multiplet past States_Num (782 levels for States_Num 778 of an Ag108 cell under
+            # PARSEC_WEIGHTED_STATE_COUNT=off): the bands take the States_Num lowest levels and the Fermi level of
+            # those, as the band stage after that SCF does (acceleration/Output/post_scf.py, band_hand_over).  Only
+            # that surplus is cut (the levels past States_Num equal to the last one kept, to 1e-8 Ry), and only where
+            # States_Num holds the occupied levels; an archive with more levels of its own (a run with another
+            # States_Num) keeps its count and Fermi level.
+            from .single_point import _number_of_states
+
+            count = _number_of_states(system)
+            levels = np.asarray(archive[eigenvalue_key], dtype=np.float64).reshape(-1)
+            surplus = levels[count:] if levels.size > count > 0 else levels[:0]
+            if (
+                surplus.size
+                and np.all(np.abs(surplus - levels[count - 1]) <= 1.0e-8 * max(1.0, abs(float(levels[count - 1]))))
+                and 2 * count >= float(system.electron_count)
+            ):
+                from ..Occupations import fermi_occupations
+
+                fermi_level = fermi_occupations(
+                    levels[:count], system.electron_count, problem.scf.fermi_temperature_kelvin
+                ).fermi_level
+                return potentials, float(fermi_level), count
         return potentials, float(archive["fermi_level_ry"]), number_of_states
 
 
@@ -183,6 +377,7 @@ def run_band_structure(
     max_attempts: int = 5,
     workers: int | str | None = None,
     backend: str | None = None,
+    symmetry=None,
 ) -> BandStructureResult:
     """Diagonalize the SCF Hamiltonian along ``settings``' path.
 
@@ -192,7 +387,8 @@ def run_band_structure(
     attempts)`` is called as each k-point finishes (in completion order when
     several workers run).  ``residual_tolerance`` [Ry] and ``max_attempts``
     control the CHEBDAV re-solve described in the module docstring (a CHEBFF
-    first solver is never retried).
+    first solver is never retried).  ``symmetry`` is that of
+    :func:`solve_kpoint_bands` (the accelerated Gamma-cell SCF in sectors).
 
     The k-points of the path are independent, so they are spread over workers
     (serial without the acceleration package).  ``backend`` (or
@@ -208,7 +404,8 @@ def run_band_structure(
     device and, unless ``PARSEC_KPOINT_SOLVER=host`` (the host eigensolver with
     only the Chebyshev filter on the device), the device-resident first solve
     (CHEBFF, with more CHEBFF cycles to CHEBDAV's residual test for
-    ``Eigensolver: chebdav``).
+    ``Eigensolver: chebdav``, and for ``Eigensolver: chebff`` under
+    ``PARSEC_BAND_CONVERGENCE=auto``).
     Each k-point is the same computation whatever the worker count or device,
     so the bands do not depend on them (to round-off); the host and the
     device-resident eigensolvers are different algorithms and agree to the
@@ -236,6 +433,7 @@ def run_band_structure(
         workers=workers,
         backend=backend,
         filter_cycles=settings.ff_maxiter,
+        symmetry=symmetry,
     )
     return BandStructureResult(
         mode=mode,
@@ -248,7 +446,29 @@ def run_band_structure(
         fermi_level=float(fermi_level),
         spin_expectation=bands.spin_expectation,
         attempts=bands.attempts,
+        residual_scope=bands.residual_scope,
+        residual_test=bands.residual_test,
+        residual_tested=bands.residual_tested,
     )
+
+
+def unconverged_band_points(residuals, eigenvalues, relative: float | None, tested=None) -> np.ndarray:
+    """``(channel, k)`` mask of the band k-points whose largest residual exceeds the relative test ``relative`` times
+    the largest ``|e|`` of their levels (the test of a converged first solve, :class:`ConvergedFirstSolveSettings`);
+    all false where no test applies (``relative`` ``None``: fixed cycles) and where ``tested`` (a ``(channel, k)``
+    mask; ``None``: every k-point) says the solve of the k-point did not apply it (the host CHEBDAV, whose own test
+    is relative to its running Ritz values)."""
+
+    residuals = np.asarray(residuals, dtype=float)
+    if relative is None or residuals.size == 0:
+        return np.zeros(residuals.shape, dtype=bool)
+    levels = np.asarray(eigenvalues, dtype=float)
+    scale = np.maximum(np.max(np.abs(levels), axis=-1), 1.0e-8)
+    with np.errstate(invalid="ignore"):
+        failed = residuals > float(relative) * scale
+    if tested is not None:
+        failed &= np.asarray(tested, dtype=bool)
+    return failed
 
 
 @dataclasses.dataclass
@@ -269,6 +489,14 @@ class KPointBands:
     # eigenvectors (Bloch factors ``u_nk``) of the reported levels; ``None``
     # otherwise.
     vectors: list | None = None
+    # ``"reported levels"`` where the residuals were tested on those levels alone in the sectors of the k-points
+    # (PARSEC_BAND_REPORTED_RESIDUALS=auto); ``None`` otherwise.
+    residual_scope: str | None = None
+    # The relative residual test of a converged first solve (Diag_Tolerance; :func:`unconverged_band_points`), ``None``
+    # where the first solve makes fixed cycles; ``residual_tested`` the ``(channel, k)`` mask of the k-points whose
+    # solve applied it.
+    residual_test: float | None = None
+    residual_tested: np.ndarray | None = None
 
 
 def solve_kpoint_bands(
@@ -285,6 +513,8 @@ def solve_kpoint_bands(
     backend: str | None = None,
     keep_vectors: bool = False,
     filter_cycles: int | None = None,
+    symmetry=None,
+    converge: bool | None = None,
 ) -> KPointBands:
     """Diagonalize the Hamiltonian of ``potentials`` at every row of ``k_points``.
 
@@ -297,6 +527,14 @@ def solve_kpoint_bands(
     (``KPointBands.vectors``; host arrays).  ``filter_cycles`` replaces
     ``FF_MaxIter`` in these solves (PARSEC 1.5's ``Bands_FF_MaxIter``,
     ``calc_bands.f90:336-338``; CHEBFF first solver only); ``None`` keeps it.
+    ``symmetry``: the operations the potential is invariant under, given by
+    the accelerated SCF of a Gamma cell in the sectors of its point group
+    (:class:`parsec_python.acceleration.SCF.band_sectors.BandSymmetry`); a
+    scalar path then solves its k-points in the sectors of their little
+    groups where they split (``PARSEC_BAND_KPOINT_SECTORS``).  ``None`` (the
+    reference CLI) keeps every k-point whole.  ``converge``: whether a CHEBFF
+    first solve continues to CHEBDAV's residual test (:func:`converged_band_settings`;
+    ``None``: ``PARSEC_BAND_CONVERGENCE``).
     """
 
     if mode not in MODES:
@@ -312,6 +550,10 @@ def solve_kpoint_bands(
             eigval_settings,
             chebff=dataclasses.replace(eigval_settings.chebff, filter_cycles=int(filter_cycles)),
         )
+    # PARSEC_BAND_CONVERGENCE=auto: a CHEBFF first solve continues to CHEBDAV's residual test with Diag_Tolerance
+    eigval_settings = converged_band_settings(
+        eigval_settings, converge, tolerance=getattr(system.input.eigensolver, "tolerance", None)
+    )
     spinor = mode in ("soc", "soc_spin_polarized", "noncollinear")
     channels = ("up", "down") if mode == "spin_polarized" else ("all",)
     n_k = k_points.shape[0]
@@ -406,13 +648,43 @@ def solve_kpoint_bands(
             )
         ]
 
-    def solve(operator, attempt: int):
+    # the k-points solved on the whole grid: a working buffer in proportion to the states (PARSEC_BAND_BUFFER) for a
+    # CHEBFF-based converged first solve (the device-resident one, or the host CHEBFF), within the memory one solve may
+    # take, decided once for the band stage (the same on every MPI rank); the sectors of solve_band_sectors keep theirs,
+    # each with its margin
+    from ..Eigensolvers.eigval import first_solve_converges
+
+    on_device, sector_chebdav_on_host, memory = band_stage_route(backend, workers, n_k, int(system.grid.size))
+    host_chebdav = not on_device and eigval_settings.initial_method == "chebdav"
+    base_buffer = int(eigval_settings.safety_buffer)
+    rows = int(system.grid.size) * (2 if mode in ("soc", "soc_spin_polarized", "noncollinear") else 1)
+    whole_buffer = affordable_band_buffer(
+        band_working_buffer(eigval_settings, number_of_states, host_chebdav=host_chebdav),
+        base_buffer,
+        number_of_states,
+        rows,
+        memory,
+    )
+    whole_settings = (
+        eigval_settings
+        if whole_buffer == base_buffer
+        else dataclasses.replace(eigval_settings, safety_buffer=whole_buffer)
+    )
+    # which solves apply the relative test of a converged first solve (the WARNING of unconverged_band_points): the
+    # CHEBFF-based ones; the host CHEBDAV locks its pairs against its running Ritz values instead
+    converges = first_solve_converges(eigval_settings)
+    whole_tested = converges and not host_chebdav
+    sector_tested = converges and (
+        eigval_settings.initial_method == "chebff" or (on_device and not sector_chebdav_on_host)
+    )
+
+    def solve(operator, attempt: int, whole_settings):
         """One diagonalization; later attempts use a larger CHEBDAV block and a new seed."""
-        settings_now = eigval_settings
-        if attempt and eigval_settings.initial_method == "chebdav":
-            base = eigval_settings.chebdav
+        settings_now = whole_settings
+        if attempt and whole_settings.initial_method == "chebdav":
+            base = whole_settings.chebdav
             settings_now = dataclasses.replace(
-                eigval_settings,
+                whole_settings,
                 chebdav=dataclasses.replace(
                     base,
                     block_size=base.block_size + 2 * attempt,
@@ -456,9 +728,9 @@ def solve_kpoint_bands(
             for attempt in range(max_attempts if can_retry else 1):
                 try:
                     if device_solve:
-                        trial = converter.eigensolve(hamiltonian, number_of_states, eigval_settings, attempt)
+                        trial = converter.eigensolve(hamiltonian, number_of_states, whole_settings, attempt)
                     else:
-                        trial = solve(operator, attempt)
+                        trial = solve(operator, attempt, whole_settings)
                 except FloatingPointError as error:
                     # A diverged Chebyshev recurrence (a bad spectral bound from an
                     # unlucky start vector): try again with another block size and seed.
@@ -484,19 +756,76 @@ def solve_kpoint_bands(
                 point_vectors.append(np.array(host, copy=True))
         return point_values, point_residuals, point_attempts, point_sigma, point_vectors
 
-    for k_index, (
+    indices = None
+    retried: set[int] = set()  # k-points solved in sectors and again whole (the CHEBDAV re-solve): the better of the two
+    residual_scope = None
+    # the test the residuals are measured against (unconverged_band_points), and the k-points whose solve applied it
+    residual_test = float(eigval_settings.chebdav.convergence_tolerance) if converges else None
+    tested = np.full((len(channels), n_k), whole_tested)
+    if symmetry is not None and mode == "scalar" and hubbard_matrices is None and not keep_vectors:
+        # The k-points of a Gamma cell solved in sectors (acceleration/SCF/band_sectors.py): None where none splits.
+        from ..acceleration.SCF.band_sectors import last_band_sector_record, solve_band_sectors
+
+        found = solve_band_sectors(
+            system,
+            k_points,
+            potential=potentials["effective_potential"],
+            number_of_states=number_of_states,
+            eigval_settings=eigval_settings,
+            symmetry=symmetry,
+            make_hamiltonian=lambda k_point, _potential: hamiltonians(np.asarray(k_point))[0],
+            callback=callback,
+            workers=workers,
+            backend=backend,
+            # under PARSEC_BAND_BUFFER the k-points that do not split are solved below, whole, with its buffer
+            keep_whole=whole_buffer == base_buffer,
+        )
+        if found is not None:
+            eigenvalues[0], residuals[0], unsplit = found
+            if last_band_sector_record().get("residuals_of_reported") and band_reported_residuals_setting() == "auto":
+                residual_scope = "reported levels"
+            in_sector_solver = [k for k in range(n_k) if k not in set(unsplit)]
+            tested[0, in_sector_solver] = sector_tested
+            # A CHEBDAV first solver re-solves, whole and with its attempts below, a k-point whose largest residual
+            # in the sectors exceeds residual_tolerance, and keeps the better of the two (CHEBFF: never retried).
+            again = [k for k in in_sector_solver if can_retry and not residuals[0, k] <= residual_tolerance]
+            if not again and not unsplit:
+                return KPointBands(
+                    channels=channels,
+                    eigenvalues=eigenvalues,
+                    residual_norms=residuals,
+                    attempts=attempts,
+                    residual_scope=residual_scope,
+                    residual_test=residual_test,
+                    residual_tested=tested,
+                )
+            retried = set(again)
+            for k_index in again:
+                tested[0, k_index] = whole_tested
+            indices = sorted(set(again) | set(unsplit))
+
+    if indices is None:
+        indices = list(range(n_k))
+    for task, (
         values,
         point_residuals,
         point_attempts,
         point_sigma,
         point_vectors,
     ) in map_tasks(
-        lambda k_index, converter: solve_point(k_points[k_index], converter),
-        n_k,
+        lambda task, converter: solve_point(k_points[indices[task]], converter),
+        len(indices),
         problem_size=system.grid.size,
         workers=workers,
         backend=backend,
     ):
+        k_index = indices[task]
+        if k_index in retried:
+            # after the solve in sectors: the better of the two, one attempt more
+            point_attempts = point_attempts + 1
+            if float(residuals[0, k_index]) <= float(point_residuals.max()):
+                attempts[:, k_index] = point_attempts
+                continue
         eigenvalues[:, k_index] = values
         if keep_vectors:
             for channel, vectors_k in enumerate(point_vectors):
@@ -521,6 +850,9 @@ def solve_kpoint_bands(
         attempts=attempts,
         spin_expectation=sigma,
         vectors=kept_vectors,
+        residual_scope=residual_scope,
+        residual_test=residual_test,
+        residual_tested=tested,
     )
 
 

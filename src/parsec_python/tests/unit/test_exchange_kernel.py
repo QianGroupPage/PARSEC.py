@@ -470,5 +470,176 @@ class SlabKernelTests(unittest.TestCase):
             PeriodicExchangeKernel(lattice, (8, 8, 16), (2, 2, 1), alpha=1.0, beta=0.0, slab_coulomb="truncated")
 
 
+def generalized_grid_vectors(kernel, superlattice) -> list:
+    """The Cartesian q of the Gamma-centred generalized grid of ``superlattice`` (columns, lattice coordinates)."""
+
+    from parsec_python.Grid.generalized_kgrid import grid_labels
+
+    labels = grid_labels(np.asarray(superlattice, dtype=np.int64), (0, 0, 0))
+    return [row / (2.0 * labels.shape[0]) @ kernel.reciprocal for row in labels]
+
+
+def generalized_spectral_energy(kernel, vectors_q, structure) -> float:
+    frequencies = np.stack(np.meshgrid(*(np.fft.fftfreq(n, 1.0 / n) for n in kernel.shape), indexing="ij"), -1)
+    vectors = frequencies @ kernel.reciprocal
+    total = sum(float(np.sum(kernel.values(q) * structure(q + vectors))) / kernel.volume for q in vectors_q)
+    return total / len(vectors_q)
+
+
+class GeneralizedGridKernelTests(unittest.TestCase):
+    """The kernel of a generalized regular k-point grid: its superlattice ``H`` in place of ``diag(N)``."""
+
+    # columns (2, 0, 0), (1, 2, 0), (1, 1, 3): the Hermite normal form (1, 0, 6), (0, 1, 9), (0, 0, 12), 12 points
+    SUPERLATTICE = np.array([[2, 0, 0], [1, 2, 0], [1, 1, 3]]).T
+
+    def test_a_diagonal_superlattice_is_the_mesh(self) -> None:
+        mesh = PeriodicExchangeKernel(FCC, (8, 9, 10), (2, 3, 4), alpha=1.0, beta=0.0)
+        same = PeriodicExchangeKernel(FCC, (8, 9, 10), np.diag([2, 3, 4]), alpha=1.0, beta=0.0)
+        self.assertIsNone(same.superlattice)
+        self.assertEqual(same.k_mesh, (2, 3, 4))
+        self.assertEqual(same.divergence_element, mesh.divergence_element)
+        for q in mesh_vectors(mesh, (2, 3, 4))[:6]:
+            np.testing.assert_array_equal(same.values(q), mesh.values(q))
+
+    def test_closed_form_elements_equal_the_reciprocal_sums(self) -> None:
+        for extrapolation in (False, True, "coulomb"):
+            for coefficients in (
+                dict(alpha=1.0, beta=0.0),
+                dict(alpha=0.0, beta=1.0, omega=OMEGA),
+                dict(alpha=1.0, beta=-1.0, omega=0.3),
+            ):
+                kernel = PeriodicExchangeKernel(
+                    FCC, (8, 8, 8), self.SUPERLATTICE, x_gamma_extrapolation=extrapolation, auxiliary_exponent=0.4,
+                    **coefficients,
+                )
+                self.assertEqual(kernel.k_points, 12)
+                direct = 2.0 * sum(
+                    coefficient
+                    * (
+                        (0.0 if weighted else kernel._origin_value(name))
+                        + kernel.k_points * (kernel._auxiliary_integral(name) - kernel._auxiliary_sum(name, weighted))
+                    )
+                    for name, coefficient, weighted in kernel._components()
+                )
+                self.assertAlmostEqual(kernel.divergence_element, direct, delta=1.0e-12 * abs(direct))
+
+    def test_plain_gygi_baldereschi_misses_only_the_curvature(self) -> None:
+        # E - E_isolated = 4 pi/(a Omega N_k) whatever the shape of the Born-von Karman cell
+        exponent = 1.5
+        isolated = self_energies(exponent)["coulomb"]
+        volume = abs(np.linalg.det(FCC))
+        for superlattice in (self.SUPERLATTICE, np.array([[-1, 1, 1], [1, -1, 1], [1, 1, -1]]).T):
+            kernel = PeriodicExchangeKernel(FCC, (16, 16, 16), superlattice, alpha=1.0, beta=0.0,
+                                            x_gamma_extrapolation=False)
+            vectors = generalized_grid_vectors(kernel, kernel.superlattice)
+            energy = generalized_spectral_energy(kernel, vectors, gaussian_structure(exponent))
+            curvature = 4.0 * np.pi / (exponent * volume * len(vectors))
+            self.assertAlmostEqual(energy - isolated, curvature, delta=1.0e-7)
+            extrapolated = PeriodicExchangeKernel(FCC, (16, 16, 16), superlattice, alpha=1.0, beta=0.0)
+            energy = generalized_spectral_energy(extrapolated, vectors, gaussian_structure(exponent))
+            self.assertLess(abs(energy - isolated), 1.0e-7)
+
+    def test_element_does_not_depend_on_the_basis(self) -> None:
+        # the superlattice U D of the cell A is the mesh D of the cell U^T A: the same Born-von Karman cell
+        unimodular = np.array([[1, 1, 0], [0, 1, 0], [0, 1, 1]])
+        counts = np.diag([2, 2, 3])
+        for coefficients in (dict(alpha=1.0, beta=0.0), dict(alpha=0.0, beta=1.0, omega=OMEGA)):
+            for extrapolation in (False, True):
+                grid = PeriodicExchangeKernel(FCC, (12, 12, 12), unimodular @ counts,
+                                              x_gamma_extrapolation=extrapolation, **coefficients)
+                mesh = PeriodicExchangeKernel(unimodular.T @ FCC, (12, 12, 12), (2, 2, 3),
+                                              x_gamma_extrapolation=extrapolation, **coefficients)
+                self.assertIsNotNone(grid.superlattice)
+                self.assertAlmostEqual(grid.divergence_element, mesh.divergence_element,
+                                       delta=1.0e-12 * abs(mesh.divergence_element))
+
+    def test_element_is_that_of_the_supercell_at_gamma(self) -> None:
+        # the Born-von Karman cell H^T A at the Gamma point (Quantum ESPRESSO's supercell with nq = 1): its element
+        # (a = 10/60 bohr^2, QE's at ecutwfc 60 Ry) is that of the grid, the double grid that of the supercell's half
+        superlattice = self.SUPERLATTICE
+        supercell = superlattice.T.astype(float) @ FCC
+        for coefficients in (dict(alpha=1.0, beta=0.0), dict(alpha=0.0, beta=1.0, omega=OMEGA)):
+            for extrapolation in (False, True):
+                grid = PeriodicExchangeKernel(FCC, (8, 8, 8), superlattice, x_gamma_extrapolation=extrapolation,
+                                              auxiliary_exponent=10.0 / 60.0, **coefficients)
+                gamma = PeriodicExchangeKernel(supercell, (8, 8, 8), (1, 1, 1), x_gamma_extrapolation=extrapolation,
+                                               auxiliary_exponent=10.0 / 60.0, **coefficients)
+                self.assertAlmostEqual(grid.divergence_element, gamma.divergence_element,
+                                       delta=1.0e-12 * abs(gamma.divergence_element))
+
+    def test_grid_contract_matches_the_erfc_supercell_sum(self) -> None:
+        exponent = 1.0
+        superlattice = np.array([[1, 1, 0], [0, 2, 0], [0, 0, 2]]).T
+        kernel = PeriodicExchangeKernel(FCC, (18, 18, 18), superlattice, alpha=0.0, beta=1.0, omega=OMEGA,
+                                        divergence="none")
+        volume_element = abs(np.linalg.det(FCC)) / np.prod(kernel.box_shape)
+        vectors = generalized_grid_vectors(kernel, kernel.superlattice)
+        total = 0.0
+        for q in vectors:
+            density = bloch_gaussian(FCC, kernel.box_shape, q, exponent, np.zeros(3))
+            total += volume_element * float(np.vdot(density, kernel.potential(density, q)).real)
+        energy = total / len(vectors)
+        supercell = superlattice.T.astype(float) @ FCC
+        reference = 0.0
+        for translation in itertools.product(range(-14, 15), repeat=3):
+            separation = float(np.linalg.norm(np.asarray(translation) @ supercell))
+            if separation < 120.0:
+                reference += pair_energy(exponent, separation)
+        self.assertAlmostEqual(energy, reference, delta=1.0e-9)
+
+    def test_time_reversal_snapping_and_refusals(self) -> None:
+        kernel = PeriodicExchangeKernel(FCC, (10, 12, 9), self.SUPERLATTICE, alpha=0.25, beta=0.0)
+        reverse = [(-np.arange(n)) % n for n in kernel.shape]
+        vectors = generalized_grid_vectors(kernel, kernel.superlattice)
+        for q in vectors[1:12:2]:
+            forward = kernel.values(q)
+            np.testing.assert_allclose(kernel.values(-q)[np.ix_(*reverse)], forward, rtol=1.0e-15)
+            np.testing.assert_array_equal(kernel.values(q + 3.0e-9 * kernel.reciprocal[0]), forward)
+        self.assertTrue(kernel.is_singular(kernel.reciprocal[0] - kernel.reciprocal[2]))
+        self.assertFalse(kernel.is_singular(vectors[1]))
+        self.assertIn("generalized k-grid of 12 points", kernel.describe())
+        with self.assertRaises(ValueError):
+            kernel.values(kernel.reciprocal[0] / 5.0)  # not a difference of points of the grid
+        with self.assertRaises(ValueError):
+            PeriodicExchangeKernel(FCC, (8, 8, 8), np.array([[1, 0, 0], [0, 1, 0], [0, 0, 0]]), alpha=1.0, beta=0.0)
+        with self.assertRaises(ValueError):
+            PeriodicExchangeKernel(FCC, (8, 8, 8), np.full((3, 3), 0.5), alpha=1.0, beta=0.0)
+
+    def test_slab_superlattice(self) -> None:
+        # the truncated kernel of an in-plane superlattice is the slab with its in-plane Born-von Karman images
+        exponent = 0.5
+        superlattice = np.array([[1, 1, 0], [0, 2, 0], [0, 0, 1]]).T
+        planes = 32
+        lattice = slab_lattice(planes)
+        kernel = PeriodicExchangeKernel(
+            lattice, (12, 12, planes), superlattice, alpha=0.0, beta=1.0, omega=OMEGA,
+            periodic_axes=(0, 1), divergence="none", slab_coulomb="truncated",
+        )
+        center = np.array([0.0, 0.0, 0.5 * planes * SLAB_STEP])
+        vectors = generalized_grid_vectors(kernel, kernel.superlattice)
+        volume_element = abs(np.linalg.det(lattice)) / np.prod(kernel.box_shape)
+        total = 0.0
+        for q in vectors:
+            density = bloch_gaussian(lattice, kernel.box_shape, q, exponent, center, periodic=2)
+            total += volume_element * float(np.vdot(density, kernel.potential(density, q)).real)
+        energy = total / len(vectors)
+        supercell = (superlattice.T.astype(float) @ lattice)[:2]
+        reference = 0.0
+        for translation in itertools.product(range(-70, 71), repeat=2):
+            separation = float(np.linalg.norm(np.asarray(translation) @ supercell))
+            if separation < 400.0:
+                reference += pair_energy(exponent, separation)
+        self.assertAlmostEqual(energy, reference, delta=1.0e-11)
+        # the padded default and the closed forms on the padded box
+        padded = PeriodicExchangeKernel(lattice, (12, 12, planes), superlattice, alpha=1.0, beta=0.0,
+                                        periodic_axes=(0, 1), auxiliary_exponent=0.4)
+        direct = 2.0 * (padded.k_points * (padded._auxiliary_integral("coulomb")
+                                           - padded._auxiliary_sum("coulomb", True)))
+        self.assertAlmostEqual(padded.divergence_element, direct, delta=1.0e-12 * abs(direct))
+        with self.assertRaises(ValueError):  # k-points along the open axis
+            PeriodicExchangeKernel(lattice, (12, 12, planes), np.array([[1, 0, 0], [0, 2, 0], [1, 0, 2]]).T,
+                                   alpha=1.0, beta=0.0, periodic_axes=(0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

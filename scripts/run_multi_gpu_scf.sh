@@ -15,14 +15,22 @@
 # point group (about its origin or a symmetric site off it, with half-cell
 # translations) runs in the sectors of that group, on either layout; its forces (Skip_Force: false) and its relaxations (bfgs, simple,
 # every atom movable) on the default routines run there too, every rank
-# moving the projectors of its sectors. Molecular dynamics, manual movements
-# and fixed atoms (Move_Flag) of a cell, and every forces or moving run under
-# PARSEC_PERIODIC_SECTOR_FORCES=off, take one sector of the identity, as
-# main.py takes the full grid: one rank on one node, or --rank-per-gpu.
-# K-points go to parsec_python/main.py --mpi; spin, hybrids, meta-GGAs,
-# oblique cells, wires, slabs and the forces of Use_Fortran_Routines of a cell
-# to main.py (the runner refuses them by name). See "Periodic cells at the
-# Gamma point on several nodes" in MULTI_GPU.md.
+# moving the projectors of its sectors. Molecular dynamics and manual
+# movements of a cell keep the sectors of the group their structures keep
+# (PARSEC_MOVING_SECTORS, as main.py), and every forces or moving run under
+# PARSEC_PERIODIC_SECTOR_FORCES=off takes one sector of the identity, as
+# main.py takes the full grid: one rank on one node, --rank-per-gpu, or (with
+# Eigensolver: chebff) one rank per node, each spreading its share of the basis
+# over the GPUs of its node (PARSEC_MPI_NESTED_SHARING=auto, the default).
+# A spin-polarized cell runs in the abelian sectors of its group, and the SCF
+# of an unpolarized hybrid (PBE0, HSE06, ...) in its abelian sectors or, for a
+# small cell, as one sector of the identity, the pair densities of its exchange
+# on every GPU of every rank.
+# K-points go to parsec_python/main.py --mpi; meta-GGAs, oblique cells, wires,
+# slabs, the forces and moves of a periodic hybrid and the forces of a
+# spin-polarized cell on Use_Fortran_Routines to main.py (the runner refuses
+# them by name). See "Periodic cells at the Gamma point on several nodes" in
+# MULTI_GPU.md.
 #
 # An input with Minimization (bfgs, simple) runs the structural relaxation on
 # the same layout, and Skip_Force: false adds the forces to a single point;
@@ -32,11 +40,22 @@
 # dynamics have one sector: they run on one node with one rank, or on several
 # nodes with --rank-per-gpu, which starts one rank per GPU; the ranks then
 # share the orbitals of that sector (src/parsec_python/acceleration/
-# Eigensolvers/mpi_shared_basis.py). See src/parsec_python/FORCES_AND_RELAXATION.md.
+# Eigensolvers/mpi_shared_basis.py). With Eigensolver: chebff the default
+# layout shares it too, every rank over the GPUs of its node
+# (Eigensolvers/mpi_nested_basis.py, PARSEC_MPI_NESTED_SHARING), and so do
+# groups of nodes where a structure has fewer sectors than nodes; under
+# PARSEC_MPI_NESTED_SHARING=groups (opt-in) also where the nodes do not divide
+# the sectors evenly. Its exchanges between nodes pass GPU arrays to MPI where
+# mpi4py links libmpi_gtl_cuda (Cray MPICH: built with craype-accel-nvidia80
+# loaded) and go through the host otherwise, as parsec.out then says. See
+# src/parsec_python/FORCES_AND_RELAXATION.md.
 # A hybrid functional (Correlation_Type pbe0, hse06, ...) runs on either
 # layout: every sector on one GPU of its rank and the pair densities of its
 # exchange on all GPUs of all ranks; a structure without symmetry then needs
 # no --rank-per-gpu (see "Hybrid functionals on several nodes" in MULTI_GPU.md).
+# It runs without the distributed filter set below (the runner takes
+# PARSEC_CUPY_DISTRIBUTED_FILTER=0 for it and says so in parsec.out); a 1 set
+# before calling the script is refused with a hybrid.
 #
 # Call the script by its path in the checkout, from a batch script or from the
 # shell of an interactive allocation, after loading the MPI and CUDA modules
@@ -161,6 +180,9 @@ export PARSEC_NATIVE_SECTOR_ASSEMBLY="${PARSEC_NATIVE_SECTOR_ASSEMBLY:-1}"
 # step, the small Ritz problem solved on the GPU, states kept between steps.
 export PARSEC_CUPY_FILTER_GRAPHS="${PARSEC_CUPY_FILTER_GRAPHS:-1}"
 export PARSEC_CUPY_FILTER_COLUMN_MAJOR="${PARSEC_CUPY_FILTER_COLUMN_MAJOR:-1}"
+# (the distributed filter given to this script, empty where the default 1 below stands: the runner then runs a
+# hybrid functional with 0, whose exchange operator a filter spread over GPUs does not hold, and says so)
+export PARSEC_LAUNCH_DISTRIBUTED_FILTER="${PARSEC_CUPY_DISTRIBUTED_FILTER:-}"
 export PARSEC_CUPY_DISTRIBUTED_FILTER="${PARSEC_CUPY_DISTRIBUTED_FILTER:-1}"
 export PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ="${PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ:-1}"
 export PARSEC_CUPY_DEVICE_RANDOM="${PARSEC_CUPY_DEVICE_RANDOM:-1}"
@@ -176,8 +198,11 @@ export PARSEC_CUPY_STAGE_TIMING="${PARSEC_CUPY_STAGE_TIMING:-1}"
 
 # Cray MPICH: the network interface nearest to the GPUs (other MPI libraries
 # ignore the variable). The runner itself switches MPICH_GPU_SUPPORT_ENABLED
-# off where its ranks exchange host arrays only, and on for --rank-per-gpu and
-# for a hybrid functional (PARSEC_MPI_EXCHANGE_TRANSPORT=host keeps it off).
+# off where its ranks exchange host arrays only, and on for --rank-per-gpu, for
+# one rank per node on several nodes with Eigensolver: chebff where mpi4py
+# links libmpi_gtl_cuda (nested sharing; PARSEC_MPI_SHARED_TRANSPORT=host or
+# PARSEC_MPI_NESTED_SHARING=off keep it off)
+# and for a hybrid functional (PARSEC_MPI_EXCHANGE_TRANSPORT=host keeps it off).
 export MPICH_OFI_NIC_POLICY="${MPICH_OFI_NIC_POLICY:-GPU}"
 
 devices=0

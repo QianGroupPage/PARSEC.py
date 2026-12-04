@@ -73,6 +73,8 @@ class SlabBoundaryPlan:
     decay: np.ndarray
     distance: np.ndarray  # (distinct exterior planes, n3)
     to_box: object
+    #: the grid vector of the active points of an index box (the transpose of ``to_box``)
+    from_box: object = None
 
     def plane_moments(self, density: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``(qc, qs, sigma')`` of ``density``: ``(G, n3)``, ``(G, n3)``, ``(n3,)``."""
@@ -100,6 +102,35 @@ class SlabBoundaryPlan:
         periodic = periodic + np.einsum("bg,gb->b", self.boundary_sin, sine_part[:, plane])
         mean = self.distance @ sigma
         return 2.0 * (mean[plane] + 2.0 * self.volume_element * periodic)
+
+    def boundary_transpose(self, values: np.ndarray) -> np.ndarray:
+        """The transpose of :meth:`boundary_values`: ``values`` holds one number per exterior stencil point, the result
+        one per grid point, and ``values . boundary_values(n) = boundary_transpose(values) . n`` for every ``n``."""
+
+        if self.from_box is None:
+            raise ValueError("this slab boundary plan was built without from_box")
+        values = 2.0 * np.asarray(values, dtype=np.float64)
+        plane = self.boundary_plane
+        planes = self.distance.shape[0]
+        sigma_bar = self.distance.T @ np.bincount(plane, weights=values, minlength=planes)
+        weighted = 2.0 * self.volume_element * values
+        cosine_bar = np.zeros((self.lengths.size, planes))
+        sine_bar = np.zeros_like(cosine_bar)
+        for index in range(planes):
+            rows = plane == index
+            cosine_bar[:, index] = self.boundary_cos[rows].T @ weighted[rows]
+            sine_bar[:, index] = self.boundary_sin[rows].T @ weighted[rows]
+        scale = (2.0 * np.pi / (self.area * self.lengths))[:, None] * self.plane_used[None, :]
+        qc_bar = np.einsum("gpk,gp->gk", self.decay, cosine_bar) * scale
+        qs_bar = np.einsum("gpk,gp->gk", self.decay, sine_bar) * scale
+        box = np.einsum("gij,gk->ijk", self.plane_cos, qc_bar) + np.einsum("gij,gk->ijk", self.plane_sin, qs_bar)
+        filled = self.plane_counts > 0
+        per_plane = np.zeros_like(sigma_bar)
+        per_plane[filled] = (
+            -2.0 * np.pi * self.plane_spacing * self.plane_used[filled] * sigma_bar[filled] / self.plane_counts[filled]
+        )
+        box = box + per_plane[None, None, :]
+        return self.from_box(box)
 
 
 def slab_reciprocal_half_plane(order: int) -> np.ndarray:
@@ -157,11 +188,15 @@ def build_slab_boundary_plan(
 
     exterior = np.asarray(exterior_integer_points, dtype=np.int64)
     wrapped = grid.wrap_periodic(exterior)
-    eu = (wrapped[:, 0] + grid.shift[0]) * grid.spacings[0]
-    ev = (wrapped[:, 1] + grid.shift[1]) * grid.spacings[1]
-    boundary_phase = (
+    # the phases depend on the in-plane indices alone: once per distinct (i, j) (the exterior points of a column
+    # share them), the same expressions, gathered
+    columns, column_of = np.unique(wrapped[:, :2], axis=0, return_inverse=True)
+    eu = (columns[:, 0] + grid.shift[0]) * grid.spacings[0]
+    ev = (columns[:, 1] + grid.shift[1]) * grid.spacings[1]
+    column_phase = (
         eu[:, None] * vectors[None, :, 0] * wave[0] + ev[:, None] * vectors[None, :, 1] * wave[1]
     )
+    column_of = np.asarray(column_of, dtype=np.int64).reshape(-1)
     distinct, boundary_plane = np.unique(exterior[:, 2], return_inverse=True)
     source_planes = np.arange(grid.index_min[2], grid.index_max[2] + 1)
     separation = np.abs(distinct[:, None] - source_planes[None, :])
@@ -179,11 +214,12 @@ def build_slab_boundary_plan(
         plane_used=plane_used,
         plane_counts=plane_counts,
         boundary_plane=np.asarray(boundary_plane, dtype=np.int64).reshape(-1),
-        boundary_cos=np.cos(boundary_phase),
-        boundary_sin=np.sin(boundary_phase),
+        boundary_cos=np.cos(column_phase)[column_of],
+        boundary_sin=np.sin(column_phase)[column_of],
         decay=decay,
         distance=distance,
         to_box=grid.to_box,
+        from_box=grid.from_box,
     )
 
 

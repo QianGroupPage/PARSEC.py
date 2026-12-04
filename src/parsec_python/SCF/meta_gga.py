@@ -81,6 +81,69 @@ def meta_gga_mixing() -> str:
     return value
 
 
+#: The floor of the mixed vtau under ``PARSEC_META_GGA_VTAU_FLOOR=auto`` (above the lowest output vtau): the
+#: kinetic coefficient ``1 + vtau`` of the next Hamiltonian stays at least 1/2.
+VTAU_FLOOR = -0.5
+
+
+def meta_gga_vtau_floor() -> str:
+    """``PARSEC_META_GGA_VTAU_FLOOR``: ``auto`` (default) or ``off``.
+
+    The orbital term of the next Hamiltonian, ``-div(vtau_in grad)``, adds to
+    the kinetic term ``-div(grad)``: the kinetic coefficient is ``1 + vtau_in``.
+    Where ``vtau`` of a functional has narrow spikes (TPSS-type functionals,
+    ``z = tau_W/tau``, beside points where every occupied orbital has a zero
+    gradient: the bond centres of Si at the Gamma point), Anderson's
+    extrapolation of the mixed ``(V, vtau)`` can take ``vtau_in`` far below
+    every ``vtau_out`` of the loop (-4 to -6 beside the bond centres of Si at
+    h = 0.25 and 0.40 bohr, where ``vtau_out`` is +4); the coefficient turns
+    negative there and the Hamiltonian has levels of -20 to -400 Ry
+    localized on those points, the energy jumps by hundreds of Ry.  ``auto``
+    holds the mixed ``vtau`` of each channel at or above
+    ``min(VTAU_FLOOR, min vtau_out)`` of the iteration: below the lowest value
+    the functional gave, so a self-consistent ``vtau`` is never cut and the
+    fixed point is that of ``off``, which keeps the mixed ``vtau`` as it is
+    (the bits of before; the floor acts only where the mixed ``vtau`` falls
+    below it).
+    """
+
+    from ..fortran_numerics import switch_value
+
+    # (read through switch_value: PARSEC_FORTRAN_NUMERICS=on gives PARSEC 1.5's loop, off)
+    value = switch_value("PARSEC_META_GGA_VTAU_FLOOR", "auto")
+    if value not in ("auto", "off"):
+        raise ValueError("PARSEC_META_GGA_VTAU_FLOOR must be auto or off")
+    return value
+
+
+def vtau_floor_note(result) -> list[str]:
+    """The log line of a loop whose mixed ``vtau`` the floor of ``PARSEC_META_GGA_VTAU_FLOOR`` held (none otherwise)."""
+
+    count = int(getattr(getattr(result, "meta_gga", None), "vtau_floored", 0) or 0)
+    if count <= 0:
+        return []
+    return [
+        f" NOTE: the mixed vtau was held at its floor at {count} grid values over the iterations "
+        "(PARSEC_META_GGA_VTAU_FLOOR=auto: min(-1/2, min vtau_out))"
+    ]
+
+
+def check_meta_gga_switches() -> None:
+    """Refuse an unknown value of ``PARSEC_META_GGA_VTAU_FLOOR``, ``PARSEC_META_GGA_TAU_REGULARIZATION``,
+    ``PARSEC_META_GGA_WEIZSAECKER_EDGE``, ``PARSEC_META_GGA_MIXING`` or ``PARSEC_META_GGA_FILTER_BOUND``
+    (preparation)."""
+
+    from ..Eigensolvers.spectral_bounds import filter_bound_policy
+    from ..V_xc.meta_gga import meta_gga_weizsaecker_edge
+    from ..V_xc.tau_regularization import tau_regularization
+
+    meta_gga_vtau_floor()
+    tau_regularization()
+    meta_gga_weizsaecker_edge()
+    meta_gga_mixing()
+    filter_bound_policy()
+
+
 @dataclass(frozen=True)
 class MetaGGARecord:
     """What a meta-GGA SCF loop leaves in its result (full-grid fields, one per channel).
@@ -110,6 +173,8 @@ class MetaGGARecord:
     gradient: str = "density"
     next_gradient_fluxes: tuple | None = None
     core_potential: object | None = None
+    # points of the mixed vtau held at the floor of PARSEC_META_GGA_VTAU_FLOOR, summed over the iterations
+    vtau_floored: int = 0
 
 
 def scf_settings_of(system):
@@ -135,6 +200,9 @@ class MetaGGALoop:
         self.channels = int(channels)
         self.adapter = adapter
         self.mixing = meta_gga_mixing()
+        self.vtau_floor = meta_gga_vtau_floor() == "auto"
+        # points of the mixed vtau held at the floor (PARSEC_META_GGA_VTAU_FLOOR), summed over the iterations
+        self.floored_points = 0
         form, self.gradient_reason = meta_gga_gradient_form(scf_settings_of(system))
         self.orbital_gradient = form == "orbital"
         if self.orbital_gradient and self.mixing != "joint":
@@ -222,8 +290,10 @@ class MetaGGALoop:
         if callable(evaluate):
             return evaluate(density)
         from ..V_xc import pbe
+        from ..V_xc.nuclear_gradient import applied
 
-        result = pbe(self._to_public(density), self.system.grid, self.system.core_density)
+        with applied(self.system):
+            result = pbe(self._to_public(density), self.system.grid, self.system.core_density)
         if self.adapter is None:
             return result
         return replace(result, potential=self._to_internal(result.potential))
@@ -235,10 +305,12 @@ class MetaGGALoop:
         if callable(evaluate):
             return evaluate(density_up, density_down)
         from ..V_xc import pbe_spin
+        from ..V_xc.nuclear_gradient import applied
 
-        result = pbe_spin(
-            self._to_public(density_up), self._to_public(density_down), self.system.grid, self.system.core_density
-        )
+        with applied(self.system):
+            result = pbe_spin(
+                self._to_public(density_up), self._to_public(density_down), self.system.grid, self.system.core_density
+            )
         if self.adapter is None:
             return result
         return replace(
@@ -387,6 +459,7 @@ class MetaGGALoop:
                 self.pending = [output for output in outputs]
             else:
                 self.pending = [self._linear(given, output) for output, given in zip(outputs, self.input)]
+            self._floor_pending(outputs)
             return mixed
         inputs = list(input_potentials) + list(self.input)
         results = list(output_potentials) + outputs
@@ -396,10 +469,40 @@ class MetaGGALoop:
         parts = self._split(mixer.mix(self._join(inputs), self._join(results), iteration=iteration), self._block_count())
         channels = self.channels
         self.pending = parts[channels : 2 * channels]
+        self._floor_pending(outputs)
         if self.orbital_gradient:
             flux = parts[2 * channels :]
             self.pending_flux = [tuple(flux[3 * channel : 3 * channel + 3]) for channel in range(channels)]
         return parts[:channels]
+
+    def _floor_pending(self, outputs) -> None:
+        """Hold the mixed ``vtau`` of each channel at or above ``min(VTAU_FLOOR, min vtau_out)`` (:func:`meta_gga_vtau_floor`)."""
+
+        if not self.vtau_floor or self.pending is None:
+            return
+        for channel, (field, output) in enumerate(zip(self.pending, outputs)):
+            values = self._values(field)
+            floor = min(VTAU_FLOOR, float(self._values(output).min()))
+            below = values < floor
+            count = int(np.count_nonzero(below))
+            if count == 0:
+                continue
+            self.floored_points += count
+            held = np.where(below, floor, values)
+            if self.adapter is not None:
+                held = self.adapter.field(held)
+            elif type(field).__module__.startswith("cupy"):
+                import cupy
+
+                held = cupy.asarray(held)
+            self.pending[channel] = held
+
+    def _values(self, field) -> np.ndarray:
+        """The values of a scalar field of the loop on the host (the wedge's values in the sectors)."""
+
+        if self.adapter is None:
+            return _host(field)
+        return _host(self.adapter.wedge_values(field))
 
     def _linear(self, given, output):
         """``vtau_in + beta (vtau_out - vtau_in)`` with the mixing parameter."""
@@ -495,7 +598,16 @@ class MetaGGALoop:
                 tuple(self._flux_to_public(flux) for flux in following_flux) if self.orbital_gradient else None
             ),
             core_potential=None if core is None else (core if self.adapter is None else public(core)),
+            vtau_floored=int(self.floored_points),
         )
+
+
+def _host(values) -> np.ndarray:
+    """A float64 NumPy view of a field (a CuPy array is copied to the host)."""
+
+    if type(values).__module__.startswith("cupy"):
+        values = values.get()
+    return np.asarray(values, dtype=np.float64)
 
 
 class DensityWeightedAnderson:

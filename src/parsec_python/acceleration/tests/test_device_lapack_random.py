@@ -1,9 +1,28 @@
 """GPU DLARNV sequence, ordering and seed continuity against host reference."""
 
+import os
 import unittest
+from unittest import mock
+
 import numpy as np
 from parsec_python.acceleration.backends.cupy import cupy_available, require_cupy
-from parsec_python.acceleration.Eigensolvers.lapack_random import LapackRandom
+from parsec_python.acceleration.Eigensolvers.lapack_random import LapackRandom, device_random_requested
+
+
+class SwitchTests(unittest.TestCase):
+    def test_values(self):
+        # PARSEC_CUPY_DEVICE_RANDOM: on by default since 2026-11-29 (the same values as the host draw)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PARSEC_CUPY_DEVICE_RANDOM", None)
+            self.assertTrue(device_random_requested())
+            for value, expected in (("1", True), (" ON ", True), ("true", True), ("", True), ("0", False),
+                                    ("off", False), ("False", False)):
+                os.environ["PARSEC_CUPY_DEVICE_RANDOM"] = value
+                self.assertEqual(device_random_requested(), expected, value)
+            for value in ("2", "yes", "host"):
+                os.environ["PARSEC_CUPY_DEVICE_RANDOM"] = value
+                with self.assertRaises(ValueError):
+                    device_random_requested()
 
 
 @unittest.skipUnless(cupy_available(), "CUDA unavailable")

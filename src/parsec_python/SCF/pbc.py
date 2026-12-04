@@ -34,12 +34,14 @@ from ..models import (
     SinglePointResult,
 )
 from ..Pseudopotential import ParsecPseudopotential
+from ..Pseudopotential.local_filter import apply_local_filters
 from ..V_ion.slab import slab_ewald_energy, slab_local_ionic_potential
 from ..V_ion import (
     NonlocalProjectorOperator,
     apply_fourier_filters,
     build_nonlocal_projectors,
     check_core_density,
+    filtered_cores,
     ewald_alpha_z_energy,
     ewald_ion_ion_energy,
     ewald_local_ionic_potential,
@@ -67,6 +69,7 @@ from ..V_xc.selection import (
     evaluate_spin_xc,
     evaluate_unpolarized_xc,
 )
+from ..V_xc.nuclear_gradient import recording, with_correction
 from .single_point import _species_densities, initial_spin_densities
 from .single_point import run_scf as _run_scf
 
@@ -151,6 +154,15 @@ class PeriodicPreparedSinglePointSystem:
     # permutations of the grid points (symm_scalar of newrho.F90); ``None``
     # without it.  The SCF loops average every new density over it.
     density_symmetry: GridPointGroup | None = None
+    # the frame of the XC of a non-collinear run (V_xc.noncollinear.system_frame): decided once from the input when
+    # the system is built, carried by every copy (``replace``) and so by the moved structures
+    noncollinear_frame: object | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.noncollinear_frame is None and getattr(getattr(self.input, "scf", None), "noncollinear", False):
+            from ..V_xc.noncollinear import problem_frame
+
+            object.__setattr__(self, "noncollinear_frame", problem_frame(self.input))
 
     @property
     def cell_atoms(self) -> tuple:
@@ -265,6 +277,7 @@ class PeriodicPreparedSinglePointSystem:
             zero_average = getattr(self.input.scf, "zero_average_xc_potential", False)
         return bool(zero_average) and getattr(self.input.grid, "periodicity", 3) == 3
 
+    @with_correction
     def evaluate_xc(
         self,
         density: np.ndarray,
@@ -325,6 +338,7 @@ class PeriodicPreparedSinglePointSystem:
             return result
         return replace(result, potential=_without_average(result.potential))
 
+    @with_correction
     def evaluate_xc_spin_polarized(
         self,
         density_up: np.ndarray,
@@ -384,6 +398,7 @@ class PeriodicPreparedSinglePointSystem:
             potential_down=_without_average(result.potential_down),
         )
 
+    @with_correction
     def evaluate_spin_xc(
         self,
         density_up: np.ndarray,
@@ -463,7 +478,17 @@ class PeriodicPreparedSinglePointSystem:
                 "zero_average_xc_potential (Fortran potshift) is not implemented for "
                 "non-collinear magnetism"
             )
-        return noncollinear_xc(density, magnetization, self.evaluate_xc_spin_polarized)
+        from ..V_xc.noncollinear import system_frame
+
+        # the frame of the run under PARSEC_NONCOLLINEAR_GGA_FRAME (V_xc/noncollinear.py)
+        return system_frame(self).evaluate(
+            density,
+            magnetization,
+            self.evaluate_xc_spin_polarized,
+            self.core_density,
+            self.grid.volume_element,
+            system=self,
+        )
 
     # ----- the hooks of a meta-GGA loop (parsec_python.SCF.meta_gga) -----
 
@@ -497,6 +522,7 @@ class PeriodicPreparedSinglePointSystem:
             values = symmetrized_gradient(values, self.density_symmetry, self.input.periodic_cell.lattice_vectors)
         return tau, tuple(values)
 
+    @with_correction
     def evaluate_meta_gga_start_xc(self, density: np.ndarray) -> XCResult:
         """PBE of the start density of a meta-GGA loop (PARSEC 1.5's first iteration), with the zero-average shift."""
 
@@ -505,6 +531,7 @@ class PeriodicPreparedSinglePointSystem:
             return result
         return replace(result, potential=_without_average(result.potential))
 
+    @with_correction
     def evaluate_meta_gga_start_spin_xc(self, density_up: np.ndarray, density_down: np.ndarray):
         """Spin PBE of the start densities of a meta-GGA loop, with the zero-average shift."""
 
@@ -541,7 +568,8 @@ def set_periodic_xc_provider(provider=None) -> None:
 
 
 def _provided_xc(system, density):
-    if _xc_provider is None:
+    if _xc_provider is None or recording(system.grid):
+        # (the force term of PARSEC_GGA_NUCLEAR_GRADIENT reads the flux of the readable functional)
         return None
     return _xc_provider(system, density)
 
@@ -564,7 +592,7 @@ def set_periodic_spin_xc_provider(provider=None) -> None:
 
 
 def _provided_spin_xc(system, kind: str, density_up, density_down):
-    if _spin_xc_provider is None:
+    if _spin_xc_provider is None or recording(system.grid):
         return None
     return _spin_xc_provider(system, kind, density_up, density_down)
 
@@ -677,6 +705,9 @@ def _prepare_fortran_periodic_single_point(
     pseudopotentials = apply_fourier_filters(
         pseudopotentials, problem.pseudopotentials, fortran_first_step(grid)
     )
+    # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
+    # this grid (Pseudopotential/local_filter.py)
+    pseudopotentials = apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
     # Every periodic sum runs over lattice images, so an atom outside the
     # cell is translated into it by lattice vectors (Fortran PARSEC takes
     # such coordinates as they are); atoms inside keep their coordinates.
@@ -761,7 +792,7 @@ def _prepare_fortran_periodic_single_point(
         problem.periodic_cell.lattice_vectors,
         core=True,
     )
-    core_density = check_core_density(core_density)
+    core_density = check_core_density(core_density, clip=not filtered_cores(pseudopotentials))
     core_density_seconds = time.perf_counter() - stage_start
 
     # 5. Geometry-only ion--ion contribution to the total energy.
@@ -956,7 +987,8 @@ def fortran_update_periodic_geometry(
     core_density = check_core_density(
         superpose_atomic_density(
             grid, placed, pseudopotentials, specifications, lattice, core=True
-        )
+        ),
+        clip=not filtered_cores(pseudopotentials),
     )
     core_density_seconds = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
@@ -1105,6 +1137,12 @@ def _geometry_terms(
     if dimensions == 2:
         ionic_potential = slab_local_ionic_potential(
             grid, atoms, pseudopotentials, problem.pseudopotentials, negative_laplacian, problem.hartree
+        )
+        # the tail of every UPF table beyond its split out to 10 bohr, over the in-plane images
+        from ..V_ion.upf_tail import add_real_space_tail
+
+        ionic_potential = add_real_space_tail(
+            ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors
         )
     else:
         ionic_potential = ewald_local_ionic_potential(
@@ -1265,12 +1303,16 @@ def prepare_periodic_single_point(
     here).  An atom of a 3-D cell outside it (a ``relax_restart.dat`` or an
     ``mdinit.dat`` of an atom that crossed a face) is folded into the cell
     for the builders, and ``system.atoms`` keeps it as given, as after a move
-    (:func:`atoms_for_cell_builders`).  The parser still sends an input file
-    whose atoms lie outside the cell to the Fortran-derived routines; a
+    (:func:`atoms_for_cell_builders`).  The parser translates the atoms of an
+    input file that lie outside the cell into it and keeps these routines
+    (``PARSEC_OUTSIDE_ATOM_ROUTINES=neutral``, the default; ``fortran`` sends
+    such an input to the Fortran-derived routines, as before 2026-11-29); a
     restart file does not change the routines of its input.
 
     These are Andrew Grieder's routines, the default; ``problem.grid.fortran_routines``
-    (``Use_Fortran_Routines``) selects :func:`_prepare_fortran_periodic_single_point`.
+    (``Use_Fortran_Routines``) selects :func:`_prepare_fortran_periodic_single_point`.  A species with LDA+U is
+    refused here: these routines build no LDA+U projectors (the parser gives every input with LDA+U the
+    Fortran-derived ones).
     ``negative_laplacian_builder(grid)`` replaces :func:`~..Laplacian.build_negative_laplacian` (the accelerated
     driver's deferred descriptor of the same matrix).
     """
@@ -1279,7 +1321,24 @@ def prepare_periodic_single_point(
     if getattr(problem.grid, "fortran_routines", False) or getattr(problem.grid, "periodicity", 3) in (1, 2):
         # Use_Fortran_Routines (parsec_python.Input.routines), and the wires and slabs of those routines
         return _prepare_fortran_periodic_single_point(problem)
+    hubbard_species = sorted(
+        symbol
+        for symbol, specification in problem.pseudopotentials.items()
+        if getattr(specification, "has_hubbard", False)
+    )
+    if hubbard_species:
+        # These routines build no LDA+U projectors: the term would be left out of the SCF, the energy and the forces.
+        raise NotImplementedError(
+            f"LDA+U (ldaplusu_u/ldaplusu_j of {', '.join(hubbard_species)}) is not implemented on the default periodic "
+            "routines (Andrew Grieder's), which build no LDA+U projectors: prepare the cell on the Fortran-derived "
+            "routines (Use_Fortran_Routines: .true., PeriodicGridSettings(fortran_routines=True)), as the input "
+            "parser does for every input with LDA+U"
+        )
     preparation_start = time.perf_counter()
+    from .meta_gga import check_meta_gga_switches
+
+    # PARSEC_META_GGA_VTAU_FLOOR, PARSEC_META_GGA_TAU_REGULARIZATION: an unknown value is refused here
+    check_meta_gga_switches()
     # 1. Geometry, pseudopotentials, and electron count.
     atoms = tuple(problem.atoms)
 
@@ -1299,6 +1358,9 @@ def prepare_periodic_single_point(
     stage_start = time.perf_counter()
     grid = build_periodic_grid(problem.periodic_cell, problem.grid)
     grid_seconds = time.perf_counter() - stage_start
+    # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
+    # this grid (Pseudopotential/local_filter.py)
+    pseudopotentials = apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
     lattice_vectors = problem.periodic_cell.lattice_vectors
     dimensions = problem.periodic_cell.dimensions
     # The atoms of the builders: those of the problem, folded into a 3-D cell where one lies outside (a
@@ -1344,11 +1406,15 @@ def prepare_periodic_single_point(
 
     # Symmetrize_Charge_Density of the irreducible wedge of a Monkhorst_Pack_Shift mesh: the operations that map
     # this grid onto itself (the parser's Input.parsec_input._default_routines_wedge); without a group these
-    # routines average nothing, as before.
+    # routines average nothing, as before.  A magnetic group with time reversal (zero initial moments,
+    # Grid.magnetic_group) is averaged at any order: with the identity alone its wedge holds the time-reversal pairs
+    # of the mesh, whose magnetization the average sets to zero.
     group = getattr(problem, "space_group", None)
     density_symmetry = (
         periodic_grid_symmetry(grid, group)
-        if problem.scf.symmetrize_density and group is not None and group.order > 1
+        if problem.scf.symmetrize_density
+        and group is not None
+        and (group.order > 1 or bool(getattr(group, "time_reversal", False)))
         else None
     )
 

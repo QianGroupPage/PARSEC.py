@@ -26,9 +26,14 @@
 #                       the set runs once first, on the same GPUs, outside the
 #                       table: it compiles the CUDA kernels into CuPy's cache,
 #                       as the warm-up runs before the reference times did
-#   --abelian           run the route of the references, the four sectors of
-#                       D2 (PARSEC_ORBITAL_GROUP=abelian), and report ok within
-#                       1e-5 Ry of them (see "The verdict" below)
+#   --abelian           run the orbitals in the four sectors of D2
+#                       (PARSEC_ORBITAL_GROUP=abelian), the route of the
+#                       dated references, and report ok within 1e-5 Ry of a
+#                       reference of that route (see "The verdict" below)
+#   --fortran-numerics  run with the numerics of PARSEC 1.5
+#                       (PARSEC_FORTRAN_NUMERICS=on, also read from the
+#                       environment) and compare with the references of those
+#                       numerics: the dated outputs of both sets
 #   --check             check the environment, print the commands, run nothing
 #
 # Examples:
@@ -49,30 +54,38 @@
 # and to DIR/summary.csv; each run keeps its parsec.out (and, with the runner,
 # timing.json) in DIR.
 #
-# The A100 columns are the references: 4 x A100-SXM4-80GB per node, one MPI
-# rank per node (NERSC Perlmutter), first calculation without symmetry cache,
-# double precision. For gpu_benchmark/ the times and memory peaks come from
-# the series of 5 November 2026 (FF_MaxIter 3 in the inputs) and the total
-# energies and step counts from parsec_reference.out (its runs on 16 GPUs),
+# The A100 columns: 4 x A100-SXM4-80GB per node, one MPI rank per node (NERSC
+# Perlmutter), first calculation without symmetry cache, double precision. For
+# gpu_benchmark/ the times and memory peaks of the series of 5 November 2026
+# (the code of that date, FF_MaxIter 3 in the inputs, the four sectors of D2),
 # measured with the runner; a blank means that the case did not fit on that
-# many 80 GB GPUs. For fortran_comparison/ the reference is the
-# run of parsec_reference.out (main.py, one A100). Program time is the line
-# "Total accelerated Python wall time" of parsec.out: from the end of input
-# parsing to the final report, CUDA initialization included.
+# many 80 GB GPUs. For fortran_comparison/ the time of parsec_reference.out
+# (main.py, one A100). Program time is the line "Total accelerated Python wall
+# time" of parsec.out: from the end of input parsing to the final report, CUDA
+# initialization included.
 #
-# The verdict. The references were made on the abelian route: the orbitals in
-# the four sectors of D2 (gpu_benchmark/ on 5 November, fortran_comparison/ on
-# 14 October 2026). Since 15 November 2026 the code solves these Td clusters by
-# default in the weighted one-dimensional sectors of D2d, about a quarter of
-# the basis of D2, and its total energies differ from those of the D2 route
-# within the SCF criterion (up to 1.3e-4 Ry at the 2e-4 Ry of these inputs).
-# A run on the default route is therefore reported as ok when its total energy
-# lies within the Convergence_Criterion of its input of the reference; its
-# times and memory peaks are lower than the A100 columns (k14 on 16 A100:
-# 207.5 -> 63.6 s and 59.7 -> 20.5 GiB at the fullest GPU, 15 November 2026).
-# --abelian runs the route of the references and reports ok within 1e-5 Ry;
-# such a run is usually within 1e-6 Ry of them, and its times compare with the
-# A100 columns.
+# The verdict. Since 22 to 25 November 2026 the default numerics of the code
+# depart from those of PARSEC 1.5 where that is more accurate, which moves the
+# total energies of these clusters by 3e-3 to 0.95 Ry (README.md of this
+# folder), far beyond their SCF criterion. Every case therefore has references
+# for both settings, and a run is compared with those of its own numerics: for
+# the code's numerics, runs of the code of 28 November 2026 (fortran_comparison/:
+# main.py on one A100; gpu_benchmark/: the runner on 16 A100); for PARSEC 1.5's
+# (--fortran-numerics or PARSEC_FORTRAN_NUMERICS=on), the outputs
+# parsec_reference.out of fortran_comparison/ k00 to k04 and of gpu_benchmark/
+# and the earlier outputs of k05 and k06 (14 October 2026). Under PARSEC 1.5's
+# numerics the cases of gpu_benchmark/ keep the Hartree boundary of their
+# inputs, which PARSEC_FORTRAN_NUMERICS=on would replace with PARSEC's. A run
+# is ok when its total energy lies within the Convergence_Criterion of its input
+# (2e-4 Ry) of the reference of its numerics and route (the weighted sectors of
+# D2d, the default route since 15 November 2026, or the four sectors of D2):
+# other GPU counts, first solves and the two launchers give energies within
+# that criterion of it. With --abelian a run is ok within 1e-5 Ry of a
+# reference of the D2 route made with the same launcher: at the code's numerics
+# the D2 energies of the two launchers differ by up to 6.0e-5 Ry (k06 of
+# fortran_comparison/ on one A100; 1.0e-5 Ry for k06 of gpu_benchmark/ on four),
+# while each repeats its own to 1e-8 Ry at 1, 4 and 16 GPUs; under PARSEC 1.5's
+# numerics both give the dated outputs.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
@@ -91,6 +104,7 @@ out=
 check=0
 warmup=1
 abelian=0
+fortran_numerics=0
 cases=()
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -108,6 +122,7 @@ while [[ $# -gt 0 ]]; do
         --fortran-set) set_dir=fortran_comparison; shift;;
         --no-warmup) warmup=0; shift;;
         --abelian) abelian=1; shift;;
+        --fortran-numerics) fortran_numerics=1; shift;;
         --check) check=1; shift;;
         -h|--help) usage; exit 0;;
         -*) fail "unknown option $1 (see --help)";;
@@ -142,6 +157,23 @@ done
 # The environment.
 export PYTHONPATH="$repo/src${PYTHONPATH:+:$PYTHONPATH}"
 if [[ $abelian == 1 ]]; then export PARSEC_ORBITAL_GROUP=abelian; fi
+if [[ $fortran_numerics == 1 ]]; then export PARSEC_FORTRAN_NUMERICS=on; fi
+# The numerics and the route of the runs, which choose their references.
+value=$(printf '%s' "${PARSEC_FORTRAN_NUMERICS:-off}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+case ${value:-off} in
+    off) numerics=default;;
+    on) numerics=parsec15;;
+    *) fail "PARSEC_FORTRAN_NUMERICS is off or on, not ${PARSEC_FORTRAN_NUMERICS}";;
+esac
+value=$(printf '%s' "${PARSEC_ORBITAL_GROUP:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+[[ $value == abelian ]] && route=D2 || route=D2d
+if [[ $numerics == parsec15 && $set_dir == gpu_benchmark ]]; then
+    # The inputs of gpu_benchmark/ were made for the Hartree boundary of this code (Hartree_Boundary_Tolerance
+    # 1e-3 Ry, Hartree_Atomic_Tail auto, the defaults of the keywords). PARSEC_FORTRAN_NUMERICS=on would give
+    # these inputs, which set their domain, PARSEC's boundary values instead; the values here keep theirs.
+    export PARSEC_HARTREE_BOUNDARY_TOLERANCE="${PARSEC_HARTREE_BOUNDARY_TOLERANCE:-1e-3}"
+    export PARSEC_HARTREE_ATOMIC_TAIL="${PARSEC_HARTREE_ATOMIC_TAIL:-auto}"
+fi
 "$python" - "$launcher" <<'EOF' || fail 'the Python environment is not complete (see above and the repository README)'
 import sys
 missing = []
@@ -181,20 +213,27 @@ else
     out=$(CDPATH= cd -- "$out" && pwd)
 fi
 summary=$out/summary.csv
-[[ $check == 1 || -f $summary ]] || echo 'case,formula,launcher,gpus,status,scf_steps,reference_steps,total_energy_ry,energy_difference_ry,energy_tolerance_ry,program_s,a100_program_s,peak_gpu_gib,a100_peak_gpu_gib' > "$summary"
+[[ $check == 1 || -f $summary ]] || echo 'case,formula,launcher,gpus,route,numerics,status,scf_steps,reference_steps,total_energy_ry,reference,energy_difference_ry,energy_tolerance_ry,program_s,a100_program_s,peak_gpu_gib,a100_peak_gpu_gib' > "$summary"
 echo "Runs: $out ($launcher, $nodes node(s) x $gpus GPU(s), cases: $(for folder in "${folders[@]}"; do basename "$folder"; done | tr '\n' ' '))"
-if [[ $abelian == 1 ]]; then
-    echo "Route: the four sectors of D2 of the references (PARSEC_ORBITAL_GROUP=abelian); ok within 1e-5 Ry"
+if [[ $route == D2 ]]; then
+    echo "Route: the four sectors of D2 (PARSEC_ORBITAL_GROUP=abelian); ok within 1e-5 Ry of a reference of that"
+    echo "  route, numerics and launcher, else within the Convergence_Criterion of the input"
 else
     echo "Route: the code's default (weighted sectors of D2d); ok within the Convergence_Criterion of the input"
 fi
+if [[ $numerics == parsec15 ]]; then
+    echo "Numerics: PARSEC 1.5's (PARSEC_FORTRAN_NUMERICS=on); compared with the references of those numerics"
+    [[ $set_dir == gpu_benchmark ]] && echo "  (with the Hartree boundary of the inputs: PARSEC_HARTREE_BOUNDARY_TOLERANCE=$PARSEC_HARTREE_BOUNDARY_TOLERANCE, PARSEC_HARTREE_ATOMIC_TAIL=$PARSEC_HARTREE_ATOMIC_TAIL)"
+else
+    echo "Numerics: the code's defaults; compared with the references of those numerics"
+fi
 
 compare() {  # compare <case folder> <run folder> <exit status>
-    "$python" - "$1" "$2" "$3" "$launcher" "$total" "$summary" "$abelian" <<'EOF'
+    "$python" - "$1" "$2" "$3" "$launcher" "$total" "$summary" "$numerics" "$route" <<'EOF'
 import csv, json, re, sys
 from pathlib import Path
 case_folder, run, status, launcher, total, summary = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
-abelian = sys.argv[7] == '1'
+numerics, route = sys.argv[7], sys.argv[8]
 # A100-SXM4-80GB, code of 5 November 2026 (FF_MaxIter 3): "GPUs:program seconds:peak GiB of the fullest GPU"
 A100 = {
     'k06': '1:18.8:11.2 2:12.2:6.5 4:9.0:4.2 8:5.9:2.6 16:4.9:1.7',
@@ -221,9 +260,53 @@ def criterion(path):
     return value * {'ev': 1 / 13.605693122994, 'hartree': 2.0, 'ha': 2.0}.get(found.group(2).lower(), 1.0)
 case, formula = case_folder.name.split('_', 1)
 reference = case_folder / 'parsec_reference.out'
-tolerance = 1e-5 if abelian else criterion(case_folder / 'parsec.in')
+# The references, per numerics (default: the code's; parsec15: PARSEC_FORTRAN_NUMERICS=on) and route (D2:
+# PARSEC_ORBITAL_GROUP=abelian; D2d: the default weighted sectors): "total energy in Ry:SCF steps:launcher of the
+# run", or "file" for parsec_reference.out of the case folder. Code of 28 November 2026 (A100) unless the README of
+# this folder says otherwise: fortran_comparison/ main.py on one GPU, gpu_benchmark/ the runner on 16 GPUs.
+F, G = 'fortran_comparison', 'gpu_benchmark'
+REFERENCES = {
+    f'{F}/k00': {('default', 'D2'): '-16.06634415:10:main', ('default', 'D2d'): '-16.06634416:10:main',
+                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-16.05943063:10:main'},
+    f'{F}/k01': {('default', 'D2'): '-71.07525230:16:main', ('default', 'D2d'): '-71.07525160:10:main',
+                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-71.08399678:10:main'},
+    f'{F}/k02': {('default', 'D2'): '-441.88115778:12:main', ('default', 'D2d'): '-441.88115774:12:main',
+                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-441.84362625:13:main'},
+    f'{F}/k03': {('default', 'D2'): '-1082.66197042:18:main', ('default', 'D2d'): '-1082.66196627:11:main',
+                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-1082.61326956:11:main'},
+    f'{F}/k04': {('default', 'D2'): '-2258.80056364:11:main', ('default', 'D2d'): '-2258.80056171:11:main',
+                 ('parsec15', 'D2'): 'file:any', ('parsec15', 'D2d'): '-2258.73458637:12:main'},
+    f'{F}/k05': {('default', 'D2'): '-5484.93806476:14:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-5484.94139062:44:any', ('parsec15', 'D2d'): '-5484.94140657:51:main'},
+    f'{F}/k06': {('default', 'D2'): '-9437.84494802:11:main', ('default', 'D2d'): 'file:main',
+                 ('parsec15', 'D2'): '-9437.85232426:35:any', ('parsec15', 'D2d'): '-9437.85231669:24:main'},
+}
+for case_name, d2, d2d in (
+        ('k06', '-9437.81264727:10', '-9437.81265255:10'), ('k07', '-14346.81846131:10', '-14346.81846912:10'),
+        ('k08', '-19488.30453502:10', '-19488.30454746:10'), ('k09', '-28807.98634759:12', '-28807.98632802:10'),
+        ('k10', '-40596.34019880:10', '-40596.34024843:10'), ('k11', '-53752.38279067:10', '-53752.38282052:10'),
+        ('k12', '-66016.74499286:10', '-66016.74505438:10'), ('k13', '-82319.84300321:10', '-82319.84310243:10'),
+        ('k14', '-109863.32381317:10', '-109863.32401939:10')):
+    REFERENCES[f'{G}/{case_name}'] = {('default', 'D2'): d2 + ':runner', ('default', 'D2d'): d2d + ':runner',
+                                      ('parsec15', 'D2'): 'file:any'}
+table = REFERENCES.get(f'{case_folder.parent.name}/{case}', {})
+found = next(((key, table[key]) for key in ((numerics, route), (numerics, 'D2'), (numerics, 'D2d')) if key in table), None)
+reference_energy = reference_steps = reference_route = reference_launcher = None
+if found is not None:
+    value, *rest = found[1].split(':')
+    reference_route, reference_launcher = found[0][1], rest[-1]
+    if value == 'file':
+        values = energies(reference)
+        reference_energy, reference_steps = (values[-1] if values else None), len(values)
+    else:
+        reference_energy, reference_steps = float(value), int(rest[0])
+# 1e-5 Ry on the route, numerics and launcher of a D2 reference (at the code's default numerics the two launchers
+# give D2 energies up to 6.0e-5 Ry apart); otherwise the SCF criterion, within which other GPU counts, first solves
+# and the launchers give the energy of a reference of the same route and numerics
+exact = route == 'D2' and reference_route == 'D2' and reference_launcher in ('any', launcher)
+tolerance = 1e-5 if exact else criterion(case_folder / 'parsec.in')
 ours = run / 'parsec.out'
-reference_energies, our_energies = energies(reference), energies(ours)
+our_energies = energies(ours)
 peak = None
 timing = run / 'timing.json'
 if timing.exists():
@@ -242,20 +325,26 @@ if case_folder.parent.name == 'gpu_benchmark':
 elif total == 1:
     a100_seconds = seconds(reference)
 energy = our_energies[-1] if our_energies else None
-difference = energy - reference_energies[-1] if energy is not None and reference_energies else None
+difference = energy - reference_energy if energy is not None and reference_energy is not None else None
 if status != 0 or energy is None:
     verdict = 'FAILED'
+elif difference is None:
+    verdict = 'no reference'
 elif abs(difference) <= tolerance:
     verdict = 'ok'
 else:
     verdict = 'DIFFERS'
-row = [case, formula, launcher, total, verdict, len(our_energies) or '', len(reference_energies), '' if energy is None else f'{energy:.8f}',
-       '' if difference is None else f'{difference:.1e}', f'{tolerance:.0e}', '' if seconds(ours) is None else f'{seconds(ours):.1f}',
-       '' if a100_seconds is None else f'{a100_seconds:.1f}', '' if peak is None else f'{peak:.1f}', '' if a100_peak is None else f'{a100_peak:.1f}']
+label = '' if reference_route is None else f'{numerics} {reference_route}'
+row = [case, formula, launcher, total, route, numerics, verdict, len(our_energies) or '', '' if reference_steps is None else reference_steps,
+       '' if energy is None else f'{energy:.8f}', label, '' if difference is None else f'{difference:.1e}', f'{tolerance:.0e}',
+       '' if seconds(ours) is None else f'{seconds(ours):.1f}', '' if a100_seconds is None else f'{a100_seconds:.1f}',
+       '' if peak is None else f'{peak:.1f}', '' if a100_peak is None else f'{a100_peak:.1f}']
 with open(summary, 'a', newline='') as handle:
     csv.writer(handle).writerow(row)
-print(f'  {case} {formula}: {verdict}, {row[5] or "?"} steps (reference {row[6]}), E = {row[7] or "?"} Ry (difference {row[8] or "?"}, '
-      f'ok within {row[9]}), {row[10] or "?"} s (A100 {row[11] or "n/a"}), peak {row[12] or "?"} GiB (A100 {row[13] or "n/a"})')
+against = (f'difference {row[11]} from the {reference_route} reference of the {numerics} numerics, ok within {row[12]}' if label
+           else f'no reference for the {numerics} numerics')
+print(f'  {case} {formula}: {verdict}, {row[7] or "?"} steps (reference {row[8] or "n/a"}), E = {row[9] or "?"} Ry ({against}), '
+      f'{row[13] or "?"} s (A100 {row[14] or "n/a"}), peak {row[15] or "?"} GiB (A100 {row[16] or "n/a"})')
 EOF
 }
 
@@ -264,9 +353,14 @@ command_for() {  # command_for <case folder> <run folder>: fills the array "comm
         command=("$repo/scripts/run_multi_gpu_scf.sh" --nodes "$nodes" --gpus-per-node "$gpus" --cpus-per-rank "$cpus"
                  "$1/parsec.in" "$2" --pp-dir "$here")
     else
-        command=("$python" "$repo/src/parsec_python/main.py" "$1/parsec.in" --pp-dir "$here" --device gpu
+        # main.py reads a copy of the input in the run folder: it writes parsec.dat beside its input
+        command=("$python" "$repo/src/parsec_python/main.py" "$2/parsec.in" --pp-dir "$here" --device gpu
                  --gpus "$gpus" --no-archive --log "$2/parsec.out")
     fi
+}
+
+stage_main() {  # stage_main <case folder> <run folder>: the run folder of main.py with its copy of the input
+    mkdir -p "$2" && cp "$1/parsec.in" "$2/parsec.in"
 }
 
 if [[ $warmup == 1 ]]; then
@@ -278,7 +372,7 @@ if [[ $warmup == 1 ]]; then
     elif [[ -e $out/warmup_$name ]]; then
         echo "warm-up: $out/warmup_$name exists already, skipped"
     else
-        [[ $launcher == main ]] && mkdir -p "$out/warmup_$name"
+        [[ $launcher == main ]] && stage_main "${smallest[0]}" "$out/warmup_$name"
         echo "warm-up: $name on the same GPUs, not in the table (compiles the CUDA kernels) $(date +%T)"
         PARSEC_PYTHON=$python "${command[@]}" > "$out/warmup_$name.log" 2>&1 ||
             echo "  the warm-up run failed (exit status $?), see $out/warmup_$name.log"
@@ -298,9 +392,16 @@ for folder in "${folders[@]}"; do
     echo "$name: started $(date +%T)"
     sampler=
     if [[ $launcher == main ]]; then
-        mkdir -p "$run"
+        stage_main "$folder" "$run"
         if command -v nvidia-smi > /dev/null 2>&1; then
-            nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -lms 200 > "$run/gpu_memory.csv" 2> /dev/null &
+            # the GPUs of the run only: the first $gpus that CUDA_VISIBLE_DEVICES leaves visible
+            if [[ -n ${CUDA_VISIBLE_DEVICES:-} ]]; then
+                IFS=, read -r -a visible <<< "$CUDA_VISIBLE_DEVICES"
+            else
+                visible=(); for ((index = 0; index < gpus; index++)); do visible+=("$index"); done
+            fi
+            sampled=$(IFS=,; echo "${visible[*]:0:$gpus}")
+            nvidia-smi -i "$sampled" --query-gpu=index,memory.used --format=csv,noheader,nounits -lms 200 > "$run/gpu_memory.csv" 2> /dev/null &
             sampler=$!
         fi
     fi
@@ -316,8 +417,8 @@ echo
 echo "Summary ($summary):"
 if command -v column > /dev/null 2>&1; then column -s, -t < "$summary"; else cat "$summary"; fi
 if [[ $launcher == main && $set_dir == gpu_benchmark ]]; then
-    echo "Note: the A100 times of gpu_benchmark/ were measured with the runner. main.py with the code's"
-    echo "defaults keeps the Hartree solver and parts of the set-up on the CPU and is slower; compare"
-    echo "times with the default launcher."
+    echo "Note: the A100 times of gpu_benchmark/ were measured with the runner. main.py runs with the code's"
+    echo "defaults, without the launch settings of the runner (k06 on four A100: 4.6 s against 4.4 to 4.6 s, k08"
+    echo "9.5 against 8.7 s, 29 November 2026); compare times with the default launcher."
 fi
 exit $((failures > 0 ? 1 : 0))

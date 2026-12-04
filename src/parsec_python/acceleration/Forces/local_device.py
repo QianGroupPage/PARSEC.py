@@ -8,14 +8,19 @@ sums are formed on the device for a large structure.
 One CUDA thread handles one atom and one chunk of consecutive grid points and
 adds the three force terms of that chunk; the chunk sums of an atom are then
 added in grid order.  The radial rules are those of the readable routine:
-points closer than the first radial sample contribute nothing, the potential
+points closer than the first radial sample contribute nothing (under
+``PARSEC_SPLINE_FORCE_CENTER=auto`` the points within ``2 rs(2)``
+take the slopes of the smooth behaviour of the potential and the core
+density instead, ``s(c) d/c`` with ``s(c)`` from the host), the potential
 slope is the Coulomb one from ``rs(npoint-6)`` outwards where the density
 slopes are zero, and in between the tables of ``pseudo.f90`` are interpolated
 linearly (``r**2 * dV/dr`` for the potential).  For a species with
 ``Cubic_Spline`` the slopes of the potential and of the core density are the
 derivatives of PARSEC's padded cubic splines (``splint``): a point at or
 beyond the first radial sample lies between two samples, so the kernel needs
-the values and the second derivatives of the spline at the samples only.
+the values and the second derivatives of the spline at the samples only; the
+potential slope is the Coulomb one from the spline's cutoff
+(``PARSEC_SPLINE_COULOMB_TAIL``) where that lies closer.
 
 The numbers differ from the readable routine by the order of the sums only.
 
@@ -35,6 +40,15 @@ orbit of wedge point ``w`` and ``K`` the vector kernel of a term,
 and ``g^-1 R_a`` is the position of an atom of the same species.  The wedge
 sums ``W`` of all atoms cost ``|G|`` times less than the sums over the grid
 and give the same forces up to the order of the additions.
+
+Weighted sectors solve the one-dimensional sectors of a subgroup ``H`` of the
+point group ``G`` and keep the fields on the orbits of ``H``, but average the
+density over ``G`` (:class:`..Symmetry.axis_reflection.PointGroupReduction`).
+Their sums run over one point per orbit of ``G`` (the union of the coset images
+of the orbits of ``H``) and are completed by the operations of ``G``, ``|G|/|H|``
+times fewer points than the wedge of ``H`` (``PARSEC_LOCAL_FORCE_SUMS=orbits``,
+opt-in, :func:`group_wedge`); the fields are averaged over ``G`` first, which
+the symmetrized total does in any case.
 """
 
 from __future__ import annotations
@@ -47,7 +61,13 @@ import numpy as np
 from parsec_python.Forces import LocalForceTerms, species_force_tables
 from parsec_python.Grid import RealSpaceGrid
 from parsec_python.Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
-from parsec_python.Pseudopotential.radial_derivatives import tail_start_radius
+from parsec_python.Pseudopotential.radial_derivatives import (
+    evaluate_density_derivative,
+    evaluate_local_potential_derivative,
+    smooth_center_radius,
+    spline_force_center_setting,
+    tail_start_radius,
+)
 from parsec_python.models import Atom, SpeciesPotential
 
 from ..backends.cupy import require_cupy
@@ -95,13 +115,19 @@ void local_force_chunks(
     const double* c_table = core_table + table_offsets[kind];
     const double* c_second = core_second + table_offsets[kind];
     const int samples = table_counts[kind];
-    const double scale_a = parameters[7 * kind + 0];
-    const double scale_b = parameters[7 * kind + 1];
-    const double inner = parameters[7 * kind + 2];
-    const double tail = parameters[7 * kind + 3];
-    const double two_z = parameters[7 * kind + 4];
-    const bool has_core = parameters[7 * kind + 5] != 0.0;
-    const bool splined = parameters[7 * kind + 6] != 0.0;
+    const double scale_a = parameters[11 * kind + 0];
+    const double scale_b = parameters[11 * kind + 1];
+    const double inner = parameters[11 * kind + 2];
+    const double tail = parameters[11 * kind + 3];
+    const double two_z = parameters[11 * kind + 4];
+    const bool has_core = parameters[11 * kind + 5] != 0.0;
+    const bool splined = parameters[11 * kind + 6] != 0.0;
+    // PARSEC_SPLINE_FORCE_CENTER=auto: within smooth (0: none) the slopes over r of the smooth behaviour
+    const double smooth = parameters[11 * kind + 7];
+    const double smooth_local = parameters[11 * kind + 8];
+    const double smooth_core = parameters[11 * kind + 9];
+    // a spline's potential slope is 2 Z/r^2 from here (PARSEC_SPLINE_COULOMB_TAIL; tail where it is off)
+    const double coulomb = parameters[11 * kind + 10];
     const double ax = positions[3 * atom + 0];
     const double ay = positions[3 * atom + 1];
     const double az = positions[3 * atom + 2];
@@ -115,11 +141,14 @@ void local_force_chunks(
         const double dy = coordinates[3 * point + 1] - ay;
         const double dz = coordinates[3 * point + 2] - az;
         const double r = sqrt(dx * dx + dy * dy + dz * dz);
-        if (!(r >= inner)) continue;
-        double potential_slope;
+        const bool near = r < smooth && r > 0.0;
+        if (!(r >= inner) && !near) continue;
+        double potential_slope = 0.0;
         double valence_slope = 0.0;
         double core_slope = 0.0;
-        if (r >= tail) {
+        if (!(r >= inner)) {
+            // closer than the first sample: only the smooth slopes below
+        } else if (r >= tail) {
             potential_slope = two_z / (r * r);
         } else {
             long long index = (long long)(log1p(r / scale_a) / scale_b) - 1;
@@ -136,8 +165,12 @@ void local_force_chunks(
                 const double left = (r_table[index + 1] - r) / width;
                 const double lower = (3.0 * left * left - 1.0) / 6.0 * width;
                 const double upper = (3.0 * step * step - 1.0) / 6.0 * width;
-                potential_slope = (l_table[index + 1] - l_table[index]) / width
-                    - lower * l_second[index] + upper * l_second[index + 1];
+                if (r >= coulomb) {
+                    potential_slope = two_z / (r * r);
+                } else {
+                    potential_slope = (l_table[index + 1] - l_table[index]) / width
+                        - lower * l_second[index] + upper * l_second[index + 1];
+                }
                 if (has_core) {
                     core_slope = (c_table[index + 1] - c_table[index]) / width
                         - lower * c_second[index] + upper * c_second[index + 1];
@@ -150,6 +183,10 @@ void local_force_chunks(
                         + step * (c_table[index + 1] - c_table[index]);
                 }
             }
+        }
+        if (near) {
+            potential_slope = smooth_local * r;
+            if (has_core) core_slope = smooth_core * r;
         }
         const double inverse = 1.0 / r;
         const double ionic = potential_slope * density[point] * inverse;
@@ -175,7 +212,7 @@ _COMPILED_DIRECT: dict[int, object] = {}
 
 
 def _direct_kernel_source() -> str:
-    """``local_force_chunks`` with a per-species flag ``parameters[8*kind+7]``.
+    """``local_force_chunks`` with a per-species flag ``parameters[12*kind+11]``.
 
     A flagged species (``Old_Interpolation_Format`` without cubic spline)
     takes the potential slope from the linear interpolation of ``dV/dr``
@@ -187,9 +224,9 @@ def _direct_kernel_source() -> str:
     replacements = (
         ("void local_force_chunks(", "void local_force_chunks_direct("),
         (
-            "    const bool splined = parameters[7 * kind + 6] != 0.0;\n",
-            "    const bool splined = parameters[7 * kind + 6] != 0.0;\n"
-            "    const bool direct = parameters[7 * kind + 7] != 0.0;\n",
+            "    const bool splined = parameters[11 * kind + 6] != 0.0;\n",
+            "    const bool splined = parameters[11 * kind + 6] != 0.0;\n"
+            "    const bool direct = parameters[11 * kind + 11] != 0.0;\n",
         ),
         (
             "                potential_slope = (l_table[index]\n"
@@ -204,8 +241,8 @@ def _direct_kernel_source() -> str:
         if source.count(old) != 1:
             raise RuntimeError(f"the local force kernel source changed near {old!r}")
         source = source.replace(old, new)
-    # Eight parameters per species.
-    return source.replace("parameters[7 * kind + ", "parameters[8 * kind + ")
+    # Twelve parameters per species.
+    return source.replace("parameters[11 * kind + ", "parameters[12 * kind + ")
 
 
 def _kernel(cp, direct: bool = False):
@@ -266,6 +303,7 @@ def cupy_local_forces(
     local_table, local_second, core_table, core_second = [], [], [], []
     # One flag per species: Old_Interpolation_Format without cubic spline.
     direct: list[float] = []
+    center_setting = spline_force_center_setting()
     cursor = 0
     for symbol in symbols:
         potential = potentials[symbol]
@@ -281,9 +319,9 @@ def cupy_local_forces(
         has_core = tables.core_density_derivative is not None
         zeros = np.zeros_like(samples)
         if specification.use_spline:
-            local_values = potential.channel_potentials[
+            local_values = potential.local_channel_potential(
                 specification.local_angular_momentum
-            ]
+            )
             local_table.append(local_values)
             local_second.append(
                 ParsecRadialSpline.from_positive_grid(
@@ -312,15 +350,52 @@ def cupy_local_forces(
             local_second.append(zeros)
             core_table.append(tables.core_density_derivative if has_core else zeros)
             core_second.append(zeros)
+        # within 2 rs(2) the slopes over r of the smooth behaviour, those of the readable routine at
+        # that radius (PARSEC_SPLINE_FORCE_CENTER=auto); 0: none
+        smooth = smooth_center_radius(potential, center_setting)
+        smooth_local = smooth_core = 0.0
+        if smooth:
+            at = np.array([smooth])
+            smooth_local = float(
+                evaluate_local_potential_derivative(
+                    potential,
+                    at,
+                    specification.local_angular_momentum,
+                    table=tables.local_potential_derivative,
+                    use_spline=specification.use_spline,
+                    spline_padding_width=half_width,
+                    direct=bool(getattr(specification, "old_interpolation", False)),
+                )[0]
+            ) / smooth
+            if has_core:
+                smooth_core = float(
+                    evaluate_density_derivative(
+                        potential,
+                        at,
+                        potential.core_density,
+                        table=tables.core_density_derivative,
+                        use_spline=specification.use_spline,
+                        spline_padding_width=half_width,
+                    )[0]
+                ) / smooth
+        tail = tail_start_radius(potential)
         parameters.append(
             [
                 potential.radial_parameter_a,
                 potential.radial_parameter_b,
                 samples[0],
-                tail_start_radius(potential),
+                tail,
                 2.0 * potential.ionic_charge,
                 1.0 if has_core else 0.0,
                 1.0 if specification.use_spline else 0.0,
+                smooth,
+                smooth_local,
+                smooth_core,
+                # the potential slope of a spline is 2 Z/r^2 from its cutoff (PARSEC_SPLINE_COULOMB_TAIL), the rule
+                # of radial_derivatives.evaluate_local_potential_derivative; the density slopes keep ``tail``
+                min(tail, potential.local_spline_cutoff(specification.local_angular_momentum))
+                if specification.use_spline
+                else tail,
             ]
         )
     use_direct = any(direct)
@@ -432,8 +507,32 @@ def cupy_local_forces(
     )
 
 
-def sector_atom_images(reduction, atoms: Sequence[Atom], *, tolerance: float = 1.0e-6):
-    """For every operation of ``reduction``, its matrix and where it finds each atom.
+def group_wedge(reduction):
+    """One point per orbit of the full group ``G`` of a weighted reduction, ``None`` for any other reduction.
+
+    ``reduction`` keeps the orbits of a subgroup ``H`` (its wedge); ``coset_images[c, w]`` is the orbit of ``H``
+    of ``c r_w`` for the right coset representatives ``c`` (:class:`..Symmetry.axis_reflection.PointGroupReduction`),
+    so the orbit of ``G`` of ``r_w`` is the union of the orbits ``coset_images[:, w]``.  Returns ``(members,
+    sizes)``: the orbit of ``H`` that stands for each orbit of ``G`` (the smallest index among its images) and the
+    number of grid points of that orbit of ``G`` (the sum of the sizes of the distinct orbits of ``H`` in it).
+    Translations are not taken (clusters only).
+    """
+
+    images = getattr(reduction, "coset_images", None)
+    full = getattr(reduction, "full_operations", None)
+    if images is None or full is None or getattr(reduction, "full_translations", None) is not None:
+        return None
+    images = np.asarray(images, dtype=np.int64)
+    if images.ndim != 2 or images.shape[0] < 2:
+        return None
+    standing = images.min(axis=0)
+    members, inverse = np.unique(standing, return_inverse=True)
+    sizes = np.bincount(inverse, weights=np.asarray(reduction.multiplicities, dtype=np.float64))
+    return members, sizes
+
+
+def sector_atom_images(reduction, atoms: Sequence[Atom], *, tolerance: float = 1.0e-6, operations=None):
+    """For every operation of ``reduction`` (or of ``operations``), its matrix and where it finds each atom.
 
     Returns ``[(matrix, image), ...]``: ``image[a]`` is the atom at
     ``g^-1 R_a``, of the species of atom ``a``.  Raises ``ValueError`` when an
@@ -443,7 +542,8 @@ def sector_atom_images(reduction, atoms: Sequence[Atom], *, tolerance: float = 1
 
     from scipy.spatial import cKDTree
 
-    operations = getattr(reduction, "operations", None)
+    if operations is None:
+        operations = getattr(reduction, "operations", None)
     if operations is None:
         operations = [np.diag(signs) for signs in np.asarray(reduction.signs)]
     positions = np.array([atom.position for atom in atoms], dtype=np.float64)
@@ -476,6 +576,7 @@ def cupy_wedge_local_forces(
     reduction,
     *,
     device_ids: Sequence[int] | None = None,
+    full_group: bool = False,
 ) -> LocalForceTerms:
     """The three terms from the symmetry wedge of the grid (see the module text).
 
@@ -483,19 +584,46 @@ def cupy_wedge_local_forces(
     (:class:`parsec_python.acceleration.Symmetry.AxisReflectionReduction` or
     its signed-permutation form).  A field is a full-grid array or a scalar
     field on the wedge of this reduction.  The atoms must have the symmetry
-    of the reduction, which a relaxation with symmetry keeps.
+    of the reduction, which a relaxation with symmetry keeps.  ``full_group``
+    sums a weighted reduction over one point per orbit of its full group
+    (:func:`group_wedge`) with the fields averaged over that group; other
+    reductions keep their wedge.
     """
 
-    images = sector_atom_images(reduction, atoms)
-    rows = np.asarray(reduction.representative_rows)
-    weights = np.asarray(reduction.multiplicities, dtype=np.float64) / float(
-        reduction.group_order
-    )
+    grouped = group_wedge(reduction) if full_group else None
+    if grouped is None:
+        images = sector_atom_images(reduction, atoms)
+        rows = np.asarray(reduction.representative_rows)
+        weights = np.asarray(reduction.multiplicities, dtype=np.float64) / float(
+            reduction.group_order
+        )
+        members = None
+    else:
+        members, sizes = grouped
+        full = np.asarray(reduction.full_operations)
+        images = sector_atom_images(reduction, atoms, operations=full)
+        rows = np.asarray(reduction.representative_rows)[members]
+        weights = sizes / float(full.shape[0])
+        wedge_rows = np.asarray(reduction.representative_rows)
 
     def on_wedge(field) -> np.ndarray:
+        # (a field on the orbits of the full group of weighted sectors, Symmetry/field_orbits.py, PARSEC_SECTOR_FIELD_GROUP:
+        # its values on the orbits of this reduction first)
+        on_subgroup = getattr(getattr(field, "reduction", None), "subgroup", None) is reduction
+        if members is None:
+            if getattr(field, "reduction", None) is reduction:
+                return np.asarray(field.values, dtype=np.float64) * weights
+            if on_subgroup:
+                return field.reduction.to_subgroup(field.values) * weights
+            return np.asarray(field, dtype=np.float64)[rows] * weights
         if getattr(field, "reduction", None) is reduction:
-            return np.asarray(field.values, dtype=np.float64) * weights
-        return np.asarray(field, dtype=np.float64)[rows] * weights
+            values = np.asarray(field.values, dtype=np.float64)
+        elif on_subgroup:
+            values = np.asarray(field.reduction.to_subgroup(field.values), dtype=np.float64)
+        else:
+            # a full-grid field: its values at the points of the wedge of H, as the sums over that wedge take them
+            values = np.asarray(field, dtype=np.float64)[wedge_rows]
+        return reduction.symmetrize_values(values)[members] * weights
 
     partial = cupy_local_forces(
         grid,
@@ -520,17 +648,24 @@ def cupy_wedge_local_forces(
 
 
 def local_force_sums_setting() -> str:
-    """``PARSEC_LOCAL_FORCE_SUMS``: ``wedge`` (default) or ``full``.
+    """``PARSEC_LOCAL_FORCE_SUMS``: ``wedge`` (default), ``orbits`` or ``full``.
 
-    ``full`` sums the local forces over the whole grid also where symmetry
+    ``wedge`` sums every sector calculation over the wedge of the solved
+    group; ``orbits`` (opt-in, 2026-11-19) sums the local forces of a cluster
+    in weighted sectors over one point per orbit of the full group of the
+    sectors (:func:`group_wedge`) and those of abelian sectors over their
+    wedge: three times fewer points for Td in D2d, but the average of the
+    fields over the full group on the host costs more than the points save
+    (A100, nanodiamonds k06 and k08: 0.070 and 0.118 s against 0.058 and
+    0.090 s, warm); ``full`` sums over the whole grid also where symmetry
     sectors would allow the wedge.
     """
 
     import os
 
     value = os.environ.get("PARSEC_LOCAL_FORCE_SUMS", "wedge").strip().lower() or "wedge"
-    if value not in {"wedge", "full"}:
-        raise ValueError("PARSEC_LOCAL_FORCE_SUMS must be wedge or full")
+    if value not in {"orbits", "wedge", "full"}:
+        raise ValueError(f"PARSEC_LOCAL_FORCE_SUMS must be orbits, wedge or full, not {value!r}")
     return value
 
 
@@ -568,6 +703,7 @@ __all__ = [
     "CHUNK_POINTS",
     "cupy_local_forces",
     "cupy_wedge_local_forces",
+    "group_wedge",
     "local_force_device_ids",
     "sector_atom_images",
     "local_force_sums_setting",

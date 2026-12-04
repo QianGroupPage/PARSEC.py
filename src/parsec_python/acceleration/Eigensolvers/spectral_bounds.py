@@ -19,17 +19,12 @@ _BREAKDOWN_TOLERANCE = 2.5e-16
 
 
 def filter_bound_policy() -> str:
-    """``PARSEC_META_GGA_FILTER_BOUND``: ``gershgorin`` (default), ``targeted`` or ``lanczos`` (:func:`with_orbital_term`)."""
+    """``PARSEC_META_GGA_FILTER_BOUND``: ``targeted`` (default since 2026-11-29), ``gershgorin`` or ``lanczos``
+    (:func:`with_orbital_term`, :func:`parsec_python.Eigensolvers.spectral_bounds.filter_bound_policy`)."""
 
-    import os
+    from parsec_python.Eigensolvers.spectral_bounds import filter_bound_policy as host_policy
 
-    value = os.environ.get("PARSEC_META_GGA_FILTER_BOUND", _DEFAULT_POLICY).strip().lower()
-    if value not in ("targeted", "gershgorin", "lanczos"):
-        raise ValueError("PARSEC_META_GGA_FILTER_BOUND must be targeted, gershgorin or lanczos")
-    return value
-
-
-_DEFAULT_POLICY = "gershgorin"
+    return host_policy()
 
 
 def with_orbital_term(operator: Any, upper_bound: float, *, steps: int = 8, rng=None, rule: str = "parsec") -> float:
@@ -70,8 +65,7 @@ def with_orbital_term(operator: Any, upper_bound: float, *, steps: int = 8, rng=
     start = getattr(operator, "spectral_start_vector", None) if policy == "targeted" else None
     if start is not None:
         cp, _ = require_cupy()
-        generator = np.random.default_rng(20261108) if rng is None else rng
-        signs = cp.asarray(generator.standard_normal(int(start.shape[0])))
+        signs = _device_signs(cp, int(start.shape[0]))
         targeted = _lanczos_bound(operator, cp.asarray(start, dtype=cp.float64) * signs, steps, rule=rule)
         return max(float(upper_bound), float(targeted.upper_bound))
     bare = getattr(operator, "bare_upper_bound", None)
@@ -83,6 +77,25 @@ def with_orbital_term(operator: Any, upper_bound: float, *, steps: int = 8, rng=
         if top is not None and now is not None:
             base += max(0.0, now - top)
     return max(float(upper_bound), base + margin)
+
+
+_DEVICE_SIGNS: dict = {}
+
+
+def _device_signs(cp, size: int):
+    """The random signs of the targeted start vector on the current device, drawn once per size
+    (:func:`parsec_python.Eigensolvers.spectral_bounds.targeted_signs`, uploaded once)."""
+
+    from parsec_python.Eigensolvers.spectral_bounds import targeted_signs
+
+    key = (int(cp.cuda.Device().id), int(size))
+    signs = _DEVICE_SIGNS.get(key)
+    if signs is None:
+        if len(_DEVICE_SIGNS) > 16:
+            _DEVICE_SIGNS.clear()
+        signs = cp.asarray(targeted_signs(size))
+        _DEVICE_SIGNS[key] = signs
+    return signs
 
 
 def orbital_term_margin(operator: Any) -> float:

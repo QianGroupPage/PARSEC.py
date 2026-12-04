@@ -374,10 +374,12 @@ class RoutingTest(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "wire or slab"):
             driver._refuse_corrections(translation.problem, is_periodic=True, mpi_context=None)
 
-    def test_mpi_keeps_refusing_lda_plus_u(self):
+    def test_mpi_takes_lda_plus_u_on_the_kpoint_pools(self):
+        # the ranks of the k-point pools sum the occupation matrices of their columns (since 2026-11-28; the
+        # pool_check ldau cases of test_kpoint_pools compare them with one process)
         from parsec_python.acceleration.cli import _mpi_unsupported_features
 
-        self.assertTrue(
+        self.assertFalse(
             any("LDA+U" in item for item in _mpi_unsupported_features(_ag(kpoints=_TWO_K)))
         )
 

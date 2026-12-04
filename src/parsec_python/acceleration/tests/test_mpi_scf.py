@@ -100,8 +100,9 @@ def _make_solver(context):
     solver._configure_large_problem_allocator = lambda counts: None
     solver._update_local_potential = lambda potential: None
     solver.restore_memory_allocator = lambda: None
-    def run(this, representation, count, settings, *, reset, spectral_bound=None):
+    def run(this, representation, count, settings, *, reset, grow=False, spectral_bound=None):
         local = this._solvers[representation]
+        local.grown_from_saved = getattr(local, 'grown_from_saved', 0) + int(grow)
         if reset:
             local.reset()
         return local.solve(count, settings)
@@ -841,6 +842,20 @@ class MPISCFTests(unittest.TestCase):
                 with patch.dict('os.environ', PARSEC_CUPY_DISTRIBUTED_STATE=policy):
                     self.assertEqual([distributed_state.shared_basis_devices(operator, 5) for operator in built],
                                      [None] * 4)
+            # Nor does the driver give the sectors of the control device groups: it deals them cyclically
+            # (PARSEC_CUPY_SECTOR_PLACEMENT=cyclic), where one process places them by size by default since
+            # 2026-11-19, with the device pool and shared bases.  A launcher that names size gets that.
+            from parsec_python.acceleration.Eigensolvers.symmetry import (
+                process_sector_device_groups, process_sector_placement_setting)
+            from parsec_python.acceleration.backends.implicit_stencil import FilterPlan
+            self.assertEqual(process_sector_placement_setting(), 'cyclic')
+            sectors = SimpleNamespace(representation_count=5, sector_weights=None,
+                                      sector_sizes=(2_000_000, 1_960_600, 1_980_200, 1_960_600, 1_980_200))
+            large = FilterPlan(states=20000, buffer=16, applications=200)
+            self.assertIsNone(process_sector_device_groups(sectors, (0, 1, 2, 3), large, divided=True))
+            with patch.dict('os.environ', PARSEC_CUPY_SECTOR_PLACEMENT='size'):
+                self.assertEqual(process_sector_device_groups(sectors, (0, 1, 2, 3), large, divided=True),
+                                 {sector: (0, 1, 2, 3) for sector in range(5)})
             # The former rule of the state storage where the launcher names neither value, and the former
             # download of a basis that it spills.  The values themselves stay the launcher's, and the share
             # of a device belongs to the rule that the control does not ask.
@@ -921,10 +936,14 @@ class MPISCFTests(unittest.TestCase):
                 return second.eigenvalues, second_density.values, solver
             results = self.run_protocol(size, root_action)
             all_results.append(results[0][:2])
+            grown = 0
             for solver in [results[0][2], *results[1:]]:
                 for local in solver._solvers:
                     if local is not None:
                         self.assertEqual(local.calls[-1][1], 12)
+                        grown += getattr(local, 'grown_from_saved', 0)
+            # The growth from the saved vectors reaches the rank of the sector.
+            self.assertGreaterEqual(grown, 1)
         for values, density in all_results[1:]:
             np.testing.assert_array_equal(values, all_results[0][0])
             np.testing.assert_array_equal(density, all_results[0][1])

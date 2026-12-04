@@ -7,13 +7,15 @@ every atom.  On the host both grow with the atoms times the points they touch: b
 23.9 M points took 153 s on one node (about half each), the largest part of the preparation of the root.  Here:
 
 * the structure factor is the same blocked product of the axis phases (``cupy.matmul``, complex128) and the series
-  the same inverse FFT, on the device;
+  the same inverse FFT, on the device, above a size (``PARSEC_PERIODIC_SETUP_SERIES``, :func:`setup_series_setting`;
+  below it on the host);
 * the short-ranged terms are gathered point by point: the images of the atoms that reach the cell are sorted into
   cubic bins of the largest reach, and every grid point adds the terms of the images in the 27 bins around it, in
   the order of the bins and of the atoms in them (deterministic), with the radial rules of the host: the cubic
   spline of the table on PARSEC's origin-padded knots (``splint``; the periodic local potential takes the spline,
   :data:`parsec_python.V_ion.ewald.LOCAL_POTENTIAL_USES_CUBIC_SPLINE`) or ``r V`` interpolated linearly and divided
-  by ``r``, the Coulomb tail ``-2 Z/r`` from ``rs(ns-1)`` on, and ``2 Z erf(eta r)/r`` (``4 Z eta/sqrt(pi)`` at
+  by ``r``, the Coulomb tail ``-2 Z/r`` from ``rs(ns-1)`` on (the spline from its own cutoff,
+  :meth:`~parsec_python.Pseudopotential.ParsecPseudopotential.local_spline_cutoff`), and ``2 Z erf(eta r)/r`` (``4 Z eta/sqrt(pi)`` at
   ``r = 0``), at the points with ``r <= reach``.
 
 The terms are those of the host; the order of the sums differs, so the potential agrees to round-off (tests:
@@ -45,6 +47,39 @@ def setup_device_setting() -> str:
     if value not in ("auto", "off"):
         raise ValueError(f"{SWITCH} must be auto or off, not {value!r}")
     return value
+
+
+SERIES_SWITCH = "PARSEC_PERIODIC_SETUP_SERIES"
+#: Atoms times grid points up to which ``PARSEC_PERIODIC_SETUP_SERIES=auto`` sums the series on the host.
+SERIES_HOST_WORK = 4.0e9
+
+
+def setup_series_setting() -> str:
+    """``PARSEC_PERIODIC_SETUP_SERIES``: ``auto`` (the default) or ``device``; any other value is an error.
+
+    The structure-factor series of the local ionic potential of a cell on the device route
+    (:func:`device_fft_local_ionic_potential`).  ``auto`` sums it on the host (``periodic_setup._structure_factor_series``,
+    the same blocks of the same product) where the atoms times the grid points are at most :data:`SERIES_HOST_WORK`,
+    and on the device above; the short-ranged terms stay on the device either way.  On a first run the device series
+    compiled some thirty CuPy kernels, one after the other, on the thread of the preparation, which nothing ahead of
+    it could take over (A100, empty node-local kernel caches: the local ionic potential of bcc Fe2 4.4-5.3 s, Si8
+    4.6-5.1 s, diamond with 512 atoms 4.0-5.4 s, against 0.05-0.07, 0.06-0.07 and 1.8 s with the host sums of
+    ``PARSEC_PERIODIC_SETUP_DEVICE=off``); on a workstation CPU the host series of diamond with 512 atoms took
+    0.04 s, of 1,728 atoms 0.24 s and of 4,096 atoms 1.0 s.  The two series agree to round-off (relative 2e-15).  ``device``: the device
+    series at every size, bit for bit as before.
+    """
+
+    value = os.environ.get(SERIES_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "device"):
+        raise ValueError(f"{SERIES_SWITCH} must be auto or device, not {value!r}")
+    return value
+
+
+def series_on_host(atoms: int, points: int) -> bool:
+    """Whether the series of a cell of ``atoms`` atoms on ``points`` grid points is summed on the host
+    (:func:`setup_series_setting`)."""
+
+    return setup_series_setting() == "auto" and float(atoms) * float(points) <= SERIES_HOST_WORK
 
 
 _KERNEL = r"""
@@ -182,8 +217,63 @@ def _diagonal_cell(grid, lattice_vectors) -> bool:
     )
 
 
+def _series_weight(cp, m0, m1, m2, metric, eta: float, cutoff: float):
+    """The Gaussian weight ``exp(-G^2 / 4 eta^2) / G^2`` of every frequency within the cutoff (0 at ``G = 0`` and
+    beyond it), from the frequencies ``m0``, ``m1``, ``m2`` (int64, broadcast along their axes) and the metric."""
+
+    g_squared = (
+        metric[0, 0] * m0**2 + metric[1, 1] * m1**2 + metric[2, 2] * m2**2
+        + 2.0 * (metric[0, 1] * m0 * m1 + metric[0, 2] * m0 * m2 + metric[1, 2] * m1 * m2)
+    ).astype(cp.float64)
+    zero = g_squared == 0.0
+    weight = cp.exp(-g_squared / (4.0 * eta**2)) / cp.where(zero, 1.0, g_squared)
+    weight[zero] = 0.0
+    weight[g_squared > cutoff**2] = 0.0
+    del g_squared, zero
+    return weight
+
+
+def _series_structure(cp, fractional, device_charges, device_frequencies, shape):
+    """The structure factor ``sum_a q_a exp(-2 pi i f_a . m)`` on the frequencies of ``shape``: the blocked product of
+    the axis phases (``fractional``: ``(atoms, 3)`` fractional positions, ``device_frequencies``: float64 per axis)."""
+
+    structure = cp.zeros(shape, dtype=cp.complex128)
+    block = max(1, _STRUCTURE_FACTOR_ELEMENTS // (shape[1] * shape[2]))
+    count = int(fractional.shape[0])
+    for start in range(0, count, block):
+        stop = min(start + block, count)
+        phases = [
+            cp.exp(-2.0j * np.pi * cp.outer(fractional[start:stop, axis], device_frequencies[axis]))
+            for axis in range(3)
+        ]
+        yz = (phases[1][:, :, None] * phases[2][:, None, :]).reshape(stop - start, -1)
+        structure += ((device_charges[start:stop, None] * phases[0]).T @ yz).reshape(shape)
+        del phases, yz
+    return structure
+
+
+def _series_spectrum(cp, weight, structure, volume: float, shifts, n, m0, m1, m2, frequencies):
+    """The series ``sum_G c_G exp(iG.r)`` on the grid points (one inverse FFT) from the weight and the structure
+    factor of the frequencies, with the phases of the grid's shift."""
+
+    coefficients = (-8.0 * np.pi / volume) * weight * structure
+    del structure, weight
+    if np.any(shifts != 0.0):
+        coefficients *= cp.exp(
+            2.0j * np.pi * (m0 * shifts[0] / n[0] + m1 * shifts[1] / n[1] + m2 * shifts[2] / n[2])
+        )
+    spectrum = cp.zeros(tuple(int(v) for v in n), dtype=cp.complex128)
+    index = [cp.asarray(np.mod(frequencies[axis], n[axis])) for axis in range(3)]
+    spectrum[cp.ix_(index[0], index[1], index[2])] = coefficients
+    del coefficients
+    series = (cp.fft.ifftn(spectrum) * spectrum.size).real.reshape(-1)
+    del spectrum
+    return cp.ascontiguousarray(series)
+
+
 def _structure_factor_series_device(cp, grid, positions, charges, eta, tolerance, lattice_vectors):
-    """:func:`.periodic_setup._structure_factor_series` on the device (the same blocks of the same product)."""
+    """:func:`.periodic_setup._structure_factor_series` on the device (the same blocks of the same product), in the
+    stages :func:`_series_weight`, :func:`_series_structure` and :func:`_series_spectrum`."""
 
     from . import periodic_setup as _setup
 
@@ -198,45 +288,296 @@ def _structure_factor_series_device(cp, grid, positions, charges, eta, tolerance
         cp.asarray(frequencies[1])[None, :, None],
         cp.asarray(frequencies[2])[None, None, :],
     )
-    g_squared = (
-        metric[0, 0] * m0**2 + metric[1, 1] * m1**2 + metric[2, 2] * m2**2
-        + 2.0 * (metric[0, 1] * m0 * m1 + metric[0, 2] * m0 * m2 + metric[1, 2] * m1 * m2)
-    ).astype(cp.float64)
-    zero = g_squared == 0.0
-    weight = cp.exp(-g_squared / (4.0 * eta**2)) / cp.where(zero, 1.0, g_squared)
-    weight[zero] = 0.0
-    weight[g_squared > cutoff**2] = 0.0
-    del g_squared, zero
-
+    weight = _series_weight(cp, m0, m1, m2, metric, eta, cutoff)
     shape = tuple(int(m) for m in 2 * half + 1)
-    structure = cp.zeros(shape, dtype=cp.complex128)
-    block = max(1, _STRUCTURE_FACTOR_ELEMENTS // (shape[1] * shape[2]))
     fractional = cp.asarray(positions @ inverse)
     device_charges = cp.asarray(charges)
     device_frequencies = [cp.asarray(axis, dtype=cp.float64) for axis in frequencies]
-    for start in range(0, len(positions), block):
-        stop = min(start + block, len(positions))
-        phases = [
-            cp.exp(-2.0j * np.pi * cp.outer(fractional[start:stop, axis], device_frequencies[axis]))
-            for axis in range(3)
-        ]
-        yz = (phases[1][:, :, None] * phases[2][:, None, :]).reshape(stop - start, -1)
-        structure += ((device_charges[start:stop, None] * phases[0]).T @ yz).reshape(shape)
-        del phases, yz
-    coefficients = (-8.0 * np.pi / volume) * weight * structure
-    del structure, weight
+    structure = _series_structure(cp, fractional, device_charges, device_frequencies, shape)
     shifts = np.asarray(grid.shift, dtype=float)
-    if np.any(shifts != 0.0):
-        coefficients *= cp.exp(
-            2.0j * np.pi * (m0 * shifts[0] / n[0] + m1 * shifts[1] / n[1] + m2 * shifts[2] / n[2])
-        )
+    return _series_spectrum(cp, weight, structure, volume, shifts, n, m0, m1, m2, frequencies)
+
+
+KERNELS_SWITCH = "PARSEC_PERIODIC_SERIES_KERNELS"
+
+
+def series_kernels_setting() -> str:
+    """``PARSEC_PERIODIC_SERIES_KERNELS``: ``auto`` (the default) or ``off``; any other value is an error.
+
+    How the device sums the structure-factor series of the local ionic potential where it does
+    (:func:`setup_series_setting`: cells of more than :data:`SERIES_HOST_WORK` atoms times grid points, or every cell
+    under ``PARSEC_PERIODIC_SETUP_SERIES=device``).  ``auto``: with the kernels of one module of this file
+    (:func:`_series_module`: the weights, the axis phases with the charges, their products, the coefficients put on the
+    grid of the FFT and the real part), compiled at once, cuBLAS for the products of the blocks and cuFFT without a
+    scaling for the sum over the frequencies: one compilation instead of some thirty CuPy kernels compiled one after the
+    other on the thread of the preparation, which nothing ahead of it could take over (a first run of a cell above the
+    size: 3-4 s of its local ionic potential).  The same terms; the phases are ``sincospi`` of the products of the
+    fractional coordinates and the frequencies, and the series is the unscaled inverse transform, so the potential
+    agrees with ``off`` to round-off.  ``off``: the CuPy kernels (:func:`_structure_factor_series_device`), bit for bit
+    as before."""
+
+    value = os.environ.get(KERNELS_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{KERNELS_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+_SERIES_SOURCE = r"""
+// The structure-factor series of the local ionic potential of a cell (periodic_local_device._series_by_module).
+// Frequencies m in [-h, h] per axis, the box (s0, s1, s2) = 2 h + 1 in C order.
+
+extern "C" __global__
+void series_weight(const long long h0, const long long h1, const long long h2,
+                   const double g00, const double g11, const double g22,
+                   const double g01, const double g02, const double g12,
+                   const double four_eta_squared, const double cutoff_squared, double* weight)
+{
+    const long long s1 = 2 * h1 + 1, s2 = 2 * h2 + 1;
+    const long long total = (2 * h0 + 1) * s1 * s2;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)blockDim.x * gridDim.x) {
+        const long long a = i / (s1 * s2) - h0, b = (i / s2) % s1 - h1, c = i % s2 - h2;
+        const double g = g00 * (double)(a * a) + g11 * (double)(b * b) + g22 * (double)(c * c)
+            + 2.0 * (g01 * (double)(a * b) + g02 * (double)(a * c) + g12 * (double)(b * c));
+        weight[i] = (g == 0.0 || g > cutoff_squared) ? 0.0 : exp(-g / four_eta_squared) / g;
+    }
+}
+
+// The phases exp(-2 pi i f_a m) of the atoms start .. start + count of every axis: along the first axis times the
+// charge and transposed, left[j0 * count + a] (the left factor of the product of the block), along the others
+// p1[a * s1 + j1], p2[a * s2 + j2].
+extern "C" __global__
+void series_phases(const double* fractional, const double* charges, const long long start, const long long count,
+                   const long long h0, const long long h1, const long long h2,
+                   double2* left, double2* p1, double2* p2)
+{
+    const long long s0 = 2 * h0 + 1, s1 = 2 * h1 + 1, s2 = 2 * h2 + 1, row = s0 + s1 + s2;
+    const long long total = count * row;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)blockDim.x * gridDim.x) {
+        const long long a = i / row, j = i % row;
+        const double* f = fractional + 3 * (start + a);
+        double s, c;
+        if (j < s0) {
+            sincospi(-2.0 * (f[0] * (double)(j - h0)), &s, &c);
+            const double q = charges[start + a];
+            left[j * count + a] = make_double2(q * c, q * s);
+        } else if (j < s0 + s1) {
+            sincospi(-2.0 * (f[1] * (double)(j - s0 - h1)), &s, &c);
+            p1[a * s1 + (j - s0)] = make_double2(c, s);
+        } else {
+            sincospi(-2.0 * (f[2] * (double)(j - s0 - s1 - h2)), &s, &c);
+            p2[a * s2 + (j - s0 - s1)] = make_double2(c, s);
+        }
+    }
+}
+
+// yz[a, j1 s2 + j2] = p1[a, j1] p2[a, j2]
+extern "C" __global__
+void series_yz(const double2* p1, const double2* p2, const long long count, const long long s1, const long long s2,
+               double2* yz)
+{
+    const long long total = count * s1 * s2;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)blockDim.x * gridDim.x) {
+        const long long a = i / (s1 * s2), j1 = (i / s2) % s1, j2 = i % s2;
+        const double2 u = p1[a * s1 + j1], v = p2[a * s2 + j2];
+        yz[i] = make_double2(u.x * v.x - u.y * v.y, u.x * v.y + u.y * v.x);
+    }
+}
+
+extern "C" __global__
+void series_add(double2* total, const double2* part, const long long count)
+{
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)blockDim.x * gridDim.x) {
+        total[i] = make_double2(total[i].x + part[i].x, total[i].y + part[i].y);
+    }
+}
+
+// The coefficients scale w(G) S(G) (times the phase of the grid's shift) put at the frequencies m mod n of the FFT
+// grid; every other point of the spectrum stays as it is (zero).
+extern "C" __global__
+void series_spectrum(const double* weight, const double2* structure, const double scale,
+                     const long long h0, const long long h1, const long long h2,
+                     const long long n0, const long long n1, const long long n2,
+                     const int shifted, const double t0, const double t1, const double t2, double2* spectrum)
+{
+    const long long s1 = 2 * h1 + 1, s2 = 2 * h2 + 1;
+    const long long total = (2 * h0 + 1) * s1 * s2;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)blockDim.x * gridDim.x) {
+        const long long a = i / (s1 * s2) - h0, b = (i / s2) % s1 - h1, c = i % s2 - h2;
+        const double w = scale * weight[i];
+        double2 value = make_double2(w * structure[i].x, w * structure[i].y);
+        if (shifted) {
+            // exp(2 pi i m.s/n), t = s / n
+            double s, co;
+            sincospi(2.0 * ((double)a * t0 + (double)b * t1 + (double)c * t2), &s, &co);
+            value = make_double2(value.x * co - value.y * s, value.x * s + value.y * co);
+        }
+        const long long x = a < 0 ? a + n0 : a, y = b < 0 ? b + n1 : b, z = c < 0 ? c + n2 : c;
+        spectrum[(x * n1 + y) * n2 + z] = value;
+    }
+}
+
+extern "C" __global__
+void series_real(const double2* spectrum, const long long count, double* series)
+{
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += (long long)blockDim.x * gridDim.x) {
+        series[i] = spectrum[i].x;
+    }
+}
+"""
+
+_SERIES_NAMES = ("series_weight", "series_phases", "series_yz", "series_add", "series_spectrum", "series_real")
+_SERIES_MODULES: dict[int, dict] = {}
+_SERIES_BLOCKS = 4096
+
+
+def _series_module(cp) -> dict:
+    """The kernels of :data:`_SERIES_SOURCE` for the current device, compiled once per process (also ahead of a run,
+    :mod:`..backends.compile_ahead`)."""
+
+    device = int(cp.cuda.Device().id)
+    found = _SERIES_MODULES.get(device)
+    if found is None:
+        module = cp.RawModule(code=_SERIES_SOURCE, options=("--std=c++11",))
+        found = {name: module.get_function(name) for name in _SERIES_NAMES}
+        _SERIES_MODULES[device] = found
+    return found
+
+
+def _launch(kernel, count: int, arguments) -> None:
+    blocks = max(1, min(_SERIES_BLOCKS, (int(count) + _THREADS - 1) // _THREADS))
+    kernel((blocks,), (_THREADS,), arguments)
+
+
+def _series_by_module(cp, grid, positions, charges, eta, tolerance, lattice_vectors):
+    """:func:`_structure_factor_series_device` with the kernels of :func:`_series_module`
+    (``PARSEC_PERIODIC_SERIES_KERNELS=auto``): the same frequencies, weights, blocks of atoms and products."""
+
+    from . import periodic_setup as _setup
+
+    kernels = _series_module(cp)
+    n, lattice, inverse = _setup._cell_geometry(grid, lattice_vectors)
+    volume = abs(float(np.linalg.det(lattice)))
+    cutoff = 2.0 * eta * math.sqrt(-math.log(tolerance))
+    half = np.minimum(np.floor(cutoff * np.linalg.norm(lattice, axis=1) / (2.0 * np.pi)).astype(np.int64), (n - 1) // 2)
+    h0, h1, h2 = (int(value) for value in half)
+    s0, s1, s2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
+    box = s0 * s1 * s2
+    metric = (2.0 * np.pi) ** 2 * (inverse.T @ inverse)
+    weight = cp.empty(box, dtype=cp.float64)
+    _launch(kernels["series_weight"], box, (
+        np.int64(h0), np.int64(h1), np.int64(h2),
+        np.float64(metric[0, 0]), np.float64(metric[1, 1]), np.float64(metric[2, 2]),
+        np.float64(metric[0, 1]), np.float64(metric[0, 2]), np.float64(metric[1, 2]),
+        np.float64(4.0 * eta**2), np.float64(cutoff**2), weight,
+    ))
+    count = int(positions.shape[0])
+    fractional = cp.asarray(np.ascontiguousarray(positions @ inverse, dtype=np.float64))
+    device_charges = cp.asarray(np.ascontiguousarray(charges, dtype=np.float64))
+    block = max(1, _STRUCTURE_FACTOR_ELEMENTS // (s1 * s2))
+    structure = None
+    for start in range(0, count, block):
+        stop = min(start + block, count)
+        rows = stop - start
+        left = cp.empty((s0, rows), dtype=cp.complex128)
+        p1 = cp.empty((rows, s1), dtype=cp.complex128)
+        p2 = cp.empty((rows, s2), dtype=cp.complex128)
+        _launch(kernels["series_phases"], rows * (s0 + s1 + s2), (
+            fractional, device_charges, np.int64(start), np.int64(rows), np.int64(h0), np.int64(h1), np.int64(h2),
+            left, p1, p2,
+        ))
+        yz = cp.empty((rows, s1 * s2), dtype=cp.complex128)
+        _launch(kernels["series_yz"], rows * s1 * s2, (p1, p2, np.int64(rows), np.int64(s1), np.int64(s2), yz))
+        del p1, p2
+        part = cp.matmul(left, yz)
+        del left, yz
+        if structure is None:
+            structure = part
+        else:
+            _launch(kernels["series_add"], box, (structure, part, np.int64(box)))
+            del part
+    shifts = np.asarray(grid.shift, dtype=float)
+    points = int(np.prod(n))
     spectrum = cp.zeros(tuple(int(v) for v in n), dtype=cp.complex128)
-    index = [cp.asarray(np.mod(frequencies[axis], n[axis])) for axis in range(3)]
-    spectrum[cp.ix_(index[0], index[1], index[2])] = coefficients
-    del coefficients
-    series = (cp.fft.ifftn(spectrum) * spectrum.size).real.reshape(-1)
+    _launch(kernels["series_spectrum"], box, (
+        weight, structure, np.float64(-8.0 * np.pi / volume),
+        np.int64(h0), np.int64(h1), np.int64(h2), np.int64(n[0]), np.int64(n[1]), np.int64(n[2]),
+        np.int32(1 if np.any(shifts != 0.0) else 0),
+        np.float64(shifts[0] / n[0]), np.float64(shifts[1] / n[1]), np.float64(shifts[2] / n[2]), spectrum,
+    ))
+    del weight, structure
+    # the plain sum over G: the inverse transform without its division by the number of points
+    transformed = cp.ascontiguousarray(cp.fft.ifftn(spectrum, norm="forward"))
     del spectrum
-    return cp.ascontiguousarray(series)
+    series = cp.empty(points, dtype=cp.float64)
+    _launch(kernels["series_real"], points, (transformed, np.int64(points), series))
+    del transformed
+    return series
+
+
+#: The parts of :func:`warm_kernels`, one task of the compilations ahead each, so that they compile side by side.
+WARM_PARTS = ("weight", "structure", "spectrum", "short_range")
+#: The part of :func:`warm_kernels` that compiles the module of the series (``PARSEC_PERIODIC_SERIES_KERNELS=auto``).
+MODULE_PART = "series_module"
+
+
+def warm_kernels(cp, part: str) -> None:
+    """Run one stage of :func:`_structure_factor_series_device` once on a small cell (``weight``, ``structure``,
+    ``spectrum``), or compile the short-range kernel (``short_range``) or the module of the series
+    (:data:`MODULE_PART`, :func:`_series_module`), so that CuPy compiles their kernels before a
+    first preparation asks for them (``PARSEC_CUPY_COMPILE_AHEAD``, :mod:`..backends.compile_ahead`).
+
+    CuPy compiles its elementwise, indexing and reduction kernels where they are first launched: with an empty kernel
+    cache the series compiled some thirty of them on the thread of the preparation, one after the other (3.3 to 4.9 s
+    of the local ionic potential of bcc Fe2 on an A100, 0.15 s with the kernels in the cache).  The preparation asks
+    for them a fraction of a second after the input is read, so one thread that ran the series ahead compiled each
+    only just before the preparation took it; the four parts compile on four threads side by side.  The small cell has
+    the dtypes, layouts and numbers of axes of a calculation (every axis of more than one frequency, several atoms, a
+    shifted grid, whose phases take kernels of their own), so CuPy compiles the same sources; each part runs on a
+    stream of its own that does not wait for the default stream, and its numbers are thrown away.
+    """
+
+    if part == MODULE_PART:
+        _series_module(cp)
+        return
+    if part not in WARM_PARTS:
+        raise ValueError(f"unknown part {part!r} of the local ionic potential")
+    if part == "short_range":
+        _kernel(cp)
+        return
+    frequencies = [np.arange(-m, m + 1, dtype=np.int64) for m in (2, 3, 4)]
+    shape = tuple(int(axis.size) for axis in frequencies)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        m0, m1, m2 = (
+            cp.asarray(frequencies[0])[:, None, None],
+            cp.asarray(frequencies[1])[None, :, None],
+            cp.asarray(frequencies[2])[None, None, :],
+        )
+        if part == "weight":
+            # the masked assignments scan their mask in as many passes as its blocks of 512 need: a small set of
+            # frequencies and one of more than 512^2 take the kernels of every pass up to the sets of 512^3
+            metric = (2.0 * np.pi) ** 2 * np.diag([1.0 / 36.0, 1.0 / 49.0, 1.0 / 64.0])
+            found = _series_weight(cp, m0, m1, m2, metric, 1.0, 8.0)
+            large = [cp.asarray(np.arange(-m, m + 1, dtype=np.int64)) for m in (32, 33, 34)]
+            found = _series_weight(cp, large[0][:, None, None], large[1][None, :, None], large[2][None, None, :],
+                                   metric, 1.0, 8.0)
+        elif part == "structure":
+            fractional = cp.asarray(np.array([[0.05, 0.06, 0.07], [0.52, 0.39, 0.53], [0.83, 0.87, 0.16]]))
+            device_frequencies = [cp.asarray(axis, dtype=cp.float64) for axis in frequencies]
+            found = _series_structure(cp, fractional, cp.asarray(np.array([4.0, 4.0, 6.0])), device_frequencies, shape)
+        else:
+            weight = cp.asarray(np.full(shape, 0.5))
+            structure = cp.asarray(np.full(shape, 1.0 + 0.5j))
+            found = _series_spectrum(cp, weight, structure, 336.0, np.array([0.5, 0.5, 0.5]),
+                                     np.array([9, 10, 11], dtype=np.int64), m0, m1, m2, frequencies)
+        del found
+        stream.synchronize()
 
 
 def _image_entries(positions, kinds, reaches, axes, sides):
@@ -279,6 +620,8 @@ def device_fft_local_ionic_potential(grid, atoms, potentials, specifications, la
 
     if setup_device_setting() == "off" or uses_fortran_routines(grid) or not _setup._is_full_periodic(grid):
         return None
+    setup_series_setting()  # (an unknown value stops the preparation here)
+    series_kernels_setting()  # (PARSEC_PERIODIC_SERIES_KERNELS too)
     if not atoms or not _diagonal_cell(grid, lattice_vectors):
         return None
     cp = _cupy()
@@ -311,7 +654,7 @@ def device_fft_local_ionic_potential(grid, atoms, potentials, specifications, la
             _ionic.warn_spline_without_coulomb_tail(potential, local_l, reach)
         spline = potential.local_potential_spline(local_l, padding)
         radii = np.asarray(potential.radii, dtype=np.float64)
-        channel = np.asarray(potential.channel_potentials[local_l], dtype=np.float64)
+        channel = np.asarray(potential.local_channel_potential(local_l), dtype=np.float64)
         positive = int(spline.knots.size - radii.size)
         if not np.array_equal(spline.knots[positive:], radii) or spline.knots[positive - 1] != 0.0:
             return None
@@ -328,7 +671,8 @@ def device_fft_local_ionic_potential(grid, atoms, potentials, specifications, la
         parameters.append([
             float(reach),
             2.0 * float(potential.ionic_charge),
-            float(potential.interpolation_cutoff),
+            # -2 Z/r from rs(ns-1), the spline from its own cutoff (PARSEC_SPLINE_COULOMB_TAIL)
+            float(potential.local_spline_cutoff(local_l) if uses_spline else potential.interpolation_cutoff),
             1.0 if uses_spline else 0.0,
             float(potential.radial_parameter_a),
             float(potential.radial_parameter_b),
@@ -355,7 +699,15 @@ def device_fft_local_ionic_potential(grid, atoms, potentials, specifications, la
         return None
 
     with cp.cuda.Device(device_id(cp)):
-        field = _structure_factor_series_device(cp, grid, positions, charges, fast_eta, tolerance, lattice_vectors)
+        if series_on_host(len(positions), int(np.prod(n))):
+            # PARSEC_PERIODIC_SETUP_SERIES=auto: the series of a small cell on the host, its sum to round-off
+            field = cp.asarray(np.ascontiguousarray(
+                _setup._structure_factor_series(grid, positions, charges, fast_eta, tolerance, lattice_vectors)
+            ))
+        else:
+            # PARSEC_PERIODIC_SERIES_KERNELS=auto: the kernels of one module; off: the CuPy kernels, as before
+            series = _series_by_module if series_kernels_setting() == "auto" else _structure_factor_series_device
+            field = series(cp, grid, positions, charges, fast_eta, tolerance, lattice_vectors)
         sorted_centres = centres[order]
         points = int(np.prod(n))
         _kernel(cp)(
@@ -389,4 +741,17 @@ def device_fft_local_ionic_potential(grid, atoms, potentials, specifications, la
     return np.asarray(result, dtype=np.float64)
 
 
-__all__ = ["SWITCH", "device_fft_local_ionic_potential", "setup_device_setting"]
+__all__ = [
+    "KERNELS_SWITCH",
+    "MODULE_PART",
+    "SERIES_HOST_WORK",
+    "SERIES_SWITCH",
+    "SWITCH",
+    "WARM_PARTS",
+    "device_fft_local_ionic_potential",
+    "series_kernels_setting",
+    "series_on_host",
+    "setup_device_setting",
+    "setup_series_setting",
+    "warm_kernels",
+]

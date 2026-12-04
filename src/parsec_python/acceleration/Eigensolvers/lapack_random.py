@@ -62,6 +62,34 @@ extern "C" __global__ void lapack_uniform_minus_1_1(
 """
 
 
+DEVICE_RANDOM_SWITCH = "PARSEC_CUPY_DEVICE_RANDOM"
+#: Since 2026-11-29 the default: the stream is drawn on the GPU of the basis (the same values, see below).
+DEVICE_RANDOM_DEFAULT = "1"
+
+
+def device_random_requested() -> bool:
+    """``PARSEC_CUPY_DEVICE_RANDOM``: whether a random trial basis of a CHEBFF first solve on a GPU is drawn there.
+
+    ``1`` (``on``, ``true``; the default since 2026-11-29): :meth:`LapackRandom.device_uniform_minus_1_1` writes
+    PARSEC's DLARNV stream into the basis on its GPU, the same values in the same order and the same final seed as
+    the host draw (exact modular skip-ahead, exact conversions), as the launch settings of
+    ``scripts/run_multi_gpu_scf.sh`` have it.  ``0`` (``off``, ``false``): the host draws the stream and uploads it,
+    as before.  The values are the same either way; the host draw costs about a filter cycle where a random start
+    remains (a spin-polarized run, an
+    open shell, a basis below ``PARSEC_ATOMIC_START_MIN_SIZE``, ``PARSEC_ATOMIC_START=off``).  Another value is an
+    error.  The MPI runner's floor of the device pool keeps reading the variable as the launch settings name it
+    (``experimental/mpi_scf.runner_pool_floor_applies``)."""
+
+    import os
+
+    value = os.environ.get(DEVICE_RANDOM_SWITCH, DEVICE_RANDOM_DEFAULT).strip().lower() or DEVICE_RANDOM_DEFAULT
+    if value in {"1", "on", "true"}:
+        return True
+    if value in {"0", "off", "false"}:
+        return False
+    raise ValueError(f"{DEVICE_RANDOM_SWITCH} must be 1 (on) or 0 (off), not {value!r}")
+
+
 def _seed_to_integer(seed: tuple[int, int, int, int]) -> int:
     state = 0
     for digit in seed:

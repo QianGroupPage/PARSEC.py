@@ -307,6 +307,12 @@ def cg_stopping_threshold(
     return settings.relative_tolerance * float(initial_norm) + settings.absolute_tolerance
 
 
+#: The updated residual below which, as a multiple of the tolerance, the solver keeps its best iterate.
+_BEST_ITERATE_WINDOW = 1.0e3
+#: The multiple of ``eps ||A||_inf ||x||`` within which the true residual of that iterate counts as converged.
+_ROUND_OFF_FLOOR_FACTOR = 8.0
+
+
 def _conjugate_gradient(
     operator: sp.spmatrix,
     rhs: np.ndarray,
@@ -322,7 +328,11 @@ def _conjugate_gradient(
     ``||r_k||_2 <= relative_tolerance*||r_0||_2 + absolute_tolerance``
 
     (``||b||_2`` in place of ``||r_0||_2`` with ``settings.cg_criterion`` 2,
-    :func:`cg_stopping_threshold`).
+    :func:`cg_stopping_threshold`).  A solve that ends without reaching it (a
+    breakdown or the budget) returns its best iterate near the tolerance where
+    that is better, and counts as converged where its true residual lies
+    within ``8 eps ||A||_inf ||x||`` (a tolerance below the round-off floor);
+    every solve that reaches the tolerance is unchanged.
 
     The return tuple is ``(solution, converged, iterations, matvecs,
     final_residual_norm, initial_residual_norm)``.
@@ -346,6 +356,10 @@ def _conjugate_gradient(
     residual_squared = float(residual @ residual)
     iterations = 0
     converged = False
+    # The best iterate near the tolerance (by its updated residual), kept for a solve that ends without reaching it
+    # (below).
+    best = None
+    best_norm = np.inf
     while matrix_vector_products < settings.max_iterations:
         operator_direction = operator @ direction
         matrix_vector_products += 1
@@ -368,6 +382,9 @@ def _conjugate_gradient(
         if residual_norm <= tolerance:
             converged = True
             break
+        if residual_norm < best_norm and residual_norm < _BEST_ITERATE_WINDOW * tolerance:
+            best_norm = residual_norm
+            best = solution.copy()
         new_residual_squared = float(residual @ residual)
 
         # beta_k = (r_(k+1).r_(k+1))/(r_k.r_k), followed by construction of
@@ -380,6 +397,21 @@ def _conjugate_gradient(
     # which can accumulate floating-point drift in a long CG solve.
     residual_norm = float(np.linalg.norm(rhs - operator @ solution))
     matrix_vector_products += 1
+    if not converged and best is not None:
+        # A solve that ended without reaching the tolerance (a breakdown, or the budget) where the tolerance lies
+        # below the attainable accuracy of floating point: a warm start whose residual is already near it (the
+        # periodic Laplacian of a cell at an SCF criterion of 1e-10 Ry: a target of 1e-7 ||r_0|| + 1e-13 against a
+        # floor of 2.8e-12, after which the iterates drifted to a residual of 1.5e-4).  The best iterate counts as
+        # converged where its true residual is within a few eps ||A||_inf ||x|| (the round-off of one product);
+        # every solve that reached the tolerance is as before.
+        best_residual = float(np.linalg.norm(rhs - operator @ best))
+        matrix_vector_products += 1
+        operator_norm = float(abs(operator).sum(axis=1).max()) if operator.shape[0] else 0.0
+        floor = _ROUND_OFF_FLOOR_FACTOR * np.finfo(np.float64).eps * operator_norm * float(np.linalg.norm(best))
+        if best_residual <= max(tolerance, floor):
+            solution, residual_norm, converged = best, best_residual, True
+        elif best_residual < residual_norm:
+            solution, residual_norm = best, best_residual
     return (
         solution,
         converged,

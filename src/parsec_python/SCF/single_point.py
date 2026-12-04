@@ -65,22 +65,29 @@ from ..Hartree import (
     solve_hartree,
     valence_point_charges,
 )
+from ..Hartree.variational import electrostatic_hartree, tail_charges, variational_hartree_for
 from ..Laplacian import build_negative_laplacian
 from ..Mixer import make_mixer, potential_residual_metrics, preconditioned_mixer
+from ..Mixer.ldos_preconditioner import refresh_ldos
+from ..Mixer.schemes import mixer_note
+from .state_extension import MultipletCloser, working_levels
 from ..Occupations import (
     check_fixed_occupations,
     check_spin_fixed_occupations,
     density_from_orbitals,
     fermi_occupations,
     fixed_occupations,
+    weighted_fixed_occupations,
 )
 from ..Pseudopotential import ParsecPseudopotential
+from ..Pseudopotential.local_filter import apply_local_filters
 from ..V_ion import (
     NonlocalProjectorOperator,
     build_local_ionic_potential,
     build_nonlocal_projectors,
     center_cluster_geometry,
     check_core_density,
+    filtered_cores,
     cluster_centering_shift,
     ion_ion_energy,
     ionic_charge,
@@ -100,6 +107,9 @@ from ..models import (
     SinglePointInput,
     SinglePointResult,
 )
+from ..Eigensolvers.filter_plan import plan_level
+from .filter_degree import LaterFilterDegree
+from ..V_xc.nuclear_gradient import with_correction
 from ..V_xc import (
     NoncollinearXCResult,
     SpinPolarizedXCResult,
@@ -156,6 +166,11 @@ class PreparedSinglePointSystem:
     its potential is part of ``ionic_potential``, and the point charges then
     enter the ion-ion energy only (``parsec.F90:1022-1028``); ``None``
     without FDET.
+
+    ``hartree_variational`` (:class:`parsec_python.Hartree.variational.VariationalHartree`)
+    makes the potential of :meth:`solve_hartree` the derivative of the
+    Hartree energy, where ``PARSEC_HARTREE_VARIATIONAL`` asks for it; ``None``
+    keeps the potential of the Poisson solve.
     """
 
     input: SinglePointInput
@@ -179,6 +194,16 @@ class PreparedSinglePointSystem:
     density_symmetry: GridPointGroup | None = None
     hubbard: HubbardProjectors | None = None
     embedding: object | None = None
+    hartree_variational: object | None = None
+    # the frame of the XC of a non-collinear run (V_xc.noncollinear.system_frame): decided once from the input when
+    # the system is built, carried by every copy (``replace``) and so by the moved structures
+    noncollinear_frame: object | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.noncollinear_frame is None and getattr(getattr(self.input, "scf", None), "noncollinear", False):
+            from ..V_xc.noncollinear import problem_frame
+
+            object.__setattr__(self, "noncollinear_frame", problem_frame(self.input))
 
     @property
     def hartree_boundary_tail_maximum(self) -> float | None:
@@ -269,7 +294,7 @@ class PreparedSinglePointSystem:
                 "the Hartree boundary of this system includes the atomic "
                 "tail, which was not built with it"
             )
-        return solve_hartree(
+        result = solve_hartree(
             density,
             self.grid,
             self.negative_laplacian,
@@ -278,7 +303,11 @@ class PreparedSinglePointSystem:
             raise_on_nonconvergence=raise_on_nonconvergence,
             boundary_tail=self.hartree_boundary_tail,
         )
+        if self.hartree_variational is None:
+            return result
+        return self.hartree_variational.potential(density, result, tail_charges(self), self.atoms)
 
+    @with_correction
     def evaluate_xc(
         self, density: np.ndarray, tau: np.ndarray | None = None, density_gradient: np.ndarray | None = None
     ) -> XCResult:
@@ -323,6 +352,7 @@ class PreparedSinglePointSystem:
             ionization_energy_difference=self.input.scf.ionization_energy_difference,
         )
 
+    @with_correction
     def evaluate_xc_spin_polarized(
         self, density_up: np.ndarray, density_down: np.ndarray
     ) -> SpinPolarizedXCResult:
@@ -382,9 +412,21 @@ class PreparedSinglePointSystem:
     def evaluate_xc_noncollinear(
         self, density: np.ndarray, magnetization: np.ndarray
     ) -> NoncollinearXCResult:
-        """Non-collinear XC (``V_avg`` and ``B_xc``) from ``n`` and ``m(r)``."""
+        """Non-collinear XC (``V_avg`` and ``B_xc``) from ``n`` and ``m(r)``; a gradient functional in the frame of
+        ``PARSEC_NONCOLLINEAR_GGA_FRAME`` (:mod:`parsec_python.V_xc.noncollinear`)."""
 
-        return noncollinear_xc(density, magnetization, self.evaluate_xc_spin_polarized)
+        from ..V_xc.noncollinear import system_frame
+
+        return system_frame(self).evaluate(
+            density,
+            magnetization,
+            self.evaluate_xc_spin_polarized,
+            self.core_density,
+            self.grid.volume_element,
+            system=self,
+        )
+
+    @with_correction
     def evaluate_spin_xc(
         self,
         density_up: np.ndarray,
@@ -482,6 +524,9 @@ class SCFWarmStart:
     structure before (one :class:`parsec_python.SCF.hybrid.OrbitalSet` per
     spin channel set): the first exchange operator of the Fock loop is built
     from them instead of a semilocal start.  ``None`` otherwise.
+    ``exchange_stability_ratio`` is the decay ratio with which the stability
+    test of a spin-symmetric state found that structure's state stable
+    (:mod:`parsec_python.SCF.fock_stability`), ``None`` where it did not.
 
     ``mixer`` is a mixer whose history this loop continues instead of a fresh
     one (the inner loops of a hybrid's Fock loop,
@@ -503,6 +548,7 @@ class SCFWarmStart:
     hxc_reference: np.ndarray | None = None
     first_iteration_degree: int | None = None
     exchange_orbitals: tuple | None = None
+    exchange_stability_ratio: float | None = None
     mixer: object | None = None
     relative_criterion: float | None = None
     level_tolerance: float | None = None
@@ -510,6 +556,10 @@ class SCFWarmStart:
     kinetic_potential: object | None = None
     # ... and in the orbital form of the density gradient the mixed W of each channel (the loop's layout).
     gradient_flux: object | None = None
+    # LDA+U of a collinear spin loop: the occupation matrices (2, atoms, 5, 5) whose potential matrices the first
+    # iteration takes (the continuation of a stability test, acceleration/SCF/sector_stability.py); None: the first
+    # iteration without the term, as PARSEC 1.5 (calcden.f90z forms it from the orbitals of the iteration before).
+    hubbard_occupations: object | None = None
 
 
 #: Eigensolver passes of a level refinement (``SCFWarmStart.level_tolerance``) at most.
@@ -792,7 +842,9 @@ def warm_start_for_moved_atoms(
         from .hybrid import exchange_start_orbitals
 
         warm_start = replace(
-            warm_start, exchange_orbitals=exchange_start_orbitals(previous_result)
+            warm_start,
+            exchange_orbitals=exchange_start_orbitals(previous_result, previous_system),
+            exchange_stability_ratio=getattr(getattr(previous_result, "exact_exchange", None), "spin_stability_ratio", None),
         )
     if getattr(system, "embedding", None) is not None:
         # FDET of PARSEC 1.5: translation by whole grid steps, or the tip sphere
@@ -940,6 +992,15 @@ def _tip_sphere_frame(problem: SinglePointInput, atoms, point_charges):
 
     moved_atoms, moved_charges, offset, spot_charges = place_tip(atoms, point_charges, problem.grid.spacing)
     return moved_atoms, moved_charges, (offset, spot_charges)
+
+
+def _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, specifications):
+    """The local ionic potential of a cluster with the tail of every UPF table beyond its split out to 10 bohr
+    (:func:`parsec_python.V_ion.upf_tail.real_space_tail_potential`; the same array without one)."""
+
+    from ..V_ion.upf_tail import add_real_space_tail
+
+    return add_real_space_tail(ionic_potential, grid, atoms, pseudopotentials, specifications)
 
 
 def _with_external_fields(ionic_potential, grid, point_charges, embedding):
@@ -1098,7 +1159,11 @@ def _require_core_radius_support(
     distances up to it.  A builder that takes the next radial sample instead,
     the rule of a ``MARTINS_NEW`` file, adds grid points and reports nothing:
     for a radius inside the projector the total energy of a five-atom
-    cluster moved by 2e-2 Ry.  Such an operator is refused here.
+    cluster moved by 2e-2 Ry.  Such an operator is refused here.  With
+    ``Double_Grid_Order`` ``N > 1`` a coarse point carries the projector when
+    one of its fine points (up to ``(N-1)/N h`` along each axis) lies within
+    the radius (``nonloc.F90``, :func:`parsec_python.V_ion.double_grid.
+    double_grid_support`): the distance checked is that of its nearest fine point.
     """
 
     limited = {
@@ -1108,6 +1173,12 @@ def _require_core_radius_support(
     }
     if not limited:
         return
+    order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
+    displacements = None
+    if order > 1:
+        from ..V_ion.double_grid import double_grid_points
+
+        displacements, _ = double_grid_points(order, float(grid.spacing))
     matrix = operator.projectors
     for column, (atom_index, _, _) in enumerate(operator.labels):
         radius = limited.get(atom_index)
@@ -1116,10 +1187,14 @@ def _require_core_radius_support(
         rows = matrix.indices[matrix.indptr[column] : matrix.indptr[column + 1]]
         if rows.size == 0:
             continue
-        distance = np.linalg.norm(
-            grid.coordinates[rows] - np.asarray(atoms[atom_index].position),
-            axis=1,
-        )
+        relative = grid.coordinates[rows] - np.asarray(atoms[atom_index].position)
+        if displacements is None:
+            distance = np.linalg.norm(relative, axis=1)
+        else:
+            # the nearest fine point of each coarse point (double_grid_support)
+            distance = np.min(
+                np.linalg.norm(relative[:, None, :] + displacements[None, :, :], axis=2), axis=1
+            )
         if float(np.max(distance)) > radius * (1.0 + 1.0e-12):
             raise RuntimeError(
                 f"the projector builder placed {atoms[atom_index].symbol} "
@@ -1165,6 +1240,10 @@ def prepare_single_point(
     then refuses to run.
     """
     preparation_start = time.perf_counter()
+    from .meta_gga import check_meta_gga_switches
+
+    # PARSEC_META_GGA_VTAU_FLOOR, PARSEC_META_GGA_TAU_REGULARIZATION: an unknown value is refused here
+    check_meta_gga_switches()
     # 1. Geometry, pseudopotentials, and electron count.
     atoms = (
         center_cluster_geometry(problem.atoms)
@@ -1223,6 +1302,9 @@ def prepare_single_point(
     )
     grid_seconds = time.perf_counter() - stage_start
     _require_atoms_inside_domain(problem.grid, atoms)
+    # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
+    # this grid (Pseudopotential/local_filter.py)
+    pseudopotentials = apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
     # FDET: the frozen sample field on this grid (potfield.F90, tipsphere_field), None without.
     embedding = _embedding_field(problem, grid, atoms, pseudopotentials, tip)
 
@@ -1251,6 +1333,7 @@ def prepare_single_point(
             grid, atoms, pseudopotentials, problem.pseudopotentials
         )
     )
+    ionic_potential = _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     ionic_potential = _with_external_fields(ionic_potential, grid, point_charges, embedding)
     local_ionic_seconds = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
@@ -1317,6 +1400,10 @@ def prepare_single_point(
     density_symmetry = (
         density_point_group(grid, atoms) if problem.scf.symmetrize_density else None
     )
+    # PARSEC_HARTREE_VARIATIONAL: the potential of the Hartree energy (None: that of the Poisson solve).
+    hartree_variational = variational_hartree_for(
+        problem, grid, negative_laplacian, pseudopotentials=pseudopotentials
+    )
     preparation_timings = PreparationTimings(
         pseudopotential_loading_seconds=pseudopotential_loading_seconds,
         grid_seconds=grid_seconds,
@@ -1342,6 +1429,7 @@ def prepare_single_point(
         density_symmetry=density_symmetry,
         hubbard=hubbard,
         embedding=embedding,
+        hartree_variational=hartree_variational,
     )
 
 
@@ -1437,7 +1525,7 @@ def _density_and_energy_stages(
         core=True,
     )
     # corecd.f90: small negative values are set to zero, large ones stop.
-    core_density = check_core_density(core_density)
+    core_density = check_core_density(core_density, clip=not filtered_cores(pseudopotentials))
     core_density_seconds = time.perf_counter() - stage_start
 
     # 5. Geometry-only ion--ion contribution to the total energy.
@@ -1525,6 +1613,9 @@ def complete_single_point(
     )
     ionic_potential = build_local(
         system.grid, system.atoms, system.pseudopotentials, problem.pseudopotentials
+    )
+    ionic_potential = _with_upf_tail(
+        ionic_potential, system.grid, system.atoms, system.pseudopotentials, problem.pseudopotentials
     )
     ionic_potential = _with_external_fields(
         ionic_potential, system.grid, system.point_charges, getattr(system, "embedding", None)
@@ -1692,6 +1783,7 @@ def update_geometry(
     # The point charges stay where they are (parsec.F90 calls ionpot and
     # forceion again after the move); so does a classical FDET field
     # (parsec.F90:2780-2806 reads the same pot.dat again).
+    ionic_potential = _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     ionic_potential = _with_external_fields(ionic_potential, grid, point_charges, embedding)
     local_ionic_seconds = time.perf_counter() - stage_start
 
@@ -1866,7 +1958,7 @@ def iteration_eigensolver_fields(counts, next_tolerance: float | None) -> dict:
 
 
 def solver_option_fields(
-    eigensolver_settings, tolerance: float, filter_degree: int | None = None
+    eigensolver_settings, tolerance: float, filter_degree: int | None = None, occupied_level: float | None = None
 ) -> tuple[dict, dict, dict]:
     """The options of the PARSEC 1.5 round for one SCF step's eigensolvers.
 
@@ -1882,6 +1974,9 @@ def solver_option_fields(
     ``Bounds_Method``/``Bounds_Iter``: ``max(filter_degree/2, Bounds_Iter)``
     Lanczos steps, ``filter_degree`` being the SUBSPACE degree of the step,
     as ``solver%polym`` in ``chebff.f90z``/``subspace.f90z`` of 1.5).
+    ``occupied_level`` (the highest occupied level of the step before) goes to
+    the SUBSPACE settings under ``PARSEC_FILTER_DEGREE_PLAN=rate`` only
+    (:func:`parsec_python.Eigensolvers.filter_plan.plan_level`).
     """
 
     chebff: dict = {}
@@ -1912,6 +2007,7 @@ def solver_option_fields(
         subspace["lower_bound_rule"] = lower_rule
     if getattr(eigensolver_settings, "scaled_subspace_filter", False):
         subspace["scaled_filter"] = True
+    subspace.update(plan_level(occupied_level))
     return chebff, chebdav, subspace
 
 
@@ -1921,19 +2017,23 @@ def eigval_settings_for(
     *,
     tolerance: float | None = None,
     neighbors: np.ndarray | None = None,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     """Assemble the eigensolver policy of one SCF iteration.
 
     ``filter_degree`` is the present later-SCF SUBSPACE degree, which the
     SCF loop lowers near convergence; ``tolerance`` replaces
     ``Diag_Tolerance`` for ``Dynamic_Diag_Tol``; ``neighbors`` serves
-    DIAGLA's preconditioner.  Everything else comes from the input.
+    DIAGLA's preconditioner; ``occupied_level`` is the highest occupied level
+    of the step before (:meth:`.filter_degree.LaterFilterDegree.note_levels`,
+    read under ``PARSEC_FILTER_DEGREE_PLAN=rate`` only).  Everything else
+    comes from the input.
     """
 
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree
+        eigensolver_settings, tolerance, filter_degree, occupied_level
     )
     return EigvalSettings(
         **iterative_solver_fields(eigensolver_settings, tolerance, neighbors),
@@ -2301,6 +2401,13 @@ def run_scf(
         raise ValueError(
             "Eigensolver: none is PARSEC's TEST mode: setup only, no SCF"
         )
+    # PARSEC_STATES_CLOSE_MULTIPLET: more states where States_Num cuts an occupied multiplet (full-grid loops).
+    closer = MultipletCloser.for_loop(
+        system,
+        adapter=scalar_field_adapter,
+        exchange=exchange_term is not None,
+        criterion=settings.convergence_criterion,
+    )
     # DIAGLA smooths its residuals over the six grid neighbours (fdo5scl).
     neighbors = preconditioner_neighbors(system, eigensolver_settings)
     # Dynamic_Diag_Tol: 0.1 for the first iteration of every SCF loop
@@ -2389,6 +2496,9 @@ def run_scf(
                     np.array(warm_start.hxc_reference, dtype=np.float64)
                 )
             )
+    if closer is not None:
+        # (a loop that continues one whose States_Num was raised keeps that count)
+        number_of_states = closer.carried(number_of_states, (eigval_state,))
     # Mixing_Preconditioner: kerker wraps the mixer (Mixer.preconditioner);
     # at its default "none" the mixer is the one built here.
     mixer = warm_start_mixer(
@@ -2405,6 +2515,7 @@ def run_scf(
     minimum_filter_degree = max(
         10, eigensolver_settings.filter_degree_delta + 1
     )
+    degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
     # PARSEC's ordinary condition is polym>10.  The delta+1 term is a Python
     # validity guard for unusual inputs, ensuring p-delta remains positive;
     # it is identical to the Fortran threshold for normal delta values 0--3.
@@ -2452,6 +2563,7 @@ def run_scf(
             filter_degree if first_degree is None else max(filter_degree, int(first_degree)),
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
+            occupied_level=degree_schedule.occupied_level,
         )
         # This is the Hamiltonian assembly/handoff point.  The lightweight
         # object combines the current mixed V_in with the static kinetic and
@@ -2577,9 +2689,6 @@ def run_scf(
         # return one partner of some degenerate levels: each state counts for its weight's worth of states,
         # in the Fermi level and in everything the occupations weigh (density, band energy, forces).
         state_weights = getattr(eigensolution, "state_weights", None)
-        if state_weights is not None and settings.fixed_occupations is not None:
-            raise ValueError("occupations from occup.in name every state: they need the orbitals of the full grid "
-                             "or of the abelian group (PARSEC_ORBITAL_GROUP=abelian)")
         occupation_result = (
             fermi_occupations(
                 eigenvalues,
@@ -2593,11 +2702,38 @@ def run_scf(
                 system.electron_count,
                 settings.fixed_occupations,
             )
+            if state_weights is None
+            # occup.in counts the partners of a weighted state, whose entries must be equal, as those of
+            # degenerate partners that several solved states hold (PARSEC_ORBITAL_GROUP_OCCUPATIONS;
+            # Occupations.UnequalPartnerOccupations otherwise).
+            else weighted_fixed_occupations(
+                eigenvalues,
+                state_weights,
+                system.electron_count,
+                settings.fixed_occupations,
+                partners=getattr(eigensolution, "state_partners", None),
+            )
         )
         occupations = occupation_result.occupations
         if state_weights is not None:
             occupations = occupations * np.asarray(state_weights, dtype=np.float64)
         fermi_level = occupation_result.fermi_level
+        state_count_change = None
+        if closer is not None and state_weights is None and not refining:
+            # PARSEC_STATES_CLOSE_MULTIPLET (SCF/state_extension.py): a loop that stalls with its highest state
+            # occupied takes the levels of the eigensolver's buffer from the next iteration on.
+            state_count_change = closer.check(
+                iteration,
+                number_of_states,
+                (("", eigenvalues, occupations, working_levels(eigensolution)),),
+                [step.plain_residual if settings.use_plain_residual else step.weighted_residual for step in history],
+                fermi_level,
+            )
+            if state_count_change is not None:
+                number_of_states = state_count_change.states
+                reset = getattr(mixer, "reset", None)
+                if callable(reset):
+                    reset()
         density = build_orbital_density(
             wavefunctions, occupations, system.grid.volume_element
         )
@@ -2627,6 +2763,25 @@ def run_scf(
                     else symmetrize_density(tau, density_symmetry, system.grid.volume_element)
                 )
                 meta.symmetrize_gradient(0, density_symmetry)
+        if not refining:
+            # Mixing_Preconditioner: ldos (Mixer/ldos_preconditioner.py): the LDOS at the Fermi level, the
+            # density of the states with the LDOS weights in place of their occupations.
+            def ldos_fields(target):
+                ldos_weights = target.state_weights(eigenvalues, fermi_level, state_weights, multiply=True)
+                if ldos_weights is None:
+                    return [None]
+                field = build_orbital_density(wavefunctions, ldos_weights, system.grid.volume_element)
+                if density_symmetry is not None:
+                    # (Symmetrize_Charge_Density: the group average, as for the density)
+                    own = getattr(density_symmetry, "symmetrize_density", None)
+                    field, _ = (
+                        own(field, system.grid.volume_element)
+                        if callable(own)
+                        else symmetrize_density(field, density_symmetry, system.grid.volume_element)
+                    )
+                return [field]
+
+            refresh_ldos(mixer, ldos_fields)
         occupations_density_seconds = (
             time.perf_counter() - occupations_density_start
         )
@@ -2746,16 +2901,15 @@ def run_scf(
         )
         # PARSEC's approach-to-convergence test always uses weighted SRE even
         # when plain SRE is selected for the final stop.  The threshold is
-        # Convergence_Criterion_Approach, by default 100*vconv.
+        # Convergence_Criterion_Approach, by default 100*vconv (PARSEC_APPROACH_CRITERION).
         approach_residual = metrics.weighted
-        if (
-            iteration > settings.degree_decrease_after
-            and approach_residual < settings.approach_criterion
-            and filter_degree > minimum_filter_degree
-        ):
-            # Once reasonably close (100*vconv), save Hamiltonian applications
-            # by lowering only the later-SCF polynomial one degree per step.
-            filter_degree -= 1
+        # PARSEC_FILTER_DEGREE_STALL (SCF/filter_degree.py): the degree lowered near convergence, and the
+        # starting degree back where the loop stalls after that
+        filter_degree = degree_schedule.after_iteration(
+            iteration, approach_residual, settings.approach_criterion, settings.degree_decrease_after
+        )
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level the next filter's plan reads
+        degree_schedule.note_levels(eigenvalues, occupation_result.occupations)
         # The strict inequality is PARSEC's fixed-point stop rule.  Energy,
         # Hartree, and eigenpair residuals remain diagnostics only.
         if iteration == 1:
@@ -2794,6 +2948,8 @@ def run_scf(
         iteration_seconds = time.perf_counter() - iteration_start
         diagnostic = SCFIteration(
             iteration=iteration,
+            # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once); the class checks of the mixer
+            filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
             weighted_residual=metrics.weighted,
             plain_residual=metrics.plain,
             eigen_residual_max=eigen_residual_max,
@@ -2814,6 +2970,7 @@ def run_scf(
             total_seconds=iteration_seconds,
             density_symmetrization=symmetrization,
             **({"level_refinement": True} if refining else {}),
+            **({} if state_count_change is None else {"state_count_note": state_count_change.lines()}),
             **hubbard_iteration_record(hubbard_state),
             **iteration_eigensolver_fields(
                 (getattr(eigensolution, "iterative_counts", None),),
@@ -2884,7 +3041,8 @@ def run_scf(
         density=to_public_scalar(density),
         core_density=system.core_density,
         ionic_potential=system.ionic_potential,
-        hartree_potential=to_public_scalar(hartree_potential),
+        # V_H of the Poisson solve, also where the loop ran with V' (PARSEC_HARTREE_VARIATIONAL)
+        hartree_potential=to_public_scalar(electrostatic_hartree(system, hartree_potential)),
         xc_potential=to_public_scalar(xc_potential),
         input_effective_potential=to_public_scalar(last_input_potential),
         output_effective_potential=to_public_scalar(
@@ -2905,7 +3063,7 @@ def run_scf(
         sector_states=(
             None
             if state_weights is None
-            else (np.asarray(representations), np.asarray(occupations), np.asarray(state_weights, dtype=np.int64))
+            else (np.asarray(representations), np.asarray(occupations), _state_repeats(state_weights))
         ),
         atomic_reference_correction=system.atomic_reference_correction,
         eigensolver_state=eigval_state,
@@ -2916,26 +3074,137 @@ def run_scf(
     )
 
 
+def _state_repeats(state_weights) -> np.ndarray:
+    """The partners listed for every weighted state: its weight, or its part of the states a shared level lists.
+
+    A level at the end of the window may share the states left of it (PARSEC_WEIGHTED_STATE_COUNT): its states
+    then carry shares of their weights that add up to a whole number of states, which the level lists, as the full
+    grid lists ``States_Num`` states.  The listed states follow the shares in order on one axis: the state whose
+    share holds the middle of a listed state lists it (the first of two on a tie), so that a share of 0.5 + 0.5
+    lists one state and 1.5 + 1.5 three (two of the first).  Whole weights list themselves.
+    """
+
+    weights = np.asarray(state_weights, dtype=np.float64)
+    ends = np.floor(np.round(np.cumsum(weights), 9) + 0.5).astype(np.int64)
+    return np.diff(np.concatenate(([0], ends)))
+
+
+def _listed_occupations(occupations, state_weights, repeats) -> np.ndarray:
+    """The occupation of every listed state, in [0, 1], whose sum is that of ``occupations`` (times the weights).
+
+    A state of a whole weight lists its occupation over its weight on every partner, as before.  A listed state of
+    a shared level (:func:`_state_repeats`) takes the occupations per partner of the shares under it on the axis of
+    the shares, so that the level lists its occupation in full.
+    """
+
+    occupations = np.asarray(occupations, dtype=np.float64)
+    weights = np.asarray(state_weights, dtype=np.float64)
+    listed = np.repeat(occupations / np.where(repeats > 0, repeats, 1).astype(np.float64), repeats)
+    shared = np.flatnonzero(np.abs(weights - repeats) > 1.0e-9)
+    if not shared.size:
+        return listed
+    per_partner = occupations / np.where(weights > 0.0, weights, 1.0)
+    upper = np.round(np.cumsum(weights), 9)
+    lower = upper - weights
+    first = int(np.floor(lower[shared[0]] + 1.0e-9))
+    last = int(np.ceil(upper[shared[-1]] - 1.0e-9))
+    for unit in range(first, last):
+        overlap = np.clip(np.minimum(upper, unit + 1.0) - np.maximum(lower, float(unit)), 0.0, None)
+        listed[unit] = float(np.dot(overlap, per_partner))
+    return listed
+
+
+def _whole_levels(eigenvalues, occupations, wavefunctions, state_weights):
+    """``(levels, occupations, weights)`` of every partner of each solved state of a share (its sector's weight;
+    none for a share of 0), or ``None`` where the sector weights are not known.
+
+    Every partner takes its part of the occupation of its solved state, as the density of the run spreads it: a
+    share s of a state of weight w at the Fermi occupation f gives each of its w partners s f / w, so that the lists
+    add up to the electrons.  These are the levels of the k-points of the TRIM supercell route and of ``parsec.dat``
+    (``CuPySymmetryOrbitals.whole_levels``; ``acceleration.SCF.single_point.whole_partner_states``).
+    """
+
+    sector_weights = getattr(getattr(wavefunctions, "point_group", None), "sector_weights", None)
+    sectors = getattr(wavefunctions, "representations", None)
+    if sector_weights is None or sectors is None:
+        return None
+    shares = np.asarray(state_weights, dtype=np.float64)
+    sectors = np.asarray(sectors, dtype=np.int64)
+    if sectors.shape != shares.shape:
+        return None
+    weights = np.where(shares > 1.0e-12, np.asarray(sector_weights, dtype=np.int64)[sectors], 0)
+    per_partner = np.asarray(occupations, dtype=np.float64) / np.where(weights > 0, weights, 1).astype(np.float64)
+    return (
+        np.repeat(np.asarray(eigenvalues, dtype=np.float64), weights),
+        np.repeat(per_partner, weights),
+        weights.astype(np.int64),
+    )
+
+
+def _below_sector_weights(wavefunctions, state_weights) -> bool:
+    """Whether a state of ``wavefunctions`` holds a share above 0 and below the weight of its sector (a level at the
+    end of the window that shares the states left of it, PARSEC_WEIGHTED_STATE_COUNT); ``False`` where the sector
+    weights are not known."""
+
+    sector_weights = getattr(getattr(wavefunctions, "point_group", None), "sector_weights", None)
+    sectors = getattr(wavefunctions, "representations", None)
+    if sector_weights is None or sectors is None:
+        return False
+    shares = np.asarray(state_weights, dtype=np.float64)
+    sectors = np.asarray(sectors, dtype=np.int64)
+    if sectors.shape != shares.shape:
+        return False
+    full = np.asarray(sector_weights, dtype=np.float64)[sectors]
+    return bool(np.any((shares > 1.0e-12) & (shares < full - 1.0e-9)))
+
+
 def _public_states(eigenvalues, occupations, representations, wavefunctions, state_weights):
     """The lists of a result: every partner of a weighted state, as the full grid lists them.
 
     ``occupations`` are those of the SCF loop (times the weights where there are weights); the returned ones
-    are per partner, in [0, 1].  The orbitals carry the weights so that their full-grid form holds every
-    partner (``CuPySymmetryOrbitals.to_full_host``).  Without weights the lists are returned as they are.
+    are per partner, in [0, 1].  The orbitals carry the listed partners of every state so that their full-grid form
+    holds those partners (``CuPySymmetryOrbitals.to_full_host``).  Without weights the lists are returned as they are.
     """
 
     if state_weights is None:
         return eigenvalues, occupations, representations, wavefunctions
-    repeats = np.asarray(state_weights, dtype=np.int64)
-    weights = repeats.astype(np.float64)
+    # (a level at the end of the window may share the states left of it with a weight below that of its sector,
+    # PARSEC_WEIGHTED_STATE_COUNT: it lists the whole states of its shares, States_Num in all, with the occupations
+    # of the shares; the orbitals then keep the occupations of the solved states for the sums over their partners)
+    repeats = _state_repeats(state_weights)
+    listed = _listed_occupations(occupations, state_weights, repeats)
+    # (also where a solved state lists no state: a share of 0.5 or less after the others of its level, or a distinct
+    # level of weight 0 between partners; the sums over listed partners then miss it; and where the shares are whole
+    # numbers below the weights of their sectors, as 2 + 2 of a level of two states of weight 3)
+    shared = bool(
+        np.any(np.abs(np.asarray(state_weights, dtype=np.float64) - repeats) > 1.0e-9)
+        or np.any(repeats == 0)
+        or _below_sector_weights(wavefunctions, state_weights)
+    ) and hasattr(wavefunctions, "state_occupations")
+    extra = {}
+    if shared:
+        extra["state_occupations"] = np.asarray(occupations, dtype=np.float64).copy()
+        whole = _whole_levels(eigenvalues, occupations, wavefunctions, state_weights)
+        if whole is not None and hasattr(wavefunctions, "whole_levels"):
+            extra["whole_levels"] = whole
     orbitals = (
-        replace(wavefunctions, state_weights=repeats)
+        replace(
+            wavefunctions,
+            state_weights=repeats,
+            **extra,
+            # the levels, so that the partners of the solved states of one multiplet are orthogonal
+            **(
+                {"state_levels": np.asarray(eigenvalues, dtype=np.float64)}
+                if hasattr(wavefunctions, "state_levels")
+                else {}
+            ),
+        )
         if is_dataclass(wavefunctions) and hasattr(wavefunctions, "state_weights")
         else wavefunctions
     )
     return (
         np.repeat(np.asarray(eigenvalues, dtype=np.float64), repeats),
-        np.repeat(np.asarray(occupations, dtype=np.float64) / weights, repeats),
+        listed,
         np.repeat(np.asarray(representations), repeats),
         orbitals,
     )

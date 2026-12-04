@@ -102,17 +102,31 @@ class ConfinedPeriodicGrid(GeneralPeriodicGrid):
         return wrapped
 
     def rows_for_integer_coordinates(self, points: np.ndarray) -> np.ndarray:
-        """Active rows; periodic directions wrap, ``-1`` outside the domain."""
+        """Active rows; periodic directions wrap, ``-1`` outside the domain.
+
+        The index of a point in the box along each direction is ``(i - index_min) mod n`` along a periodic one
+        (:meth:`wrap_periodic`) and ``i - index_min`` along a confined one, where it must lie in ``[0, n)``; one
+        column at a time (the stencil builders call this for every neighbour of every point).
+        """
 
         points = np.asarray(points, dtype=np.int64)
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError("integer grid points must have shape (n, 3)")
-        local = self.wrap_periodic(points) - self.index_min
-        valid = np.all((local >= 0) & (local < self.points_per_axis), axis=1)
+        columns = []
+        valid = None
+        for axis in range(3):
+            count = int(self.points_per_axis[axis])
+            column = points[:, axis] - int(self.index_min[axis])
+            if axis < self.periodicity:
+                np.remainder(column, count, out=column)
+            else:
+                inside = (column >= 0) & (column < count)
+                valid = inside if valid is None else valid & inside
+            columns.append(column)
+        if valid is None or bool(np.all(valid)):
+            return self.lookup[columns[0], columns[1], columns[2]]
         rows = np.full(points.shape[0], -1, dtype=np.int64)
-        if np.any(valid):
-            inside = local[valid]
-            rows[valid] = self.lookup[inside[:, 0], inside[:, 1], inside[:, 2]]
+        rows[valid] = self.lookup[columns[0][valid], columns[1][valid], columns[2][valid]]
         return rows
 
     def lattice_coordinates(self, integer_points: np.ndarray) -> np.ndarray:
@@ -184,7 +198,7 @@ class ConfinedPeriodicGrid(GeneralPeriodicGrid):
         return integers.astype(np.float64) @ self.periodic_lattice_vectors
 
     def compensation_image_translations(
-        self, position: np.ndarray, width: float
+        self, position: np.ndarray, width: float, reach: float = 0.0
     ) -> np.ndarray:
         """Fortran's images of an atom for the Gaussian-compensated local terms.
 
@@ -192,7 +206,9 @@ class ConfinedPeriodicGrid(GeneralPeriodicGrid):
         forces) sum ``|m_i| <= nint(6*sigma/|a_i|) + 1`` cells around the atom.
         The atom is first brought into the cell (``-1/2 <= f_i < 1/2``) by
         whole lattice vectors, which leaves Fortran's set unchanged for an
-        atom already inside it.
+        atom already inside it.  ``reach`` (bohr, the Coulomb onset of a local
+        table filtered by ``PARSEC_LOCAL_FILTER``; 0 otherwise) raises the
+        count to ``ceil(reach/|a_i| + 1/2)`` where that is larger.
         """
 
         fraction = self.fractional_coordinates(position)[0]
@@ -200,6 +216,8 @@ class ConfinedPeriodicGrid(GeneralPeriodicGrid):
         for axis in range(self.periodicity):
             length = float(np.linalg.norm(self.cell.lattice_vectors[axis]))
             count = int(np.floor(6.0 * width / length + 0.5)) + 1
+            if reach > 0.0:
+                count = max(count, int(np.ceil(reach / length + 0.5)))
             centre = -int(np.floor(fraction[axis] + 0.5))
             ranges.append(np.arange(centre - count, centre + count + 1))
         mesh = np.meshgrid(*ranges, indexing="ij")
@@ -317,8 +335,34 @@ def build_confined_periodic_grid(
     )
 
 
+def slab_grid_layout(cell: PeriodicCell, settings: PeriodicGridSettings) -> tuple[np.ndarray, np.ndarray]:
+    """``(periodic_counts, planes)`` of the slab grid :func:`build_confined_periodic_grid` builds, without building it.
+
+    ``periodic_counts`` are the points along the two periodic directions (``adjust_step`` with the fractional
+    translations of ``settings``), ``planes`` the ``z`` of the planes inside the slab (``|z| <= R``), by the
+    builder's own arithmetic.
+    """
+
+    if int(settings.periodicity) != 2:
+        raise ValueError("slab_grid_layout needs a slab (periodicity 2)")
+    radius = float(settings.confinement_radius)
+    lattice = np.asarray(cell.lattice_vectors, dtype=np.float64)
+    lengths = np.sqrt(np.sum(lattice**2, axis=1))
+    spacing = float(settings.spacing)
+    confined_points = int(np.floor(2.0 * radius / spacing)) + 2
+    translations = getattr(settings, "fractional_translations", ()) or ((), (), ())
+    periodic_points, _ = adjusted_steps(lengths[:2], spacing, translations[:2])
+    shift = np.asarray(settings.shift, dtype=np.float64)
+    index_min = -(confined_points // 2)
+    index_max = confined_points + index_min - 1
+    planes = (np.arange(index_max, index_min - 1, -1, dtype=np.int64).astype(np.float64) + shift[2]) * spacing
+    planes = planes[~(planes * planes > radius * radius)]
+    return np.asarray(periodic_points, dtype=np.int64), planes
+
+
 __all__ = [
     "ConfinedPeriodicGrid",
     "build_confined_periodic_grid",
     "confined_lattice_vectors",
+    "slab_grid_layout",
 ]

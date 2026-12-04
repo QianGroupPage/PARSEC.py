@@ -90,7 +90,8 @@ class MetaGGAHybridTests(unittest.TestCase):
 
     def test_start_energy_takes_the_form_of_the_run(self) -> None:
         # The semilocal energy of the start orbitals (outer iteration 0) in the form of the inner
-        # loops: the orbital form for r2SCAN0 and the density form for TPSSh under the default.
+        # loops: the orbital form for r2SCAN0 and TPSSh under the default, the density form for TPSSh
+        # under PARSEC_META_GGA_WEIZSAECKER_EDGE=off.
         from types import SimpleNamespace
         from unittest import mock
 
@@ -107,7 +108,12 @@ class MetaGGAHybridTests(unittest.TestCase):
         orbitals, occupations = self.result.wavefunctions, np.asarray(self.result.occupations)
         with mock.patch.dict("os.environ", {}, clear=False):
             __import__("os").environ.pop("PARSEC_META_GGA_GRADIENT", None)
-            for names, form in (("hyb_mgga_xc_r2scan0", "orbital"), ("hyb_mgga_xc_tpssh", "density")):
+            for names, edge, form in (
+                ("hyb_mgga_xc_r2scan0", "auto", "orbital"),
+                ("hyb_mgga_xc_tpssh", "auto", "orbital"),
+                ("hyb_mgga_xc_tpssh", "off", "density"),
+            ):
+                __import__("os").environ["PARSEC_META_GGA_WEIZSAECKER_EDGE"] = edge
                 system = prepare_single_point(self.translation(names, extra=TIGHT).problem)
                 tau = system.kinetic_energy_density(orbitals, occupations, 2.0)
                 gradient = orbital_density_gradient(

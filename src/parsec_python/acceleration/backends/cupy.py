@@ -88,6 +88,11 @@ def require_cupy() -> tuple[Any, Any]:
             ) from exc
         _CUPY = cp
         _CUPYX_SPARSE = cpsparse
+        # One compilation of a kernel that several device threads of this process ask for at once
+        # (PARSEC_CUPY_COMPILE_ONCE; an unknown value stops the run here).
+        from .cupy_compile import install_compile_once
+
+        install_compile_once()
         if os.environ.get("PARSEC_MEMORY_CENSUS"):
             from ..benchmarks import memory_census
 
@@ -194,6 +199,25 @@ class CuPyTimingStats:
     filter_graph_builds: int = 0
     filter_graph_buffer_bytes: int = 0
     initial_random_device_values: int = 0
+    # The pseudo-atomic start of first solves (PARSEC_ATOMIC_START): device and host seconds, columns, solves.
+    atomic_start_seconds: float = 0.0
+    atomic_start_host_seconds: float = 0.0
+    atomic_start_columns: int = 0
+    atomic_start_solves: int = 0
+    # the first solves whose start the safety check refused (chebff.atomic_fallback: the random start instead)
+    atomic_start_fallbacks: int = 0
+    # the growths of a first solve from the start that took neither its start nor the vectors kept for it (random)
+    atomic_start_growth_random: int = 0
+    # the first solves whose start filled only the leading columns of the basis (random columns for the rest)
+    atomic_start_partial: int = 0
+    # the CHEBDAV first solves probed for members of degenerate levels and the levels they added
+    # (PARSEC_CHEBDAV_COMPLETION, parsec_python.Eigensolvers.chebdav_completion)
+    chebdav_completion_probes: int = 0
+    chebdav_completion_levels: int = 0
+    chebdav_completion_injections: int = 0
+    # why PARSEC_ATOMIC_START=auto kept the random start of an open shell (empty: it did not; not a counter, so
+    # outside as_dict and the sums of the sectors)
+    _atomic_start_refusal: str = ""
     eigensolver_bound_prepare_wall_seconds: float = 0.0
     _pending_stage_events: list[tuple[str, Any, Any]] = field(
         default_factory=list,
@@ -728,6 +752,8 @@ class CuPyHamiltonian:
 
         _, elapsed = synchronized_call(replace)
         self.timing_stats.initialization_seconds += elapsed
+        # the atoms moved: the pseudo-atomic start of their former places is no start (PARSEC_ATOMIC_START)
+        self.__dict__.pop("atomic_start", None)
 
     @property
     def projector_count(self) -> int:

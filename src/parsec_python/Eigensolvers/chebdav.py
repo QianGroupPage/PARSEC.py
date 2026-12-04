@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 
+from .chebdav_completion import PROBE_SEED, InjectionTracker, complete_degenerate_levels, injection_wanted
 from .chebyshev import chebff_filter, chebyshev_filter
 from .lapack_random import LapackRandom, PARSEC_RANDOM_ARRAY_SEED
 from .orthogonalize import orthonormalize
@@ -472,6 +473,8 @@ def run_chebdav(
     )
 
     basis_generator = LapackRandom(settings.basis_seed)
+    # PARSEC_CHEBDAV_COMPLETION: random columns where a degenerate group of the block size locks
+    injection = InjectionTracker(block_size) if injection_wanted() else None
     bound_generator = np.random.default_rng(settings.random_seed)
     if settings.bounds == "parsec":
         bound = lanczos_upper_bound(
@@ -619,6 +622,11 @@ def run_chebdav(
             reordered = reordered or pair_reordered
 
         newly_locked = locked_count - locked_before
+        inject = bool(
+            injection is not None
+            and newly_locked
+            and injection.due(locked_values[:locked_count], settings.convergence_tolerance * running_ritz_max)
+        )
         last_newly_locked = newly_locked
         if (locked_count >= wanted_states and not reordered) or (
             locked_count >= wanted_states + 1
@@ -725,6 +733,9 @@ def run_chebdav(
                 if locked_count
                 else first_nonconverged
             )
+            if inject:
+                # (the block of this step from the random columns of the completion, filtered at the same cut)
+                candidates = injection.block(dimension, block_size).astype(scalar_type)
 
         second_largest = float(ritz_values[max(0, full_active_size - 2)])
         lower_bound = (cutoff_base + 6.0 * second_largest) / 7.0
@@ -805,6 +816,28 @@ def run_chebdav(
             settings.reorthogonalization_threshold,
         )
         matrix_vector_products += cleanup_mv
+
+    # PARSEC_CHEBDAV_COMPLETION: members of degenerate levels beyond the random vectors drawn (chebdav_completion)
+    del basis, applied_basis
+    eigenvalues, vectors, residual_norms, completion = complete_degenerate_levels(
+        lambda block: _apply(operator, block),
+        eigenvalues,
+        vectors,
+        residual_norms,
+        xp=np,
+        filter_block=lambda block, lower, upper: chebyshev_filter(
+            operator, block, degree=settings.polynomial_degree, lower_bound=lower, upper_bound=upper,
+            reference_eigenvalue=lower,
+        ),
+        random_block=lambda rows, columns, index: np.random.default_rng((PROBE_SEED, index)).uniform(
+            -1.0, 1.0, (rows, columns)
+        ).astype(scalar_type),
+        block_size=block_size,
+        degree=settings.polynomial_degree,
+        upper_bound=upper_bound,
+        tolerance=settings.convergence_tolerance,
+    )
+    matrix_vector_products += completion.matrix_vector_products
 
     state = ChebDavState(
         operator_dimension=dimension,

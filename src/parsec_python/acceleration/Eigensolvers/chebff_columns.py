@@ -1,8 +1,12 @@
-"""The complex eigenproblem of one k-point with its basis shared by the ranks of a pool, column by column.
+"""The complex eigenproblem of one k-point with its basis shared by the ranks of a pool, column by column (a real one
+where the operator is real, ``real_arithmetic``: the Gamma point and the psi gauge of a time-reversal invariant point,
+:mod:`..SCF.kpoint_real`; every array of the solve then float64).
 
 :func:`.chebff_spinor.solve_spinor_eigval` solves a Bloch Hamiltonian on one device: the first SCF
-iteration runs CHEBFF (``filter_cycles`` cycles of filter / orthonormalization / Rayleigh-Ritz from a
-random start), every later one a single SUBSPACE step on the saved Ritz vectors.  Here the ``N x m``
+iteration runs CHEBFF (``filter_cycles`` cycles of filter and Rayleigh-Ritz from a random start: the first
+cycle orthonormalizes its filtered random block by QR, the later ones take the Rayleigh-Ritz of the filtered
+block itself, :func:`generalized_ritz_routes_setting`), every later one a single SUBSPACE step on the saved
+Ritz vectors, which takes the Rayleigh-Ritz of its filtered block as well.  Here the ``N x m``
 basis (``m = requested + buffer``) is shared by the ``p`` ranks of a communicator (a *pool* of
 :mod:`..SCF.kpoint_pools`), one GPU each, with the same policy and the same numbers up to round-off:
 
@@ -13,20 +17,30 @@ basis (``m = requested + buffer``) is shared by the ``p`` ranks of a communicato
   (:class:`..Hamiltonian.device_bloch.DeviceBlochOperator`) and filters its own columns **without
   communication**; the start basis is the random stream of the one-device solve, which every rank
   replays, keeping its columns; the Lanczos bound of the filter interval is the pool root's;
-* one orthonormalization and Rayleigh-Ritz pass moves the basis between columns and blocks of rows
-  four times (:meth:`ColumnGroup.to_rows`, :meth:`ColumnGroup.to_columns`: ``Alltoallv`` in rounds of
-  at most ``PARSEC_MPI_SHARED_EXCHANGE_BYTES`` per rank)::
+* one Rayleigh-Ritz pass of the rows route (:func:`_generalized_ritz_rows`, the default under
+  ``PARSEC_KPOINT_GENERALIZED_RITZ=auto`` with ``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all``) moves the
+  basis between columns and blocks of rows three times (:meth:`ColumnGroup.to_rows`,
+  :meth:`ColumnGroup.to_columns`: ``Alltoallv`` in rounds of at most ``PARSEC_MPI_SHARED_EXCHANGE_BYTES``
+  per rank)::
+
+      X (columns, filtered) -> rows;  H X on the own columns  ->  rows;  S = X^H X and A = X^H (H X)
+      summed over the ranks;  on the pool root R^H R = D S D (D = diag(S)^-1/2),
+      R^-H D A D R^-1 = V diag(e) V^H, C = D R^-1 V, broadcast;  X <- X C and the residuals
+      ||H x_j - e_j x_j|| from (H X) C on the rows  ->  columns.
+
+  A filtered basis of Ritz vectors has nearly orthogonal columns of very different lengths, so the
+  equilibrated ``S`` is well conditioned.  A pass whose factor fails or misses the audit of
+  :func:`_whitened_ritz`, the first cycle of a first solve (a filtered random start, of ``cond(X)`` up to
+  ``1e10``) and every pass under the former values take the orthonormalization first, four moves::
 
       X (columns, filtered) -> rows;  X <- X R^-1  (shifted Cholesky QR, three passes: R^H R = X^H X
       summed over the ranks, the factor on the pool root)  ->  columns;  H X on the own columns  ->
       rows;  A = X^H (H X) summed over the ranks, A = V diag(e) V^H on the pool root, V broadcast;
-      X <- X V and the residuals ||H x_j - e_j x_j|| from (H X) V on the rows  ->  columns.
+      X <- X V and the residuals from (H X) V on the rows  ->  columns.
 
-  The moves of ``X`` before and after ``H`` replace the Householder QR of the one-device basis: a
-  Rayleigh-Ritz of the filtered basis itself (``H X`` taken before the orthonormalization, ``X^H X``
-  and ``X^H H X`` as a generalized problem, three moves) loses about ``eps * cond(X)`` of ``||H||``
-  in the projected matrix, and a filtered basis has ``cond(X)`` up to ``1e10``.  The residuals cost no
-  further application of ``H`` (``(H X) V = H (X V)``).
+  Either way the residuals cost no further application of ``H``.  The block route
+  (``PARSEC_KPOINT_RITZ``, :func:`_orthonormal_ritz_block`) takes the same algebra with one share of the
+  basis and moves of its own.
 
 The small dense steps (Cholesky factor and its inverse, ``eigh``) run on the pool root and are
 broadcast, so the ranks of a pool agree bit for bit; the sums over the ranks are ``Allreduce``.  The
@@ -48,10 +62,17 @@ from typing import Any, Callable
 
 import numpy as np
 
-from parsec_python.Eigensolvers.chebyshev import subspace_filter_blocks
+from parsec_python.Eigensolvers.filter_plan import (
+    converged_solve_degrees,
+    degree_runs,
+    first_solve_locks,
+    kpoint_filter_merge_setting,
+    later_filter_blocks,
+)
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
 from parsec_python.Eigensolvers.subspace import _adapt_polynomial_degree, subspace_filter_bounds
 
+from ..backends.device_checks import all_finite
 from .chebff_spinor import (
     _Bounds,
     SpinorEigvalResult,
@@ -60,8 +81,12 @@ from .chebff_spinor import (
     _CountingOperator,
     START_COLUMNS,
     _filter_columns,
+    start_column_scale,
     _filter_group,
+    _filter_group_fused,
+    _filter_merged,
     _lanczos_upper_bound,
+    _real_arithmetic,
     _residual_period,
     _row_chunk,
     _solve_triangular_inverse,
@@ -107,13 +132,42 @@ def generalized_ritz_setting() -> str:
     return value
 
 
+ROUTES_ENV = "PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES"
+
+
+def generalized_ritz_routes_setting() -> str:
+    """``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES``: ``all`` (the default) or ``block``, the routes on which
+    ``PARSEC_KPOINT_GENERALIZED_RITZ=auto`` takes the Rayleigh-Ritz of the filtered basis itself.
+
+    ``all``: the block route of the pools, the rows route of the pools (:func:`_orthonormal_ritz`) and the
+    solver of one device (:func:`.chebff_spinor.solve_spinor_eigval`: the k-points of one process, the workers of
+    the k-point sectors, the k-points of the MPI ranks outside the pools, and the self-consistent spin-orbit
+    clusters and their double-group sectors), each with the audit of :func:`_whitened_ritz` and the
+    orthonormalization of before for a pass that fails it.  ``block``: the block route alone, as before: the rows
+    route took the shifted Cholesky QR three times and the solver of one device the Householder QR in every pass
+    (bit for bit).
+    """
+    value = os.environ.get(ROUTES_ENV, "all").strip().lower() or "all"
+    if value not in ("all", "block"):
+        raise ValueError(f"{ROUTES_ENV} must be all or block")
+    return value
+
+
+def generalized_ritz_on(route: str) -> bool:
+    """Whether a Rayleigh-Ritz pass of ``route`` (``block``, ``rows`` or ``device``) takes the generalized step
+    (:func:`generalized_ritz_setting`, :func:`generalized_ritz_routes_setting`)."""
+    if generalized_ritz_setting() != "auto":
+        return False
+    return route == "block" or generalized_ritz_routes_setting() == "all"
+
+
 def _whitened_ritz(xp, overlap_lower, projection_lower):
     """``(values, C)`` of the generalized problem ``A c = e S c`` from the lower triangles of ``S`` and ``A``, or
     ``None`` where the equilibrated ``S`` is not safely positive definite (:func:`generalized_ritz_setting`)."""
     overlap = overlap_lower + xp.tril(overlap_lower, -1).conj().T
     projection = projection_lower + xp.tril(projection_lower, -1).conj().T
     diagonal = xp.real(xp.diagonal(overlap)).copy()
-    if not bool(xp.all(xp.isfinite(diagonal))) or float(diagonal.min()) <= 0.0:
+    if not all_finite(diagonal) or float(diagonal.min()) <= 0.0:
         return None
     scale = 1.0 / xp.sqrt(diagonal)
     overlap = overlap * scale[:, None] * scale[None, :]
@@ -122,12 +176,14 @@ def _whitened_ritz(xp, overlap_lower, projection_lower):
         lower = xp.linalg.cholesky(overlap)
     except Exception:  # LinAlgError (NumPy) or the backend's equivalent: not positive definite
         return None
-    if not bool(xp.all(xp.isfinite(lower))):
+    if not all_finite(lower):
         return None
     inverse = _solve_triangular_inverse(xp, lower)  # R^-1, R = L^H
     check = inverse.conj().T @ overlap @ inverse
     count = int(check.shape[0])
-    check[xp.arange(count), xp.arange(count)] -= 1.0
+    # the identity subtracted as a whole: the same differences as on the diagonal alone (x - 0 is x), without the
+    # five indexing kernels that a first run would compile for the diagonal
+    check -= xp.eye(count, dtype=check.dtype)
     deviation = float(xp.max(xp.abs(check)))
     del check, overlap
     if not np.isfinite(deviation) or deviation > _GENERALIZED_AUDIT:
@@ -257,7 +313,7 @@ class _ColumnRounds:
     def region(xp, row_block, starts, step):
         """The columns of round ``step`` of the column-major row block: one contiguous buffer."""
         piece = row_block.T[starts[step] : starts[step + 1]]
-        return piece.reshape(-1) if piece.size else xp.empty(1, dtype=xp.complex128)
+        return piece.reshape(-1) if piece.size else xp.empty(1, dtype=row_block.dtype)
 
 
 # --------------------------------------------------------------------------- layout
@@ -468,9 +524,9 @@ class ColumnGroup:
         self._sync()
         started = time.perf_counter()
         xp = self.xp
-        if self.transport == "cuda" and np.dtype(dtype) == np.complex128 and self.route == "block":
+        if self.transport == "cuda" and np.dtype(dtype) in (np.complex128, np.float64) and self.route == "block":
             # one allocation for the run (see _round_buffer): the factors and rotations of every pass
-            buffer = self._round_buffer("bcast", int(np.prod(shape))).reshape(shape)
+            buffer = self._round_buffer("bcast", int(np.prod(shape)), dtype).reshape(shape)
             if self.is_root:
                 buffer[...] = xp.asarray(array, dtype=dtype)
             self._sync()
@@ -495,10 +551,12 @@ class ColumnGroup:
         return buffer
 
     def _exchange(self, send, send_counts, receive, receive_counts) -> None:
-        """One ``Alltoallv`` of complex buffers (``counts`` in complex elements), as float64 views."""
+        """One ``Alltoallv`` of complex (or, for a real basis, float64) buffers (``counts`` in their elements), as
+        float64 views."""
         xp = self.xp
-        sends = np.asarray(send_counts, dtype=np.int64) * 2
-        receives = np.asarray(receive_counts, dtype=np.int64) * 2
+        parts = 2 if np.dtype(send.dtype).kind == "c" else 1
+        sends = np.asarray(send_counts, dtype=np.int64) * parts
+        receives = np.asarray(receive_counts, dtype=np.int64) * parts
 
         def offsets(counts):
             return np.concatenate(([0], np.cumsum(counts[:-1]))).astype(np.int64)
@@ -509,7 +567,7 @@ class ColumnGroup:
             send_buffer, receive_buffer = send.view(xp.float64), receive.view(xp.float64)
         else:
             send_buffer = np.ascontiguousarray(self._host(send)).view(np.float64)
-            receive_buffer = np.empty(2 * int(receive.size), dtype=np.float64)
+            receive_buffer = np.empty(parts * int(receive.size), dtype=np.float64)
         send_spec = [send_buffer, (sends, offsets(sends))]
         receive_spec = [receive_buffer, (receives, offsets(receives))]
         if self.mpi is not None:
@@ -517,16 +575,16 @@ class ColumnGroup:
             receive_spec.append(self.mpi.DOUBLE)
         self.comm.Alltoallv(send_spec, receive_spec)
         if self.transport != "cuda":
-            host = receive_buffer.view(np.complex128)
+            host = receive_buffer.view(np.complex128) if parts == 2 else receive_buffer
             if xp is np:
                 receive[...] = host
             else:
                 receive.set(host)
 
     # ----- moves between columns and rows --------------------------------------
-    def _round_rows(self, columns: int) -> int:
+    def _round_rows(self, columns: int, itemsize: int = 16) -> int:
         """Rows per rank and round, so that a round's buffers hold at most :func:`exchange_bytes`."""
-        return max(1, exchange_bytes() // (16 * max(int(columns), 1)))
+        return max(1, exchange_bytes() // (int(itemsize) * max(int(columns), 1)))
 
     def to_rows(self, local, layout: ColumnLayout, dimension: int):
         """This rank's block of rows ``(N_r, m)`` (C order) of the basis whose columns the ranks hold.
@@ -538,17 +596,18 @@ class ColumnGroup:
         self._sync()
         started = time.perf_counter()
         xp = self.xp
+        dtype = local.dtype
         edges = row_edges(dimension, self.size)
         heights = [edges[q + 1] - edges[q] for q in range(self.size)]
         own = heights[self.rank]
         width = layout.widths[self.rank]
-        result = xp.empty((own, layout.columns), dtype=xp.complex128)
-        step = self._round_rows(layout.columns)
+        result = xp.empty((own, layout.columns), dtype=dtype)
+        step = self._round_rows(layout.columns, np.dtype(dtype).itemsize)
         rounds = -(-max(heights) // step) if max(heights) else 0
         for index in range(rounds):
             first = index * step
             counts = [max(0, min(step, height - first)) for height in heights]
-            send = xp.empty(max(1, sum(counts) * width), dtype=xp.complex128)
+            send = xp.empty(max(1, sum(counts) * width), dtype=dtype)
             offset = 0
             for q, count in enumerate(counts):
                 if count and width:
@@ -558,7 +617,7 @@ class ColumnGroup:
                 offset += count * width
             mine = counts[self.rank]
             receive_counts = [mine * w for w in layout.widths]
-            receive = xp.empty(max(1, sum(receive_counts)), dtype=xp.complex128)
+            receive = xp.empty(max(1, sum(receive_counts)), dtype=dtype)
             self._exchange(send, [count * width for count in counts], receive, receive_counts)
             del send
             offset = 0
@@ -583,20 +642,21 @@ class ColumnGroup:
         self._sync()
         started = time.perf_counter()
         xp = self.xp
+        dtype = rows.dtype
         edges = row_edges(dimension, self.size)
         heights = [edges[q + 1] - edges[q] for q in range(self.size)]
         width = layout.widths[self.rank]
         target = out
-        if target is None or tuple(target.shape) != (dimension, width):
-            target = xp.empty((dimension, width), dtype=xp.complex128)
-        step = self._round_rows(layout.columns)
+        if target is None or tuple(target.shape) != (dimension, width) or target.dtype != dtype:
+            target = xp.empty((dimension, width), dtype=dtype)
+        step = self._round_rows(layout.columns, np.dtype(dtype).itemsize)
         rounds = -(-max(heights) // step) if max(heights) else 0
         for index in range(rounds):
             first = index * step
             counts = [max(0, min(step, height - first)) for height in heights]
             mine = counts[self.rank]
             send_counts = [mine * w for w in layout.widths]
-            send = xp.empty(max(1, sum(send_counts)), dtype=xp.complex128)
+            send = xp.empty(max(1, sum(send_counts)), dtype=dtype)
             offset = 0
             for destination, w in enumerate(layout.widths):
                 if mine and w:
@@ -605,7 +665,7 @@ class ColumnGroup:
                         piece[:, l0 : l0 + count] = rows[first : first + mine, g0 : g0 + count]
                 offset += mine * w
             receive_counts = [count * width for count in counts]
-            receive = xp.empty(max(1, sum(receive_counts)), dtype=xp.complex128)
+            receive = xp.empty(max(1, sum(receive_counts)), dtype=dtype)
             self._exchange(send, send_counts, receive, receive_counts)
             del send
             offset = 0
@@ -621,58 +681,69 @@ class ColumnGroup:
         return target
 
     # ----- the block route (PARSEC_KPOINT_RITZ=block) ----------------------------
-    def block_rounds(self, layout: ColumnLayout, dimension: int) -> _ColumnRounds:
-        """The rounds of the block route for ``layout``: buffers of at most :func:`exchange_bytes`."""
-        width = max(1, exchange_bytes() // (16 * max(int(dimension), 1)))
+    def block_rounds(self, layout: ColumnLayout, dimension: int, dtype=np.complex128) -> _ColumnRounds:
+        """The rounds of the block route for ``layout``: buffers of at most :func:`exchange_bytes` (``dtype`` that
+        of the basis: complex, or float64 for a real one)."""
+        width = max(1, exchange_bytes() // (np.dtype(dtype).itemsize * max(int(dimension), 1)))
         return _ColumnRounds(layout, self.rank, self.size, dimension, width)
 
-    def allocate_block(self, layout: ColumnLayout, dimension: int):
-        """This rank's columns, column-major, in an allocation with room for its rows (complex128)."""
+    def allocate_block(self, layout: ColumnLayout, dimension: int, dtype=np.complex128):
+        """This rank's columns, column-major, in an allocation with room for its rows (complex128, or ``dtype``)."""
         xp = self.xp
         width = layout.widths[self.rank]
-        _offset, capacity = self.block_rounds(layout, dimension).block_storage()
-        backing = xp.empty(max(int(capacity), int(dimension) * width, 1), dtype=xp.complex128)
+        _offset, capacity = self.block_rounds(layout, dimension, dtype).block_storage()
+        backing = xp.empty(max(int(capacity), int(dimension) * width, 1), dtype=dtype)
         return backing[: int(dimension) * width].reshape((width, int(dimension))).T
 
     def has_block_room(self, block, layout: ColumnLayout, dimension: int) -> bool:
         """Whether ``block`` is column-major and its allocation holds the rows of the block route."""
         if self.size == 1:
             return bool(block.flags.f_contiguous)
-        _offset, capacity = self.block_rounds(layout, dimension).block_storage()
+        _offset, capacity = self.block_rounds(layout, dimension, block.dtype).block_storage()
         return bool(block.flags.f_contiguous) and _room(self.xp, block) >= capacity
 
-    def _round_buffer(self, name: str, elements: int):
-        """A flat complex buffer of at least ``elements``, the same allocation in every round and solve.
+    def _round_buffer(self, name: str, elements: int, dtype=np.complex128):
+        """A flat complex (or float64) buffer of at least ``elements``, the same allocation in every round and
+        solve.
 
         As for the real shared basis (:meth:`.mpi_shared_basis.MPIShardGroup._round_buffer`): buffers
-        taken anew in every round stay resident under the CUDA IPC handles that GPU-aware MPI keeps.
+        taken anew in every round stay resident under the CUDA IPC handles that GPU-aware MPI keeps.  One allocation
+        per name serves both dtypes (the real Gamma point of a pool beside its complex k-points): it is kept as float64
+        words, an even number of them, grown only when the bytes asked for exceed it, and handed out as a view in
+        ``dtype``.
         """
         elements = max(1, int(elements))
+        dtype = np.dtype(dtype)
+        if dtype not in (np.dtype(np.complex128), np.dtype(np.float64)):
+            raise TypeError(f"the round buffers hold complex128 or float64 blocks, not {dtype}")
+        words = elements * (dtype.itemsize // 8)
         buffer = self._buffers.get(name)
-        if buffer is None or buffer.size < elements:
+        if buffer is None or buffer.size < words:
             self._buffers.pop(name, None)
             del buffer
-            buffer = self.xp.empty(elements, dtype=self.xp.complex128)
+            buffer = self.xp.empty(words + (words & 1), dtype=np.float64)
             self._buffers[name] = buffer
-        return buffer[:elements]
+        return buffer[:words].view(dtype)
 
     def row_block_in(self, columns, plan: _ColumnRounds):
         """The column-major row block in the allocation of ``columns`` (or a new one, counted)."""
         xp = self.xp
         if self.size == 1:
             return columns, False
+        dtype = columns.dtype
+        itemsize = np.dtype(dtype).itemsize
         offset, capacity = plan.block_storage()
         if columns.flags.f_contiguous and _room(xp, columns) >= capacity:
             shape = (plan.layout.columns, plan.own)
             if xp is np:
                 base = _base(xp, columns)
                 skip = columns.__array_interface__["data"][0] - base.__array_interface__["data"][0]
-                rows = np.ndarray(shape, dtype=np.complex128, buffer=base, offset=skip + 16 * offset)
+                rows = np.ndarray(shape, dtype=dtype, buffer=base, offset=skip + itemsize * offset)
             else:
-                rows = xp.ndarray(shape, dtype=xp.complex128, memptr=columns.data + 16 * offset)
+                rows = xp.ndarray(shape, dtype=dtype, memptr=columns.data + itemsize * offset)
             return rows.T, False
         self.separate_row_blocks += 1
-        return xp.empty((plan.layout.columns, plan.own), dtype=xp.complex128).T, True
+        return xp.empty((plan.layout.columns, plan.own), dtype=dtype).T, True
 
     def columns_to_rows_block(self, columns, row_block, plan: _ColumnRounds, starts) -> None:
         """This rank's columns to its rows of the block route, rounds in decreasing order (no ``H``)."""
@@ -682,7 +753,7 @@ class ColumnGroup:
         self._sync()
         started = time.perf_counter()
         sent, _received = plan.sizes()
-        send = self._round_buffer("send", sent)
+        send = self._round_buffer("send", sent, columns.dtype)
         for step in reversed(range(plan.rounds)):
             buffer, send_counts, receive_counts = plan.pack(xp, columns, step, send)
             self._exchange(buffer, send_counts, plan.region(xp, row_block, starts, step), receive_counts)
@@ -697,7 +768,7 @@ class ColumnGroup:
         self._sync()
         started = time.perf_counter()
         sent, _received = plan.sizes()
-        receive = self._round_buffer("receive", max(sent, _received))
+        receive = self._round_buffer("receive", max(sent, _received), columns.dtype)
         for step in range(plan.rounds):
             counts = plan.counts(step)
             receive_counts = [height * counts[self.rank] for height in plan.heights()]
@@ -717,7 +788,7 @@ class ColumnGroup:
 # ------------------------------------------------------------------ dense steps
 def _check_finite_columns(xp, block, group: ColumnGroup) -> None:
     """Every rank of the pool stops together when the recurrence of any rank is not finite."""
-    bad = 0.0 if block.shape[1] == 0 or bool(xp.all(xp.isfinite(block[:, :1]))) else 1.0
+    bad = 0.0 if block.shape[1] == 0 or all_finite(block[:, :1]) else 1.0
     if group.size > 1:
         bad = float(np.asarray(group._host(group.sum(xp.asarray(np.array([bad])))))[0])
     if bad > 0.0:
@@ -729,17 +800,25 @@ def _gram(xp, rows, chunk: int):
 
     On the device the real view ``Y = [Re X | Im X]`` (columns interleaved) gives it with one symmetric
     rank-k update, half the products of a complex matrix product:
-    ``X^H X = (Y^T Y)[re, re] + (Y^T Y)[im, im] + i ((Y^T Y)[re, im] - (Y^T Y)[im, re])``.
+    ``X^H X = (Y^T Y)[re, re] + (Y^T Y)[im, im] + i ((Y^T Y)[re, im] - (Y^T Y)[im, re])``.  A real basis (the
+    real Gamma point) takes ``X^T X`` from one symmetric rank-k update of ``X`` itself.
     """
     own, count = rows.shape
+    real_basis = np.dtype(rows.dtype) == np.float64
     if xp is np:
-        gram = np.zeros((count, count), dtype=np.complex128)
+        gram = np.zeros((count, count), dtype=rows.dtype)
         for r0 in range(0, own, chunk):
             block = rows[r0 : min(r0 + chunk, own)]
             gram += block.conj().T @ block
         return gram
     from cupy import cublas
 
+    if real_basis:
+        gram = xp.zeros((count, count), dtype=xp.float64)
+        for r0 in range(0, own, chunk):
+            block = xp.ascontiguousarray(rows[r0 : min(r0 + chunk, own)])
+            cublas.syrk("T", block, out=gram, alpha=1.0, beta=1.0, lower=True)
+        return xp.ascontiguousarray(xp.tril(gram) + xp.tril(gram, -1).T)
     real = xp.zeros((2 * count, 2 * count), dtype=xp.float64)
     for r0 in range(0, own, chunk):
         block = xp.ascontiguousarray(rows[r0 : min(r0 + chunk, own)]).view(xp.float64)
@@ -776,6 +855,7 @@ def _cholesky_qr_rows(xp, rows, group: ColumnGroup, dimension: int) -> None:
     arithmetic of :func:`.chebff_spinor._distributed_orthonormalize`, with the factor taken on one rank.
     """
     own, count = rows.shape
+    dtype = rows.dtype
     chunk = _row_chunk(count)
     eps = float(np.finfo(np.float64).eps)
     for pass_index in range(3):
@@ -787,8 +867,8 @@ def _cholesky_qr_rows(xp, rows, group: ColumnGroup, dimension: int) -> None:
             shift = 11.0 * (dimension * count + count * (count + 1)) * eps * trace if pass_index == 0 else 0.0
             for _attempt in range(4):
                 try:
-                    lower = xp.linalg.cholesky(gram + shift * xp.eye(count, dtype=xp.complex128))
-                    if bool(xp.all(xp.isfinite(lower))):
+                    lower = xp.linalg.cholesky(gram + shift * xp.eye(count, dtype=dtype))
+                    if all_finite(lower):
                         factor = lower
                         break
                 except Exception:  # LinAlgError (NumPy) or the backend's equivalent: not positive definite
@@ -800,7 +880,7 @@ def _cholesky_qr_rows(xp, rows, group: ColumnGroup, dimension: int) -> None:
         status = group.bcast(status)
         if status is not None:
             raise FloatingPointError(status)
-        factor = group.bcast_array(factor, (count, count), np.complex128)
+        factor = group.bcast_array(factor, (count, count), np.dtype(dtype))
         _right_solve(xp, rows, factor, chunk)
         del factor
 
@@ -814,16 +894,17 @@ def _base(xp, array):
 
 
 def _room(xp, block) -> int:
-    """Complex elements from the first one of ``block`` to the end of its allocation."""
+    """Elements (complex, or float64 of a real basis) from the first one of ``block`` to the end of its allocation."""
+    itemsize = np.dtype(block.dtype).itemsize
     if xp is np:
         base = _base(xp, block)
         start = block.__array_interface__["data"][0]
         end = base.__array_interface__["data"][0] + base.nbytes
-        return max(0, end - start) // 16
+        return max(0, end - start) // itemsize
     memory = getattr(block.data, "mem", None)
     if memory is None:
         return 0
-    return max(0, int(memory.ptr) + int(memory.size) - int(block.data.ptr)) // 16
+    return max(0, int(memory.ptr) + int(memory.size) - int(block.data.ptr)) // itemsize
 
 
 def _conjugate_product(xp, left, right):
@@ -832,7 +913,8 @@ def _conjugate_product(xp, left, right):
         return left.conj().T @ right
     from cupy import cublas
 
-    return cublas.gemm("H", "N", xp.asfortranarray(left), xp.asfortranarray(right))
+    transpose = "T" if np.dtype(left.dtype) == np.float64 else "H"
+    return cublas.gemm(transpose, "N", xp.asfortranarray(left), xp.asfortranarray(right))
 
 
 _RESIDUAL_SQUARES = {}
@@ -847,7 +929,24 @@ def _residual_squares(xp, applied, block, levels):
     """
     if xp is np:
         difference = applied - block * levels[None, :]
+        if np.dtype(difference.dtype) == np.float64:
+            return (difference * difference).sum(axis=0)
         return (difference.real * difference.real + difference.imag * difference.imag).sum(axis=0)
+    if np.dtype(applied.dtype) == np.float64:
+        # a real basis (the real Gamma point)
+        kernel = _RESIDUAL_SQUARES.get("real")
+        if kernel is None:
+            kernel = xp.ReductionKernel(
+                "float64 h, float64 x, float64 e",
+                "float64 y",
+                "(h - e * x) * (h - e * x)",
+                "a + b",
+                "y = a",
+                "0",
+                "kpoint_residual_squares_real",
+            )
+            _RESIDUAL_SQUARES["real"] = kernel
+        return kernel(applied, block, levels[None, :], axis=0)
     kernel = _RESIDUAL_SQUARES.get("kernel")
     if kernel is None:
         kernel = xp.ReductionKernel(
@@ -902,7 +1001,8 @@ def _orthonormal_ritz_block(
     """
     columns = holder.pop()
     count = int(layout.columns)
-    plan = group.block_rounds(layout, dimension)
+    dtype = np.dtype(columns.dtype)  # complex128, or float64 of a real basis
+    plan = group.block_rounds(layout, dimension, dtype)
     if group.size == 1:
         order, starts = np.arange(count, dtype=np.int64), [0, count]
         rounds = 1
@@ -916,12 +1016,12 @@ def _orthonormal_ritz_block(
             _cholesky_qr_rows(xp, row_block, group, dimension)
             group.rows_to_columns_block(row_block, columns, plan, starts)
     with stats.timed("ritz_seconds"):
-        projection = xp.zeros((count, count), dtype=xp.complex128)
+        projection = xp.zeros((count, count), dtype=dtype)
         widest = max(plan.counts(0)[group.rank], 1) if group.size > 1 else 1
         sent, received = plan.sizes()
-        applied_buffer = group._round_buffer("applied", int(dimension) * widest) if group.size > 1 else None
-        send_buffer = group._round_buffer("send", sent) if group.size > 1 else None
-        receive_buffer = group._round_buffer("receive", max(sent, received)) if group.size > 1 else None
+        applied_buffer = group._round_buffer("applied", int(dimension) * widest, dtype) if group.size > 1 else None
+        send_buffer = group._round_buffer("send", sent, dtype) if group.size > 1 else None
+        receive_buffer = group._round_buffer("receive", max(sent, received), dtype) if group.size > 1 else None
         if group.size == 1:
             # one rank: the columns are the rows; H X a chunk at a time, projected as it comes
             for c0 in range(0, count, chunk):
@@ -987,8 +1087,8 @@ def _orthonormal_ritz_block(
         if generalized:
             stats.add("generalized_ritz_passes", 1.0)
         values = group.bcast(values)
-        rotations = group.bcast_array(rotations, (count, count), np.complex128)
-        tile = max(1, exchange_bytes() // (16 * max(count, 1)))
+        rotations = group.bcast_array(rotations, (count, count), dtype)
+        tile = max(1, exchange_bytes() // (dtype.itemsize * max(count, 1)))
         _rotate_rows_in_place(xp, row_block, rotations, tile)
         del rotations
         group.rows_to_columns_block(row_block, columns, plan, starts)
@@ -1016,13 +1116,92 @@ def _block_columns(xp, vectors, group: ColumnGroup, layout: ColumnLayout, dimens
     on_device = not isinstance(vectors, np.ndarray) or xp is np
     if on_device and group.has_block_room(vectors, layout, dimension):
         return vectors
-    block = group.allocate_block(layout, dimension) if group.size > 1 else xp.empty(
-        (int(dimension), layout.widths[group.rank]), dtype=xp.complex128, order="F")
+    dtype = np.dtype(vectors.dtype)  # complex128, or float64 of a real basis
+    block = group.allocate_block(layout, dimension, dtype) if group.size > 1 else xp.empty(
+        (int(dimension), layout.widths[group.rank]), dtype=dtype, order="F")
     if isinstance(vectors, np.ndarray) and xp is not np:
         block.set(np.asfortranarray(vectors))
     else:
         block[...] = vectors
     return block
+
+
+def _generalized_ritz_rows(
+    xp,
+    operator,
+    holder: list,
+    group: ColumnGroup,
+    layout: ColumnLayout,
+    dimension: int,
+    requested: int,
+    residuals: bool,
+    chunk: int,
+    stats: _Stats,
+):
+    """The Rayleigh-Ritz of the filtered columns ``holder[0]`` themselves on the rows route
+    (:func:`generalized_ritz_routes_setting`).
+
+    ``X`` to rows, ``H X`` written over the filtered columns and to rows, ``S = X^H X`` and ``A = X^H H X``
+    summed to the root, which solves the equilibrated problem with its audit (:func:`_whitened_ritz`), the rows
+    rotated by the broadcast ``C`` and the residuals of the ``requested`` pairs, where asked for, from ``(H X) C``:
+    three moves of the basis where :func:`_orthonormal_ritz` makes four, and one Gram matrix where its shifted
+    Cholesky QR forms three.  Returns what :func:`_orthonormal_ritz` returns, or ``(None, rows, None)`` where the
+    audit refuses the pass, with ``rows`` the rows of the filtered columns for the orthonormalization of before.
+    """
+    with stats.timed("ritz_seconds"):
+        filtered = holder.pop()
+        rows = group.to_rows(filtered, layout, dimension)  # with one rank the filtered block itself
+        width = int(filtered.shape[1])
+        target = xp.empty_like(filtered) if group.size == 1 else filtered
+        for c0 in range(0, width, chunk):  # H X, chunk by chunk (written over the filtered X on several ranks)
+            c1 = min(c0 + chunk, width)
+            target[:, c0:c1] = operator.apply(xp.ascontiguousarray(filtered[:, c0:c1]))
+        applied = target if group.size == 1 else group.to_rows(filtered, layout, dimension)
+        del filtered, target
+        own, count = rows.shape
+        row_chunk = _row_chunk(count)
+        projection = xp.zeros((count, count), dtype=rows.dtype)
+        for r0 in range(0, own, row_chunk):
+            r1 = min(r0 + row_chunk, own)
+            projection += rows[r0:r1].conj().T @ applied[r0:r1]
+        lower = group.lower_sum_to_root(projection)
+        del projection
+    with stats.timed("overlap_seconds"):
+        overlap = group.lower_sum_to_root(_gram(xp, rows, row_chunk))
+    with stats.timed("ritz_seconds"):
+        values = rotations = None
+        failed = False
+        if group.is_root:
+            found = _whitened_ritz(xp, overlap, lower)
+            failed = found is None
+            if not failed:
+                values, rotations = found
+                values = np.ascontiguousarray(group._host(values), dtype=np.float64)
+        del lower, overlap
+        if bool(group.bcast(failed)):
+            del applied, rotations
+            return None, rows, None
+        values = group.bcast(values)
+        rotations = group.bcast_array(rotations, (count, count), np.dtype(rows.dtype))
+        norms = None
+        squares = None
+        if residuals:
+            wanted = rotations[:, :requested]
+            levels = xp.asarray(np.asarray(values[:requested], dtype=np.float64))
+            squares = xp.zeros(requested, dtype=xp.float64)
+        for r0 in range(0, own, row_chunk):
+            r1 = min(r0 + row_chunk, own)
+            rotated = rows[r0:r1] @ rotations
+            if squares is not None:
+                squares += _residual_squares(xp, applied[r0:r1] @ wanted, rotated[:, :requested], levels)
+            rows[r0:r1] = rotated
+            del rotated
+        del applied, rotations
+        if squares is not None:
+            norms = np.sqrt(np.asarray(group._host(group.sum(squares)), dtype=np.float64))
+        local = group.to_columns(rows, layout, dimension, copy=False)
+    del rows
+    return local, np.asarray(values, dtype=np.float64), norms
 
 
 def _orthonormal_ritz(
@@ -1036,18 +1215,33 @@ def _orthonormal_ritz(
     residuals: bool,
     chunk: int,
     stats: _Stats,
+    generalized: bool = False,
 ):
     """Orthonormalization and Rayleigh-Ritz of the filtered columns ``holder[0]``; see the module text.
 
     The filtered block is taken out of ``holder`` and released once it has moved to rows.  Returns
     this rank's rotated columns, the Ritz values (host, ascending) and the residual norms of the
-    ``requested`` lowest pairs (host) or ``None``.
+    ``requested`` lowest pairs (host) or ``None``.  ``generalized``: the Rayleigh-Ritz of the filtered columns
+    themselves (:func:`_generalized_ritz_rows`), the shifted Cholesky QR only for a pass its audit refuses.
     """
-    with stats.timed("orthonormalize_seconds"):
-        filtered = holder.pop()
-        rows = group.to_rows(filtered, layout, dimension)
-        del filtered
-        _cholesky_qr_rows(xp, rows, group, dimension)
+    if generalized:
+        local, values, norms = _generalized_ritz_rows(
+            xp, operator, holder, group, layout, dimension, requested, residuals, chunk, stats
+        )
+        if local is not None:
+            stats.add("generalized_ritz_passes", 1.0)
+            return local, values, norms
+        stats.add("generalized_ritz_fallbacks", 1.0)
+        rows = values  # the rows of the filtered columns, as the move of the other branch makes them
+        del values
+        with stats.timed("orthonormalize_seconds"):
+            _cholesky_qr_rows(xp, rows, group, dimension)
+    else:
+        with stats.timed("orthonormalize_seconds"):
+            filtered = holder.pop()
+            rows = group.to_rows(filtered, layout, dimension)
+            del filtered
+            _cholesky_qr_rows(xp, rows, group, dimension)
     with stats.timed("ritz_seconds"):
         columns = group.to_columns(rows, layout, dimension)
         width = int(columns.shape[1])
@@ -1058,7 +1252,7 @@ def _orthonormal_ritz(
         del columns
         own, count = rows.shape
         row_chunk = _row_chunk(count)
-        projection = xp.zeros((count, count), dtype=xp.complex128)
+        projection = xp.zeros((count, count), dtype=rows.dtype)
         for r0 in range(0, own, row_chunk):
             r1 = min(r0 + row_chunk, own)
             projection += rows[r0:r1].conj().T @ applied[r0:r1]
@@ -1072,7 +1266,7 @@ def _orthonormal_ritz(
             values = np.ascontiguousarray(group._host(values), dtype=np.float64)
         del lower
         values = group.bcast(values)
-        rotations = group.bcast_array(rotations, (count, count), np.complex128)
+        rotations = group.bcast_array(rotations, (count, count), np.dtype(rows.dtype))
         for r0 in range(0, own, row_chunk):
             r1 = min(r0 + row_chunk, own)
             rows[r0:r1] = rows[r0:r1] @ rotations
@@ -1112,24 +1306,33 @@ def _bounds(
 
 
 def _random_columns(xp, seed: int, dimension: int, working: int, layout: ColumnLayout, rank: int, chunk: int,
-                    group: ColumnGroup | None = None):
+                    group: ColumnGroup | None = None, real_basis: bool = False):
     """This rank's columns of the start basis of :func:`.chebff_spinor._first_solve`: the same stream
     (``default_rng(seed)``, real then imaginary parts, :data:`.chebff_spinor.START_COLUMNS` columns at a
-    time, whatever ``chunk`` is), replayed in full.
+    time, whatever ``chunk`` is), replayed in full.  ``real_basis`` (a real operator, the real Gamma point): the
+    real parts alone, as the one-device solver draws them.
 
     With ``group`` (the block route) the columns are column-major in an allocation with room for the rows.
     """
     rng = xp.random.default_rng(seed)
+    dtype = xp.float64 if real_basis else xp.complex128
     if group is None:
-        local = xp.empty((dimension, layout.widths[rank]), dtype=xp.complex128)
+        local = xp.empty((dimension, layout.widths[rank]), dtype=dtype)
     elif group.size > 1:
-        local = group.allocate_block(layout, dimension)
+        local = group.allocate_block(layout, dimension, dtype)
     else:
-        local = xp.empty((dimension, layout.widths[rank]), dtype=xp.complex128, order="F")
+        local = xp.empty((dimension, layout.widths[rank]), dtype=dtype, order="F")
     spans = layout.spans(rank)
     for c0 in range(0, working, START_COLUMNS):
         c1 = min(c0 + START_COLUMNS, working)
         real = rng.uniform(-1.0, 1.0, (dimension, c1 - c0))
+        if real_basis:
+            for g0, l0, count in spans:
+                first, last = max(g0, c0), min(g0 + count, c1)
+                if last > first:
+                    local[:, l0 + first - g0 : l0 + last - g0] = real[:, first - c0 : last - c0]
+            del real
+            continue
         imaginary = rng.uniform(-1.0, 1.0, (dimension, c1 - c0))
         for g0, l0, count in spans:
             first, last = max(g0, c0), min(g0 + count, c1)
@@ -1141,48 +1344,43 @@ def _random_columns(xp, seed: int, dimension: int, working: int, layout: ColumnL
     return local
 
 
-def _filter_group_fused(
-    xp, operator, source, out, columns: slice, degree: int, center, half_span, sigma_one, entering, produced, chunk, stats
-):
-    """:func:`.chebff_spinor._filter_group` with every step of the recurrence in the stencil kernel of the
-    operator (:meth:`..Hamiltonian.device_bloch.DeviceBlochOperator.chebyshev_step`): the same steps and
-    coefficients, the elementwise passes inside the kernel."""
-    start, stop = columns.start, columns.stop
-    for c0 in range(start, stop, chunk):
-        c1 = min(c0 + chunk, stop)
-        local = slice(c0 - start, c1 - start)
-        width = c1 - c0
-        previous = xp.ascontiguousarray(source[:, c0:c1])
-        current = operator.chebyshev_step(previous, None, center, sigma_one / half_span)
-        stats.add("applications", 1)
-        stats.add("application_columns", width)
-        if degree >= 2:
-            sigma_before = xp.asarray(np.ascontiguousarray(entering[:, local]))
-            sigma_after = xp.asarray(np.ascontiguousarray(produced[:, local]))
-            for step in range(degree - 1):
-                following = operator.chebyshev_step(
-                    current, previous, center, 2.0 / half_span, sigma_before[step], sigma_after[step]
-                )
-                stats.add("applications", 1)
-                stats.add("application_columns", width)
-                previous, current = current, following
-        del previous
-        out[:, c0:c1] = current
-        del current
-
-
 def _filter_local(
     xp, operator, source, layout: ColumnLayout, rank: int, groups, center, half_span, sigma_one, chunk, stats=None,
-    in_place: bool = False,
+    in_place: bool = False, merged: bool = False,
 ):
     """Filter this rank's columns of every degree group ``(start, stop, degree, entering, produced)``.
 
     An operator with :attr:`fused_recurrence` takes every step of the recurrence in its stencil kernel.
     With ``in_place`` the filtered columns are written over ``source`` (every chunk is copied before its
-    recurrence, so no chunk reads what another wrote), which then holds them.
+    recurrence, so no chunk reads what another wrote), which then holds them.  ``merged``: all the groups in the
+    same launches (:func:`.chebff_spinor._filter_merged`, ``PARSEC_KPOINT_FILTER_MERGE``).
     """
     out = source if in_place else xp.empty_like(source)
     fused = bool(getattr(operator, "fused_recurrence", False)) and stats is not None
+    if merged:
+        # PARSEC_KPOINT_FILTER_MERGE: this rank's columns (in global order, so their degrees ascend) in the same
+        # launches, each to the degree and the sigma sequence of its group
+        width = int(layout.widths[rank])
+        top = max(int(degree) for _, _, degree, _, _ in groups)
+        degrees = np.zeros(width, dtype=np.int64)
+        before = np.zeros((max(top - 1, 0), width))
+        after = np.zeros((max(top - 1, 0), width))
+        for start, stop, degree, entering, produced in groups:
+            for g0, l0, count in layout.spans(rank):
+                first, last = max(g0, start), min(g0 + count, stop)
+                if last <= first:
+                    continue
+                local = slice(l0 + first - g0, l0 + last - g0)
+                degrees[local] = int(degree)
+                if degree > 1:
+                    before[: degree - 1, local] = entering[:, first - start : last - start]
+                    after[: degree - 1, local] = produced[:, first - start : last - start]
+        if width:
+            _filter_merged(
+                xp, operator, source, out, slice(0, width), degrees, center, half_span, sigma_one, before, after,
+                chunk, fused=fused, stats=stats if fused else None,
+            )
+        return out
     for start, stop, degree, entering, produced in groups:
         for g0, l0, count in layout.spans(rank):
             first, last = max(g0, start), min(g0 + count, stop)
@@ -1206,6 +1404,32 @@ def _filter_local(
     return out
 
 
+def _copy_local(source, out, layout: ColumnLayout, rank: int, start: int, stop: int) -> None:
+    """Copy this rank's columns of the global range ``[start, stop)`` from ``source`` to ``out`` (local blocks)."""
+    for g0, l0, count in layout.spans(rank):
+        first, last = max(g0, start), min(g0 + count, stop)
+        if last > first:
+            out[:, l0 + first - g0 : l0 + last - g0] = source[:, l0 + first - g0 : l0 + last - g0]
+
+
+def _start_columns(xp, group: ColumnGroup, saved, old_layout: ColumnLayout, layout: ColumnLayout, dimension: int,
+                   dtype):
+    """``(columns, kept)``: this rank's columns of ``layout`` whose leading ``kept`` global columns are the saved
+    columns of a former basis (``saved``, this rank's columns of ``old_layout``, host or device) and the others zero;
+    collective over ``group`` (the columns move through blocks of rows, as :func:`.kpoint_sectors.trimmed_state`
+    moves a cut basis)."""
+    kept = min(int(old_layout.columns), int(layout.columns))
+    old = xp.asarray(saved, dtype=dtype)
+    rows = group.to_rows(old, old_layout, dimension)
+    del old
+    padded = xp.zeros((int(rows.shape[0]), int(layout.columns)), dtype=dtype)
+    padded[:, :kept] = rows[:, :kept]
+    del rows
+    columns = group.to_columns(padded, layout, dimension)
+    del padded
+    return columns, kept
+
+
 def solve_column_eigval(
     operator: Any,
     requested_states: int,
@@ -1220,12 +1444,17 @@ def solve_column_eigval(
     max_extra_cycles: int | None = None,
     residual_period: int | None = None,
     route: str | None = None,
+    start=None,
 ) -> SpinorEigvalResult:
     """One eigensolve of the SCF loop with the basis shared by the ranks of ``group``.
 
     The policy, arguments and result of :func:`.chebff_spinor.solve_spinor_eigval`; ``operator`` is
     this rank's replica of the whole operator; ``result.vectors`` and ``result.state.vectors`` are this
     rank's columns (``result.state.layout``); the eigenvalues and residuals are the same on every rank.
+
+    ``start``: for a first solve of a basis that grows (a k-point sector, ``PARSEC_KPOINT_SECTOR_WARM_GROWTH``), the
+    pair ``(layout, columns)`` of its former basis on this rank (host or device), whose columns replace the leading
+    columns of the random start (collective: every rank of ``group`` gives its own or every rank ``None``).
     """
     if xp is None:
         from ..backends.cupy import require_cupy
@@ -1249,6 +1478,8 @@ def solve_column_eigval(
         and state.operator_dimension == dimension
         and state.working_states == working
         and state.layout == layout
+        # a real subspace for a real operator (the real Gamma point), a complex one otherwise
+        and (np.dtype(state.vectors.dtype) == np.float64) == _real_arithmetic(operator)
     )
     if not reusable:
         chebff = settings.chebff
@@ -1257,12 +1488,34 @@ def solve_column_eigval(
         if converge_first:
             relative = float(settings.chebdav.convergence_tolerance if tolerance is None else tolerance)
             if max_extra_cycles is None:
-                env = os.environ.get("PARSEC_KPOINT_EXTRA_CYCLES", "").strip()
-                max_extra_cycles = int(env) if env.isdigit() else 24
+                # PARSEC_KPOINT_EXTRA_CYCLES (default 24): an invalid value is an error, as on the host solver
+                from parsec_python.Eigensolvers.eigval import first_solve_extra_cycles
+
+                max_extra_cycles = first_solve_extra_cycles()
             extra = int(max_extra_cycles)
+        saved = None
+        if start is not None:
+            # the saved columns laid out as the leading columns of the new basis, before its random start is drawn
+            saved = _start_columns(
+                xp, group, start[1], start[0], layout, dimension,
+                xp.float64 if _real_arithmetic(operator) else xp.complex128,
+            )
+            start = None
         vectors = _random_columns(
-            xp, chebff.random_seed, dimension, working, layout, group.rank, chunk, group if block_route else None
+            xp, chebff.random_seed, dimension, working, layout, group.rank, chunk, group if block_route else None,
+            real_basis=_real_arithmetic(operator),
         )
+        if saved is not None:
+            columns, kept = saved
+            del saved
+            scale = start_column_scale(dimension, not _real_arithmetic(operator))
+            for g0, l0, count in layout.spans(group.rank):
+                inside = max(0, min(count, kept - g0))
+                if inside:
+                    vectors[:, l0 : l0 + inside] = columns[:, l0 : l0 + inside]
+                if inside < count:
+                    vectors[:, l0 + inside : l0 + count] *= scale
+            del columns
         bound_rule, bound_steps = bound_request(chebff)
         upper_bound, smallest_ritz = _bounds(
             xp, counted, dimension, bound_steps, chebff.random_seed + 1, group, stats, rule=bound_rule
@@ -1271,6 +1524,10 @@ def solve_column_eigval(
         total_cycles = chebff.filter_cycles if not converge_first else max(chebff.filter_cycles, chebff.filter_cycles + extra)
         residuals = None
         eigenvalues = np.empty(working)
+        # PARSEC_FIRST_SOLVE_LOCKING (first_solve_locks): the degree of every column in the next cycle (0: locked),
+        # None: all at the degree of the cycles; the same on every rank (the residuals and the tolerance are the pool's)
+        locking = converge_first and first_solve_locks(working, dimension, settings)
+        degrees = None
         for cycle in range(total_cycles):
             half_span = 0.5 * (upper_bound - lower_bound)
             if half_span <= 0.0:
@@ -1280,17 +1537,22 @@ def solve_column_eigval(
             if denominator == 0.0:
                 raise ValueError("reference_eigenvalue cannot equal the interval center")
             sigma_one = half_span / denominator
-            entering, produced, _ = _chain(sigma_one, sigma_one, chebff.polynomial_degree)
-            shape = (len(entering), working)
-            one_degree = [
-                (
-                    0,
-                    working,
-                    chebff.polynomial_degree,
-                    np.broadcast_to(np.asarray(entering)[:, None], shape),
-                    np.broadcast_to(np.asarray(produced)[:, None], shape),
+            runs = [(0, working, int(chebff.polynomial_degree))] if degrees is None else degree_runs(degrees)
+            one_degree = []
+            for run_start, run_stop, run_degree in runs:
+                if run_degree == 0:
+                    continue
+                entering, produced, _ = _chain(sigma_one, sigma_one, run_degree)
+                shape = (len(entering), run_stop - run_start)
+                one_degree.append(
+                    (
+                        run_start,
+                        run_stop,
+                        run_degree,
+                        np.broadcast_to(np.asarray(entering)[:, None], shape),
+                        np.broadcast_to(np.asarray(produced)[:, None], shape),
+                    )
                 )
-            ]
             with stats.timed("filter_seconds"):
                 # the filtered block lives only in ``holder``: the Rayleigh-Ritz pass releases it
                 holder = [
@@ -1299,11 +1561,17 @@ def solve_column_eigval(
                         in_place=block_route,
                     )
                 ]
+                for run_start, run_stop, run_degree in runs:
+                    if run_degree == 0:
+                        # locked columns of a converged first solve: as they are (in place they are already there)
+                        stats.add("locked_columns", run_stop - run_start)
+                        if holder[0] is not vectors:
+                            _copy_local(vectors, holder[0], layout, group.rank, run_start, run_stop)
                 del vectors
             _check_finite_columns(xp, holder[0], group)
             last = cycle + 1 == total_cycles
             measure = (converge_first and cycle + 1 >= chebff.filter_cycles) or (last and period > 0)
-            if cycle > 0 and block_route and generalized_ritz_setting() == "auto":
+            if cycle > 0 and generalized_ritz_on("block" if block_route else "rows"):
                 # from the second cycle on the filter starts from Ritz vectors, as a SUBSPACE step does
                 vectors, eigenvalues, residuals = ritz_pass(
                     xp, counted, holder, group, layout, dimension, int(requested_states), measure, chunk, stats, True
@@ -1328,6 +1596,10 @@ def solve_column_eigval(
                 if bool(residuals.max() <= relative * scale) or last:
                     stats.add("extra_cycles", cycle + 1 - chebff.filter_cycles)
                     break
+                if locking:
+                    degrees = converged_solve_degrees(
+                        residuals, relative * scale, working, int(chebff.polynomial_degree)
+                    )
         new_state = ColumnEigvalState(
             vectors=vectors,
             eigenvalues=eigenvalues,
@@ -1362,7 +1634,12 @@ def solve_column_eigval(
             _Bounds(upper, smallest, middle),
         )
         degree = _adapt_polynomial_degree(subspace.polynomial_degree, lower_bound, upper_bound)
-        blocks = subspace_filter_blocks(working, subspace.block_size, degree, subspace.degree_delta)
+        # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate; the same on every rank:
+        # the saved Ritz values and the bounds are the pool's)
+        blocks = later_filter_blocks(
+            subspace, state.eigenvalues, lower_bound, upper_bound, degree, working, first_pass=state.first_filter,
+            minimum_run=chunk,
+        )
         half_span = 0.5 * (upper_bound - lower_bound)
         center = 0.5 * (upper_bound + lower_bound)
         sigma_one = half_span / (lower_bound - center)  # the reference is the lower edge: -1
@@ -1398,14 +1675,14 @@ def solve_column_eigval(
             holder = [
                 _filter_local(
                     xp, counted, source, layout, group.rank, groups, center, half_span, sigma_one, chunk, stats,
-                    in_place=block_route,
+                    in_place=block_route, merged=kpoint_filter_merge_setting() == "auto",
                 )
             ]
             del source
         _check_finite_columns(xp, holder[0], group)
         completed = state.filters_completed + 1
         measure = period > 0 and completed % period == 0
-        if block_route and generalized_ritz_setting() == "auto":
+        if generalized_ritz_on("block" if block_route else "rows"):
             vectors, eigenvalues, residuals = ritz_pass(
                 xp, counted, holder, group, layout, dimension, int(requested_states), measure, chunk, stats, True
             )

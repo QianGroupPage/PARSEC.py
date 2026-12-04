@@ -315,10 +315,29 @@ class BlochExchangeDeviceTests(unittest.TestCase):
         np.testing.assert_allclose(lower @ lower.conj().T, [[4.0, 2.0], [2.0, 3.0]], atol=1e-14)
         case = _Case(mesh=(3, 1, 1))
         application = apply_device_bloch_exchange(self._channel(case), self._solvers(case), (0,))
-        # an orbital whose W is zero: M = -U^H W has a zero row and column
+        # an orbital whose W is zero: the column of M = -U^H W is zero but not its row, so its symmetric part is
+        # indefinite: refused
         application.applied[0][:, 1] = 0.0
         with self.assertRaises(np.linalg.LinAlgError):
             compress_device_bloch_exchange(application)
+        # the exchange Q V_x Q with Q the projector off U d (semidefinite and zero on U d): W' = Q W P, P the projector
+        # off d in the block, M' = P M P singular; the ACE of the range of M' reproduces W' on the block
+        application = apply_device_bloch_exchange(self._channel(case), self._solvers(case), (0,))
+        vectors = cp.asarray(case.orbitals[0])
+        states = int(vectors.shape[1])
+        direction = np.zeros(states)
+        direction[[0, 2]] = (0.6, 0.8)
+        along = vectors @ cp.asarray(direction.astype(np.complex128))
+        singular = application.applied[0] @ cp.asarray((np.eye(states) - np.outer(direction, direction)).astype(np.complex128))
+        singular -= cp.outer(along, along.conj() @ singular)
+        # (and M' a round-off below zero along d, so that the Cholesky factorization fails for sure)
+        singular += (1.0e-12 * float(cp.abs(singular).max())) * cp.outer(along, cp.asarray(direction.astype(np.complex128)))
+        application.applied[0] = cp.asfortranarray(singular)
+        expected = cp.asnumpy(singular).copy()
+        operators = compress_device_bloch_exchange(application)
+        self.assertEqual(operators[0].rank, states - 1)
+        found = cp.asnumpy(operators[0].apply(vectors, scaled=False))
+        self.assertLess(float(np.abs(found - expected).max()), 1e-10 * float(np.abs(expected).max()))
 
     def test_device_bloch_operator_holds_the_exchange_term(self) -> None:
         from parsec_python.acceleration.Hamiltonian.bloch_exchange_device import DeviceBlochACE

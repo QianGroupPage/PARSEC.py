@@ -58,6 +58,7 @@ from ..V_ion import (
     ionic_charge,
     pseudopotential_matches_functional,
 )
+from ..V_ion.double_grid import double_grid_note_lines
 from ..V_xc.selection import (
     FORTRAN_CORRELATION_CODES,
     FORTRAN_CORRELATION_DESCRIPTIONS,
@@ -169,6 +170,66 @@ def slab_recentring_lines(translation) -> list[str]:
     ]
 
 
+def cluster_recentring_lines(translation, system=None) -> list[str]:
+    """What ``initial.f90:163-182`` prints when it re-centred a cluster.
+
+    PARSEC translates a cluster whose bounding box has its midpoint more than
+    0.1 bohr from the origin (:func:`parsec_python.V_ion.center_cluster_geometry`),
+    warns, prints the new coordinates (format ``3(f15.9,3x)``) and, for a domain
+    other than a sphere, warns that atoms may then lie outside it, as the
+    ``fortran_reference.out`` files of ``examples/0d_AuH`` show it (no line of the
+    shift itself).  The forces are those of the moved atoms: a
+    finite difference of the energy against a displacement of an input
+    coordinate also moves every atom where that coordinate bounds the box.
+    Nothing for a cluster that was not moved (``Recenter_Atoms_In_Aperiodic_Directions:
+    false``, a restart, manual movements, a centred input) and for every other
+    system.
+    """
+
+    problem = getattr(translation, "problem", None)
+    if (
+        problem is None
+        or not getattr(problem, "recenter_geometry", False)
+        or getattr(problem, "periodic_cell", None) is not None
+        or not getattr(problem, "atoms", ())
+    ):
+        return []
+    from ..V_ion import center_cluster_geometry
+
+    atoms = tuple(problem.atoms)
+    placed = center_cluster_geometry(atoms)
+    original = np.asarray([atom.position for atom in atoms], dtype=float)
+    moved = np.asarray([atom.position for atom in placed], dtype=float)
+    if np.array_equal(original, moved):
+        return []
+    # the two list-directed records of the warning, as in the outputs of PARSEC 1.5
+    lines = [
+        "",
+        " WARNING: atom coordinates were shifted so",
+        " that the cluster is centered at the origin",
+    ]
+    grid = getattr(system, "grid", None)
+    shape = getattr(getattr(grid, "settings", None), "domain_shape", "sphere")
+    if shape != "sphere":
+        lines += [
+            "",
+            " WARNING: This may cause atoms to be outside the domain.",
+            " Coordinates in the input file may need to be adjusted.",
+        ]
+    lines += ["", " The new atom coordinates are:", *(_fortran_columns(position) for position in moved)]
+    return lines
+
+
+def standard_orientation_lines(translation) -> list[str]:
+    """The map between the frame of the input and the calculation frame (``PARSEC_STANDARD_ORIENTATION=on``).
+
+    Nothing where the switch is off or left the atoms as PARSEC places them.
+    """
+
+    orientation = getattr(translation, "standard_orientation", None)
+    return [] if orientation is None else orientation.report_lines()
+
+
 def density_symmetrization_lines(reports) -> list[str]:
     """What ``parsec.F90`` and ``symm_scalar`` print for each density.
 
@@ -189,27 +250,426 @@ def density_symmetrization_lines(reports) -> list[str]:
     return lines
 
 
+def hybrid_mesh_route_lines(record) -> list[str]:
+    """``parsec.out`` lines of a :class:`parsec_python.models.HybridMeshRouteRecord` (``PARSEC_HYBRID_KPOINT_WEDGE``:
+    the route ``auto`` takes after the semilocal start, and the state the Fock loop of a metal ends in)."""
+
+    instability = getattr(record, "instability", None)
+    # how a metal's Fock loop ends (both NOTEs at the end of a Fock loop): partly filled states, or every state 0 or 1
+    # after a semilocal start with partly filled ones (the broken state of the pairs takes integer occupations)
+    if record.partly_filled:
+        ends = (
+            f"ends with {record.partly_filled} partly filled state(s) at the Fermi level (largest min(f, 1-f) = "
+            f"{record.largest_fractional_occupation:.3E}, partly filled from {record.tolerance:.0E})"
+        )
+    else:
+        ends = (
+            "ends with every state 0 or 1, its semilocal start with "
+            f"{getattr(record, 'start_partly_filled', 0)} partly filled state(s) (from {record.tolerance:.0E})"
+        )
+    # the energies of the two routes of a metal are not comparable (both NOTEs at the end of a Fock loop)
+    comparison = [
+        "       For the band of a metal that lower state is an artefact of the finite mesh (the exchange of a state at",
+        "       one k-point with itself favours integer occupations; it falls with the mesh and the smearing); a",
+        "       localized level (the pi* level of a molecule in a box) breaks for real, and the time-reversal pairs",
+        "       (PARSEC_HYBRID_KPOINT_WEDGE=off) hold that state.  At a tight Exx_Tolerance, a coarse mesh and a low",
+        "       Fermi_Temp the energies of structures run on the time-reversal pairs (a structure of lower symmetry,",
+        "       molecular dynamics, manual movements, spin with forces, a Kpoint_List, a slab,",
+        "       PARSEC_HYBRID_KPOINT_WEDGE=off) are not comparable with those of structures that keep a group and run",
+        "       on the wedge, and the forces of the wedge are the slope of the free energy only along displacements",
+        "       that keep a subgroup of the wedge's operations.",
+    ]
+    if record.route == "wedge_partly_filled":
+        # the end of a Fock loop on the wedge with partly filled states (SCF/hybrid_periodic.py, BlochExchange.after_loop)
+        how = getattr(record, "reason", "")
+        if how == "carried":
+            kept = [
+                "       This structure kept the wedge its relaxation took at the first structure (a relaxation keeps "
+                "that route);",
+                "       PARSEC_HYBRID_KPOINT_FORCE_WEDGE=off keeps the pairs for the forces and relaxations, "
+                "PARSEC_HYBRID_KPOINT_WEDGE=off for every run.",
+            ]
+        else:
+            kept = [
+                "       PARSEC_HYBRID_KPOINT_WEDGE=off keeps the pairs (forces and relaxations: "
+                "PARSEC_HYBRID_KPOINT_FORCE_WEDGE=off too).",
+            ]
+        pairs = (
+            f"the {record.pairs_points} time-reversal pairs of the {record.mesh_points}-point mesh"
+            if record.pairs_points and record.mesh_points
+            else "the time-reversal pairs of the mesh"
+        )
+        from ..SCF.wedge_levels import LEVEL_CHANGE_NOTE, wedge_levels_setting
+
+        # PARSEC_HYBRID_WEDGE_LEVELS=auto: the density matrix of each k-point of the wedge is averaged over the
+        # operations its images need in the exchange
+        partners = wedge_levels_setting() != "off"
+        level_change = float(getattr(record, "level_change", 0.0) or 0.0)
+        averaged = (
+            [
+                "       At its last inner loop the average over the operations the images need changed a density "
+                f"matrix of a k-point by {level_change:.2E}:",
+                "       the state the Fock loop approached breaks the symmetry of the wedge (a localized level breaks "
+                "for real), and the",
+                "       time-reversal pairs (PARSEC_HYBRID_KPOINT_WEDGE=off) hold that state.",
+            ]
+            if partners and level_change > LEVEL_CHANGE_NOTE
+            else []
+        )
+        unstable = (
+            [
+                f"       Its Fock loop became unstable at outer iteration {instability} (dexx rose tenfold): a level may "
+                "have broken",
+                "       within the little group of its k-point, which the wedge allows under "
+                "PARSEC_HYBRID_WEDGE_LEVELS=off.",
+            ]
+            if instability is not None and not partners
+            else (
+                [f"       Its Fock loop became unstable at outer iteration {instability} (dexx rose tenfold)."]
+                if instability is not None
+                else []
+            )
+        )
+        alike = (
+            "equivalent k-points of the mesh are filled alike and the exchange takes the density matrix of each "
+            "k-point averaged over the operations its images need."
+            if partners
+            else "equivalent k-points of the mesh are filled alike."
+        )
+        return [
+            "",
+            f" NOTE: hybrid k-point mesh: the Fock loop on the irreducible wedge of {record.points} k-points "
+            f"({record.operations} operations and time reversal)",
+            f"       {ends}:",
+            f"       a metal, held in the state of the wedge, in which {alike}",
+            *unstable,
+            *averaged,
+            f"       On {pairs} its Fock loop may fill such levels unequally and end lower.",
+            *comparison,
+            *kept,
+            "",
+        ]
+    if record.route == "pairs_partly_filled":
+        # the end of a Fock loop on the time-reversal pairs with partly filled states (BlochExchange.after_loop)
+        mesh = f" of the {record.mesh_points}-point mesh" if record.mesh_points else " of the mesh"
+        broke = (
+            [
+                f"       Its Fock loop became unstable at outer iteration {instability} (dexx rose tenfold): it left the",
+                "       symmetric state for a lower one, in which equivalent k-points may be filled unequally.",
+            ]
+            if instability is not None
+            else [
+                "       Its Fock loop filled the levels the start held partly to 0 or 1: equivalent k-points may now be "
+                "filled",
+                "       unequally (a lower, broken state), whether or not dexx rose on the way.",
+            ]
+            if not record.partly_filled
+            else [
+                "       Its Fock loop did not become unstable (dexx never rose tenfold); on the pairs it may still fill "
+                "equivalent",
+                "       k-points unequally at a tighter Exx_Tolerance and end lower.",
+            ]
+        )
+        return [
+            "",
+            f" NOTE: hybrid k-point mesh: the Fock loop on the {record.points} time-reversal pairs{mesh}",
+            f"       {ends}: a metal.",
+            *broke,
+            *comparison,
+            "",
+        ]
+    if record.route == "wedge":
+        return [
+            "",
+            f" NOTE: hybrid k-point mesh: the semilocal start ({record.pairs_points} time-reversal pairs of the "
+            f"{record.mesh_points}-point mesh)",
+            f"       fills every state to 0 or 1 (largest min(f, 1-f) = {record.largest_fractional_occupation:.1E}, "
+            f"partly filled from {record.tolerance:.0E}): an insulator.",
+            f"       The Fock loop runs on the irreducible wedge of {record.points} k-points ({record.operations} "
+            "operations and time reversal;",
+            "       the exchange reaches the other points through the images of their Bloch factors).",
+            "       PARSEC_HYBRID_KPOINT_WEDGE=off keeps the pairs.",
+            "",
+        ]
+    reason = getattr(record, "reason", "")
+    if reason:
+        return [
+            "",
+            f" NOTE: hybrid k-point mesh: the irreducible wedge is not taken ({reason});",
+            f"       the run keeps the {record.pairs_points} time-reversal pairs of the "
+            f"{record.mesh_points}-point mesh.",
+            "",
+        ]
+    wedge = f"the irreducible wedge of {record.points} k-points" if record.points else "the irreducible wedge"
+    return [
+        "",
+        f" NOTE: hybrid k-point mesh: the semilocal start has {record.partly_filled} partly filled state(s) at the "
+        "Fermi level",
+        f"       (largest min(f, 1-f) = {record.largest_fractional_occupation:.3E}, partly filled from "
+        f"{record.tolerance:.0E}): the run keeps the {record.pairs_points} time-reversal pairs of the "
+        f"{record.mesh_points}-point mesh,",
+        "       whose Fock loop may break the crystal symmetry at such levels (equivalent k-points filled unequally).",
+        f"       PARSEC_HYBRID_KPOINT_WEDGE=on (the default) runs {wedge}, in which equivalent k-points are filled "
+        "alike.",
+        "",
+    ]
+
+
 def spin_sector_fallback_lines(record) -> list[str]:
     """``parsec.out`` lines of a :class:`parsec_python.models.SpinSectorFallbackRecord`."""
 
-    if getattr(record, "route", "spin") == "kpoint":
+    if getattr(record, "route", "spin") == "spin_flip":
+        # PARSEC_SPIN_FLIP_SYMMETRY=auto: this loop solves both channels (SCF/spin_polarized.py).
+        measured = (
+            [
+                f"       ({record.measure} = {record.largest_fractional_occupation:.3E}, "
+                f"allowed {record.tolerance:.1E})."
+            ]
+            if record.measure
+            else []
+        )
+        return [
+            "",
+            f" NOTE: PARSEC_SPIN_FLIP_SYMMETRY: {record.reason};",
+            "       this SCF loop solves both spin channels.",
+            *measured,
+            "",
+        ]
+    if getattr(record, "route", "spin") == "spin_flip_stable":
+        # PARSEC_SPIN_FLIP_STABILITY=auto: the state of a loop of the flip route passed its test (SCF/spin_polarized.py).
+        return [
+            "",
+            f" NOTE: PARSEC_SPIN_FLIP_STABILITY: {record.reason}:",
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "spin_flip_late":
+        # PARSEC_SPIN_FLIP_SYMMETRY=late: from which iteration the loop takes the route, or that it never did
+        return [
+            "",
+            f" NOTE: PARSEC_SPIN_FLIP_SYMMETRY=late: {record.reason}",
+            *(f"       ({line})" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "spin_flip_continued":
+        # PARSEC_SPIN_FLIP_CONTINUATION=auto: the loop without the flip from a start below the state of the route, and
+        # what it ended in (SCF/spin_polarized.py)
+        lines = tuple(getattr(record, "multiplets", ()))
+        return [
+            "",
+            f" NOTE: PARSEC_SPIN_FLIP_CONTINUATION: {record.reason}" + (":" if lines else "."),
+            *(f"       {line}" for line in lines),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "kpoint" and getattr(record, "doublet", False):
+        # PARSEC_SPIN_GUARD_DOUBLETS=stop on the k-point sectors
         return [
             "",
             f" NOTE: k-point sectors: {record.reason} after {record.stage}",
             f"       ({record.measure} = {record.largest_fractional_occupation:.3E}, "
             f"kept only below {record.tolerance:.0E}).",
+            "       The sectors hold both partners of such levels in one sector; the loop starts again with one",
+            "       task per k-point (PARSEC_SPIN_GUARD_DOUBLETS=note keeps the result of the sectors).",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "kpoint":
+        # (the bound of the stability test of the non-collinear sectors, PARSEC_NONCOLLINEAR_SECTOR_STABILITY, as it is)
+        bound = f"{record.tolerance:g}" if record.measure.startswith("largest eigenvalue") else f"{record.tolerance:.0E}"
+        return [
+            "",
+            f" NOTE: k-point sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}, "
+            f"kept only below {bound}).",
             "       The sectors of the k-points cannot hold a state that breaks the symmetry they assume;",
             "       the loop starts again with one task per k-point (PARSEC_KPOINT_SECTOR_GUARD=off keeps the sectors).",
             *(f"       {line}" for line in record.multiplets),
             "",
         ]
+    if getattr(record, "route", "spin") == "kpoint_continued":
+        # PARSEC_NONCOLLINEAR_SECTOR_STABILITY=auto: the loop without sectors from an unstable state, displaced
+        return [
+            "",
+            f" NOTE: k-point sectors: {record.reason}:",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "kpoint_stable":
+        # PARSEC_NONCOLLINEAR_SECTOR_STABILITY=auto: the state of a non-collinear loop in sectors passed its test
+        return [
+            "",
+            f" NOTE: k-point sectors: {record.reason} (kept):",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "magnetic_wedge_stability":
+        # PARSEC_MAGNETIC_WEDGE_STABILITY=on: the state of a loop on the wedge of its magnetic group tested
+        return [
+            "",
+            f" NOTE: k-point wedge of the magnetic group: {record.reason}"
+            + (" (kept):" if record.multiplets else "."),
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "spin_stability_skipped":
+        # PARSEC_SPIN_SECTOR_STABILITY=auto on a run that does not take the test (acceleration.driver)
+        return ["", f" NOTE: {record.reason}.", ""]
+    if getattr(record, "route", "spin") in ("spin_stable", "spin_unstable", "spin_continued"):
+        # PARSEC_SPIN_SECTOR_STABILITY=auto: the state of a spin run in the sectors tested on the full grid
+        # (acceleration/SCF/sector_stability.py): kept, unstable (the loop on the full grid follows), or what was kept
+        return [
+            "",
+            f" NOTE: Spin_Symmetry_Sectors: {record.reason}"
+            + (" (kept):" if record.route == "spin_stable" else ":"),
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "spin_constrained":
+        # PARSEC_SPIN_CONSTRAINED_START=auto: the penalty on the local moments released (SCF/moment_constraint.py)
+        return [
+            "",
+            f" NOTE: {record.reason}:",
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") in ("spin_full_grid_stable", "spin_full_grid_unstable",
+                                            "spin_full_grid_continued"):
+        # PARSEC_SPIN_FULL_GRID_STABILITY=auto: the state of a spin run on the full grid tested there
+        # (acceleration/SCF/full_grid_stability.py): kept, unstable (the continuation follows), or what was kept
+        return [
+            "",
+            f" NOTE: spin stability test on the full grid: {record.reason}"
+            + (" (kept):" if record.route == "spin_full_grid_stable" else ":"),
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "kpoint_doublet":
+        # PARSEC_SPIN_GUARD_DOUBLETS=note on the k-point sectors: the result is kept.
+        return [
+            "",
+            f" NOTE: k-point sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).  The result is kept: the",
+            "       symmetric ensemble of degenerate partners that the sectors hold in one sector. A run without",
+            "       sectors can split such levels and end lower (bcc Mn2 with antiparallel start polarizations, 300 K,",
+            "       h 0.11 bohr, at the Gamma point: 82 mRy); PARSEC_SPIN_GUARD_DOUBLETS=stop starts this loop again",
+            "       with one task per k-point.",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "floor_doublet":
+        # PARSEC_PERIODIC_SPIN_SECTOR_FLOOR: a small spin cell on the full grid; the result is kept.
+        return [
+            "",
+            f" NOTE: full grid of a small spin cell: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).  The result is kept: the",
+            "       symmetric ensemble of this level, which the full grid keeps from a symmetric start. A state",
+            "       that breaks the point group can lie lower: to look for one, displace an atom by about 1e-3 bohr",
+            "       and run without symmetry.",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "symmetric_level":
+        # An unpolarized run of weighted sectors (driver._say_symmetric_level): the result is kept.
+        return [
+            "",
+            f" NOTE: weighted symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).  The result is kept: the density",
+            "       keeps the full point group, so the partners of this level hold one occupation (the symmetric",
+            "       ensemble). The abelian sectors (PARSEC_ORBITAL_GROUP=abelian) or the full grid (--symmetry off)",
+            "       may reach a different, broken-symmetry state, which can lie lower or higher.",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "sector_doublet":
+        # PARSEC_SPIN_GUARD_DOUBLETS=note, the abelian sectors: the result is kept.
+        return [
+            "",
+            f" NOTE: symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).  The result is kept: the",
+            "       symmetric ensemble of degenerate partners that the sectors hold in one sector. The full grid can",
+            "       split such levels and end lower (bcc Mn2 with antiparallel start polarizations, 300 K, h 0.11",
+            "       bohr: 82 mRy); PARSEC_SPIN_GUARD_DOUBLETS=stop sends this run to the full grid.",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "doublet":
+        # PARSEC_SPIN_GUARD_DOUBLETS=note: the result is kept.
+        return [
+            "",
+            f" NOTE: weighted symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).  The result is kept: the",
+            "       symmetric ensemble of this doublet, which the full grid also keeps from a symmetric start. A state",
+            "       that breaks the point group can lie lower: to look for one, displace an atom by about 1e-3 bohr",
+            "       and run without symmetry (PARSEC_SPIN_GUARD_DOUBLETS=stop sends this run to the full grid).",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "weighted" and getattr(record, "doublet", False):
+        # PARSEC_SPIN_GUARD_DOUBLETS=stop
+        return [
+            "",
+            f" NOTE: weighted symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).",
+            "       The abelian sectors hold both partners in one sector too, so the calculation goes straight to the",
+            "       full grid (the NOTE below; PARSEC_SPIN_GUARD_DOUBLETS=note keeps the result of the sectors).",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "weighted_hybrid":
+        # PARSEC_ORBITAL_GROUP_HYBRID: an unpolarized hybrid with a partly filled degenerate level
+        return [
+            "",
+            f" NOTE: weighted symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}, kept only below {record.tolerance:.0E}).",
+            "       The one-dimensional sectors of a subgroup with weights give every partner of a degenerate level",
+            "       one occupation and keep the density of the full group; the exact exchange of a partly filled level",
+            "       can lower the energy by splitting it, which those sectors cannot follow, so the calculation starts",
+            "       again in the sectors of the abelian group (PARSEC_ORBITAL_GROUP_HYBRID=off starts there).",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "weighted":
+        where = (
+            [
+                "       one occupation; the sectors of the abelian group would split the same multiplet and stop",
+                "       there too, so the calculation goes straight to the full grid (the NOTE below;",
+                "       PARSEC_WEIGHTED_GUARD_SHORTCUT=off goes through the abelian sectors).",
+            ]
+            if getattr(record, "abelian_skipped", False)
+            else [
+                "       one occupation; the calculation starts again in the sectors of the abelian group",
+                "       (PARSEC_ORBITAL_GROUP_SPIN=off or PARSEC_ORBITAL_GROUP_OCCUPATIONS=off start there).",
+            ]
+        )
+        return [
+            "",
+            f" NOTE: weighted symmetry sectors: {record.reason} after {record.stage}",
+            f"       ({record.measure} = {record.largest_fractional_occupation:.3E}).",
+            "       The one-dimensional sectors of a subgroup with weights give every partner of a degenerate level",
+            *where,
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    # Where the full grid goes (the accelerated driver's SpinFallbackPlan, PARSEC_SPIN_FALLBACK_SHARED): one device,
+    # one sector of the identity that several GPUs or ranks share, or none (the run stops with an error).
+    layout = getattr(record, "layout", "")
+    where = (
+        ["       the calculation starts again on the full grid (Spin_Symmetry_Sectors: off)."]
+        if not layout
+        else ["       its full grid fits no device here, and the run stops (PARSEC_SPIN_FALLBACK_SHARED)."]
+        if layout == "none"
+        else [
+            f"       the calculation starts again {layout};",
+            "       its forces and any later structure are computed there.",
+        ]
+    )
     return [
         "",
         f" NOTE: Spin_Symmetry_Sectors: {getattr(record, 'reason', 'fractional occupations')} after {record.stage}",
         f"       ({getattr(record, 'measure', 'largest min(f, 1-f)')} = {record.largest_fractional_occupation:.3E}, "
         f"kept only below {record.tolerance:.0E}).",
         "       The symmetry sectors cannot hold a density that breaks the point group of the atoms;",
-        "       the calculation starts again on the full grid (Spin_Symmetry_Sectors: off).",
+        *where,
         *(f"       {line}" for line in record.multiplets),
         "",
     ]
@@ -958,7 +1418,7 @@ def rule_would_give_lines(system, translation) -> list[str]:
             system.pseudopotentials,
             system.electron_count,
             spacing=problem.grid.spacing,
-            shift=problem.grid.shift[0],
+            shift=tuple(problem.grid.shift),
             stencil_half_width=problem.grid.stencil_half_width,
             budget=getattr(
                 translation, "domain_energy_tolerance", DOMAIN_ENERGY_TOLERANCE
@@ -1160,7 +1620,7 @@ def domain_finish_lines(
                 result.pseudopotentials,
                 result.electron_count,
                 spacing=settings.spacing,
-                shift=settings.shift[0],
+                shift=tuple(settings.shift),
                 stencil_half_width=settings.stencil_half_width,
                 budget=budget,
                 highest_occupied=highest,
@@ -1329,11 +1789,49 @@ def _mixer_lines(mixing) -> list[str]:
     ]
 
 
-def _preconditioner_lines(mixing) -> list[str]:
-    """The line of ``Mixing_Preconditioner`` (PARSEC.py), none at its default."""
+def _preconditioner_lines(mixing, scf=None) -> list[str]:
+    """The line of ``Mixing_Preconditioner`` (PARSEC.py), none at its default.
+
+    ``scf`` (the SCF settings) gives the width of the LDOS of ``ldos``; without a smeared Fermi level
+    (``Fermi_Temp`` 0, ``occup.in``) the line says that the step is the identity.
+    """
 
     if getattr(mixing, "preconditioner", "none") == "none":
+        if getattr(mixing, "class_rule", "none") == "bulk_metal":
+            # PARSEC_BULK_METAL_PRECONDITIONER=auto (Mixer/metal_class.py)
+            return [
+                " Mixing of the bulk cell by its class: Kerker's filter at the cell's own Thomas-Fermi wavevector"
+                " where its state screens as a metal (checked during the SCF), none otherwise"
+            ]
         return []
+    if mixing.preconditioner == "ldos":
+        from ..Mixer.ldos_preconditioner import LDOS_KRYLOV_DIMENSION, LDOS_RELATIVE_TOLERANCE, ldos_width
+
+        if scf is not None:
+            width = ldos_width(
+                float(getattr(scf, "fermi_temperature_kelvin", 0.0)),
+                getattr(scf, "fixed_occupations", None) is not None,
+            )
+            if width == 0.0:
+                return [
+                    " LDOS preconditioner of the residual: the identity here (no smeared Fermi level:"
+                    " Fermi_Temp 0 or the occupations of occup.in)"
+                ]
+            width_text = f", LDOS width {width:.4g} Ry"
+        else:
+            width_text = ""
+        from ..Mixer.stoner import ldos_stoner_setting
+
+        stoner = (
+            "; with two spin channels the rigid-band Stoner term of the moment (PARSEC_LDOS_STONER=on)"
+            if ldos_stoner_setting() == "on"
+            else ""
+        )
+        return [
+            " LDOS preconditioner of the residual: (1 - v_c chi0_LDOS)^-1 (Herbst-Levitt)"
+            f"{width_text}, GMRES to {LDOS_RELATIVE_TOLERANCE:.0e} in at most {LDOS_KRYLOV_DIMENSION} Krylov vectors"
+            f"{stoner}"
+        ]
     dielectric = mixing.kerker_dielectric_constant
     return [
         " Kerker preconditioner of the residual: P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2),"
@@ -1594,7 +2092,6 @@ def _routines_lines(translation) -> tuple[str, ...]:
     return () if line is None else (line,)
 
 
-
 def _force_phase_lines(forces) -> list[str]:
     """The seconds of each phase of the force evaluation, where the path that computed the forces measured them."""
 
@@ -1603,6 +2100,218 @@ def _force_phase_lines(forces) -> list[str]:
         return []
     shown = ", ".join(f"{name} {float(seconds):.2f}" for name, seconds in phases.items() if isinstance(seconds, (int, float)))
     return [f"  (phases [sec]: {shown})"] if shown else []
+
+
+def cubic_spline_default_lines(translation) -> tuple[str, ...]:
+    """The line of parsec.out that names the species without ``Cubic_Spline`` in the input that the default of
+    ``PARSEC_CUBIC_SPLINE_DEFAULT`` gave the cubic spline (or, in a cluster with ``Old_Interpolation_Format``, the
+    linear tables); nothing where every species gives the value or under ``off`` (PARSEC 1.5's default, the
+    output of before)."""
+
+    symbols = tuple(getattr(translation, "cubic_spline_defaulted", ()) or ())
+    species = translation.problem.pseudopotentials
+    splined = [symbol for symbol in symbols if species[symbol].use_spline]
+    linear = [
+        symbol
+        for symbol in symbols
+        if not species[symbol].use_spline and getattr(species[symbol], "old_interpolation", False)
+    ]
+    if splined:
+        return (f" Cubic spline (default) for {' '.join(splined)}; PARSEC_CUBIC_SPLINE_DEFAULT=off: linear",)
+    if linear and cubic_spline_setting_on():
+        return (f" Linear tables for {' '.join(linear)} (Old_Interpolation_Format)",)
+    return ()
+
+
+def cubic_spline_setting_on() -> bool:
+    from ..Input.parsec_input import cubic_spline_default_setting
+
+    return cubic_spline_default_setting() == "on"
+
+
+def fortran_numerics_lines() -> tuple[str, ...]:
+    """The line of parsec.out under ``PARSEC_FORTRAN_NUMERICS=on`` (the numerics of PARSEC 1.5 in one switch); nothing
+    under ``off``."""
+
+    from ..fortran_numerics import fortran_numerics_setting
+
+    if fortran_numerics_setting() != "on":
+        return ()
+    return (" Numerics of PARSEC 1.5 (PARSEC_FORTRAN_NUMERICS=on; a switch set in the environment wins)",)
+
+
+def noncollinear_frame_lines(problem) -> tuple[str, ...]:
+    """The line of the header of a non-collinear run whose gradient functional takes the collinear, the axis or the
+    multicollinear frame (``PARSEC_NONCOLLINEAR_GGA_FRAME``, :func:`parsec_python.V_xc.noncollinear.frame_decision`),
+    or a NOTE where ``auto`` keeps the local frame (non-collinear initial moments) or the axis frame (collinear ones
+    with spin-orbit coupling, ``PARSEC_NONCOLLINEAR_MC_SPIN_ORBIT``) for want of a device; nothing for the local frame
+    otherwise (``off``, a local functional, no initial moment: the output of before)."""
+
+    scf = getattr(problem, "scf", None)
+    if scf is None or not getattr(scf, "noncollinear", False):
+        return ()
+    from ..V_xc.noncollinear import FRAME_AXIS, FRAME_COLLINEAR, FRAME_MULTICOLLINEAR, problem_frame
+
+    frame = problem_frame(problem)
+    if getattr(frame, "multicollinear_declined", False):
+        return (
+            f" NOTE: non-collinear {scf.xc_functional} from non-collinear initial moments keeps the local frame (n +- "
+            "|m|)/2 here: the multicollinear frame, which converges where it stalls, needs a CUDA device (on every MPI "
+            "rank) for its cost "
+            "(PARSEC_NONCOLLINEAR_GGA_FRAME=multicollinear takes it on the host, at some 80 times the time of an XC "
+            "evaluation)",
+        )
+    if frame.mode == FRAME_MULTICOLLINEAR:
+        from ..V_xc.multicollinear import BLEND_LOWER, BLEND_UPPER, multicollinear_rule
+
+        rule = multicollinear_rule()
+        start = (
+            ", for collinear initial moments with spin-orbit coupling: PARSEC_NONCOLLINEAR_MC_SPIN_ORBIT=auto"
+            if getattr(frame, "spin_orbit_start", False) else ""
+        )
+        return (
+            f" Non-collinear {scf.xc_functional}: the multicollinear functional where |m| < {BLEND_LOWER:g} (n + "
+            f"n_core), the local frame above {BLEND_UPPER:g} ({rule.points}-point Lebedev rule, "
+            f"{rule.evaluations} evaluations per point; PARSEC_NONCOLLINEAR_GGA_FRAME={frame.setting}{start})",
+        )
+    if frame.mode == FRAME_COLLINEAR:
+        return (
+            f" Non-collinear {scf.xc_functional}: the collinear frame, the signed projection of m on the axis of the "
+            f"initial moments (PARSEC_NONCOLLINEAR_GGA_FRAME={frame.setting})",
+        )
+    if frame.mode == FRAME_AXIS:
+        lines = (
+            f" Non-collinear {scf.xc_functional} with spin-orbit coupling: the axis frame, the signed polarization "
+            f"along the principal axis of m, the local frame where m leaves it (PARSEC_NONCOLLINEAR_GGA_FRAME="
+            f"{frame.setting})",
+        )
+        if getattr(frame, "spin_orbit_declined", False):
+            try:
+                from ..acceleration.V_xc.multicollinear_xc import unavailable_reason
+            except ImportError:
+                reason = "no accelerated package"
+            else:
+                reason = unavailable_reason() or "no CUDA device"
+            lines += (
+                f" NOTE: non-collinear {scf.xc_functional} with spin-orbit coupling from collinear initial moments keeps "
+                f"the axis frame here ({reason}): the multicollinear frame that PARSEC_NONCOLLINEAR_MC_SPIN_ORBIT=auto "
+                "takes there needs a CUDA device on every MPI rank, so a run of this input with one evaluates the other "
+                "functional (PARSEC_NONCOLLINEAR_MC_SPIN_ORBIT=off keeps the axis frame on every run)",
+            )
+        return lines
+    return ()
+
+
+def hole_weight_lines(scf, problem=None) -> tuple[str, ...]:
+    """The line of the correlation data under ``PARSEC_GGA_HOLE_WEIGHT`` ``on`` or ``full``
+    (:mod:`parsec_python.V_xc.hole_weight`) for a GGA or the semilocal part of a hybrid; nothing under ``off`` (the
+    output of before), for another functional, or for a non-collinear run in the multicollinear frame (which the
+    weight does not reach)."""
+
+    from ..V_xc.hole_weight import Q_ONE, Q_ZERO, S_HIGH, S_LOW, hole_weight_setting
+    from ..V_xc.nuclear_gradient import takes_correction
+
+    setting = hole_weight_setting()
+    if setting == "off" or getattr(scf, "is_meta_gga", False) or not takes_correction(scf):
+        return ()
+    if problem is not None and getattr(scf, "noncollinear", False):
+        from ..V_xc.noncollinear import FRAME_MULTICOLLINEAR, problem_frame
+
+        if problem_frame(problem).mode == FRAME_MULTICOLLINEAR:
+            return ()
+    if setting == "full":
+        return (
+            f" Gradient term weighted in unresolved density holes: sigma x W(q), q = density / mean of the six axis"
+            f" neighbours (W from 0 at {Q_ZERO:g} to 1 at {Q_ONE:g}) (PARSEC_GGA_HOLE_WEIGHT=full)",
+        )
+    return (
+        f" Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density /"
+        f" mean of the six axis neighbours (W from 0 at {Q_ZERO:g} to 1 at {Q_ONE:g}), s the reduced gradient (V from 1 at"
+        f" {S_LOW:g} to 0 at {S_HIGH:g}) (PARSEC_GGA_HOLE_WEIGHT=on)",
+    )
+
+
+def nuclear_gradient_lines(system, symbol: str) -> tuple[str, ...]:
+    """The line of the atom data of parsec.out for a species whose density gradient takes the exact gradient of its
+    atomic density beside the nucleus (``PARSEC_GGA_NUCLEAR_GRADIENT`` ``auto`` or ``on``,
+    :func:`parsec_python.V_xc.nuclear_gradient.corrected_atoms`); nothing under ``off`` (the output of before), for
+    a functional that takes no correction, or for a species the run does not correct."""
+
+    from ..V_xc.nuclear_gradient import TAPER_INNER, TAPER_OUTER, corrected_atoms, nuclear_gradient_setting
+
+    setting = nuclear_gradient_setting()
+    if setting == "off" or symbol not in corrected_atoms(system):
+        return ()
+    return (
+        f"  density gradient       : D n + grad m - D m of its atomic density m, {TAPER_INNER:g} to "
+        f"{TAPER_OUTER:g} bohr (PARSEC_GGA_NUCLEAR_GRADIENT={setting})",
+    )
+
+
+def local_filter_lines(potential=None) -> tuple[str, ...]:
+    """The lines of the atom data of parsec.out under ``PARSEC_LOCAL_FILTER`` ``all`` (the default) and ``on``: what of
+    the tables of the species (``potential`` as the preparation left it) is Fourier-filtered to the grid, and the note
+    of the filter for it (``local_filter_note``: a table kept as the file gives it, a grid that is coarse for the
+    species); nothing under ``off`` (PARSEC 1.5's tables, the output of before)."""
+
+    from ..Pseudopotential.local_filter import local_filter_setting
+
+    setting = local_filter_setting()
+    if setting == "off":
+        return ()
+    if potential is None:
+        what = ("local potential and projectors" if setting == "all" else "local potential") + " filtered to the grid"
+    elif getattr(potential, "filtered_local_potentials", None):
+        if getattr(potential, "filtered_projector_radius", None) is not None:
+            what = "local potential and projectors filtered to the grid"
+        else:
+            what = "local potential filtered to the grid, projectors as the file gives them"
+        if getattr(potential, "has_spin_orbit_channels", False):
+            what += " (spin-orbit projectors as the file gives them)"
+    else:
+        what = "none"
+    from ..Pseudopotential.local_filter import LOCAL_FILTER_MASK_DEFAULT, local_filter_mask_setting
+
+    mask = local_filter_mask_setting()
+    if mask != LOCAL_FILTER_MASK_DEFAULT and what != "none":
+        # PARSEC_LOCAL_FILTER_MASK; the default keeps the line of before
+        what += f" (local potential: the {mask} mask, PARSEC_LOCAL_FILTER_MASK)"
+    estimate = getattr(potential, "core_eggbox_estimate", None)
+    if isinstance(estimate, float):
+        # PARSEC_CORE_DENSITY_FILTER auto and on; off keeps the line of before
+        from ..Pseudopotential.local_filter import CORE_EGGBOX_LIMIT
+
+        if getattr(potential, "core_density_filtered", False) is True:
+            what += (f", core density filtered with the mask of the local potential (egg-box estimate of the core "
+                     f"term {estimate:.1e} Ry; PARSEC_CORE_DENSITY_FILTER)")
+        else:
+            what += (f", core density as the file gives it (egg-box estimate of the core term {estimate:.1e} Ry, "
+                     f"filtered above {CORE_EGGBOX_LIMIT:.0e}; PARSEC_CORE_DENSITY_FILTER)")
+    lines = [f"  Fourier filter         : {what} (PARSEC_LOCAL_FILTER=off: the tables)"]
+    note = getattr(potential, "local_filter_note", "") if potential is not None else ""
+    if note:
+        lines.append(f"  Fourier filter note    : {note}")
+    return tuple(lines)
+
+
+def kb_quadrature_lines(potential, local_l) -> tuple[str, ...]:
+    """The line of the atom data of parsec.out that names the quadrature of the Kleinman-Bylander denominators of a
+    species with projectors (``PARSEC_KB_QUADRATURE``); nothing under ``trapezoid`` (PARSEC 1.5's, the output of
+    before) or for a species without a nonlocal channel."""
+
+    from ..Pseudopotential.radial_quadrature import kb_quadrature_setting
+
+    setting = kb_quadrature_setting()
+    channels = getattr(potential, "channel_potentials", {}) or {}
+    local = local_l if local_l is not None else getattr(potential, "local_channel", None)
+    if setting == "trapezoid" or not hasattr(potential, "kb_quadrature") or not any(l != local for l in channels):
+        return ()
+    taken = potential.kb_quadrature()
+    if taken == "logmesh":
+        text = "logarithmic mesh" + (" (default)" if setting == "auto" else "")
+        return (f"  KB quadrature          : {text}; PARSEC_KB_QUADRATURE=trapezoid: pseudo.f90",)
+    return ("  KB quadrature          : trapezoid of pseudo.f90 (radii off the logarithmic mesh)",)
+
 
 class ParsecTextReporter:
     """Stateful writer for the subset of ``parsec.out`` Python can support.
@@ -1628,6 +2337,9 @@ class ParsecTextReporter:
         self.write = write
         self.translation = translation
         self.problem = translation.problem
+        # A k-point mesh solved as the Gamma point of its supercell of this many cells (PARSEC_KPOINT_SUPERCELL=auto,
+        # SCF/kpoint_supercell.py): the energy lines give the energies of one cell of the input, as the k-points.
+        self.cells_in_report = 1
         self._previous_total: float | None = None
         self._diagonalization_total = 0.0
         self._hartree_total = 0.0
@@ -1665,6 +2377,31 @@ class ParsecTextReporter:
         )
         # Two spin channels change the header and the report of every step.
         self._spin = bool(getattr(self.problem.scf, "spin_polarized", False))
+
+    def _orientation(self):
+        """The :class:`~parsec_python.Input.standard_orientation.StandardOrientation` of the run, or ``None``."""
+
+        return getattr(self.translation, "standard_orientation", None)
+
+    def _reported_positions(self, positions) -> np.ndarray:
+        """Positions of the calculation frame as reported: in the frame of the input (``PARSEC_STANDARD_ORIENTATION``)."""
+
+        orientation = self._orientation()
+        positions = np.asarray(positions, dtype=float).reshape(-1, 3)
+        return positions if orientation is None else orientation.to_reference(positions)
+
+    def _reported_vectors(self, vectors) -> np.ndarray:
+        """Forces of the calculation frame as reported (:meth:`_reported_positions`)."""
+
+        orientation = self._orientation()
+        return vectors if orientation is None else orientation.vectors_to_reference(vectors)
+
+    def _reported_forces(self, forces):
+        """A force result of the calculation frame as reported (:meth:`_reported_positions`)."""
+
+        from ..Input.standard_orientation import forces_to_reference
+
+        return forces_to_reference(forces, self._orientation())
 
     def _complex_wavefunctions(self) -> bool:
         scf = self.problem.scf
@@ -1748,6 +2485,10 @@ class ParsecTextReporter:
             f" input file: {self.translation.source}",
             # The routines of the run (parsec_python.Input.routines), where the choice matters.
             *_routines_lines(self.translation),
+            # How the species without Cubic_Spline interpolate their tables (PARSEC_CUBIC_SPLINE_DEFAULT).
+            *cubic_spline_default_lines(self.translation),
+            # The numerics of PARSEC 1.5 in one switch (PARSEC_FORTRAN_NUMERICS).
+            *fortran_numerics_lines(),
             "",
             " =================================================================",
             "",
@@ -1799,6 +2540,8 @@ class ParsecTextReporter:
                             "",
                             "TOTAL ENERGY.",
                             "",
+                            # how much: the projections of the species' own pseudo-orbitals (output only)
+                            *double_grid_note_lines(self.problem),
                         )
                         if getattr(grid, "double_grid_order", 1) > 1
                         else ()
@@ -1849,6 +2592,7 @@ class ParsecTextReporter:
                 or self._complex_wavefunctions()
                 else " WAVEFUNCTIONS ARE REAL!"
             ),
+            *noncollinear_frame_lines(self.problem),
             (
                 " The Finite-difference expansion is of order "
                 f"{grid.expansion_order:2d}"
@@ -1877,6 +2621,26 @@ class ParsecTextReporter:
                         " Performing Chebyshev subspace filtering"
                         if eigensolver.method == "chebff"
                         else " Performing Chebyshev-Davidson diagonalization"
+                    ),
+                    # an input without an Eigensolver line whose first solve is not CHEBDAV alone (PARSEC 1.5's
+                    # default is CHEBFF; this package took CHEBDAV, the default of the earlier PARSEC, before)
+                    *(
+                        (
+                            (
+                                " (the first solve of an input without Eigensolver: CHEBFF, the one of the "
+                                "spin-orbit loop of a cluster)"
+                                if getattr(scf, "self_consistent_spin_orbit", False) and not self._periodic
+                                else " (the first solve of an input without Eigensolver: CHEBFF, "
+                                "PARSEC_DEFAULT_FIRST_SOLVE=on)"
+                            ),
+                        )
+                        if getattr(self.translation, "default_first_solve", None) == "chebff"
+                        else (
+                            " (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: "
+                            "PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)",
+                        )
+                        if getattr(eigensolver, "atomic_first_solve", False)
+                        else ()
                     ),
                     (
                         " Polynomial degree for First-filter is "
@@ -1974,11 +2738,13 @@ class ParsecTextReporter:
                 )
             ),
             *_mixer_lines(mixing),
-            *_preconditioner_lines(mixing),
+            *_preconditioner_lines(mixing, scf),
             "",
             " Correlation data:",
             " -----------------",
             *_correlation_lines(scf, periodic=self.problem.periodic_cell is not None),
+            # PARSEC_GGA_HOLE_WEIGHT on and full only (nothing under off, the output of before).
+            *hole_weight_lines(scf, self.problem),
             # Only where Energy_Refinement asks for it.
             *(
                 ()
@@ -2081,6 +2847,8 @@ class ParsecTextReporter:
                     (
                         "  pseudopotential format : old Martins"
                         if potential.file_format == "martins_old"
+                        else f"  pseudopotential format : {potential.comment}"
+                        if potential.file_format == "upf"
                         else "  pseudopotential format : new Martins"
                     ),
                     f"  pseudopotential file   : {potential.source}",
@@ -2100,21 +2868,42 @@ class ParsecTextReporter:
                         f"  radial points/channels : {potential.radii.size}"
                         f" / {potential.number_of_channels}"
                     ),
+                    # PARSEC_FHI_ORIGIN=auto: the samples added below the first one of the file
+                    *(
+                        (
+                            f"  inner radial samples   : {potential.origin_samples} from"
+                            f" {potential.radii[0]:.3e} bohr"
+                            + (
+                                f" and the first {potential.origin_refit} of the file: even fit"
+                                if getattr(potential, "origin_refit", 0)
+                                else "; the samples of the file kept (C/r-like term next to the atom)"
+                            )
+                            + " (PARSEC_FHI_ORIGIN=off: none)",
+                        )
+                        if getattr(potential, "origin_samples", 0)
+                        else ()
+                    ),
                     (
                         f"  selected local channel : "
                         f"l={specification.local_angular_momentum}"
                     ),
+                    # Python addition: the quadrature of the KB denominators (PARSEC_KB_QUADRATURE)
+                    *kb_quadrature_lines(potential, specification.local_angular_momentum),
+                    # Python addition: the local potential filtered to the grid (PARSEC_LOCAL_FILTER)
+                    *local_filter_lines(potential),
+                    # Python addition: the exact gradient of the atomic density (PARSEC_GGA_NUCLEAR_GRADIENT)
+                    *nuclear_gradient_lines(system, symbol),
                     f" There are {len(atoms):6d} {symbol}  atoms",
                     " and their initial coordinates are:",
                     "",
                     "    x [bohr]          y [bohr]          z [bohr]",
                 ]
             )
-            for atom in atoms:
+            for position in self._reported_positions([atom.position for atom in atoms]):
                 lines.append(
-                    f" {atom.position[0]:16.9f}"
-                    f" {atom.position[1]:16.9f}"
-                    f" {atom.position[2]:16.9f}"
+                    f" {position[0]:16.9f}"
+                    f" {position[1]:16.9f}"
+                    f" {position[2]:16.9f}"
                 )
             # Only for a species with ldaplusu_u/ldaplusu_j.
             lines.extend(hubbard_parameter_lines(specification))
@@ -2162,6 +2951,10 @@ class ParsecTextReporter:
                 *hubbard_setup_lines(system),
                 # initial.f90:201-228, only for a slab it re-centred along z.
                 *slab_recentring_lines(self.translation),
+                # initial.f90:163-182, only for a cluster it re-centred.
+                *cluster_recentring_lines(self.translation, system),
+                # PARSEC_STANDARD_ORIENTATION=on, only where it moved the atoms.
+                *standard_orientation_lines(self.translation),
                 "",
                 # The symmetry block of symmetries.f90 (parsec.F90 l.464-492),
                 # for the report: the space group the run uses where it has one
@@ -2304,6 +3097,10 @@ class ParsecTextReporter:
         level = int(getattr(translation, "output_level", 1))
         if group is not None and (group.ignored or not group.crystal_system):
             return [*space_group_lines(group), ""]
+        if mode.info == 2 and not mode.suppressed and periodicity == 2 and group is not None and group.order > 1:
+            # the group of a slab's Monkhorst-Pack mesh (PARSEC_SLAB_MESH_SYMMETRY auto or full), where PARSEC 1.5
+            # searches none: printed as the search with k-points (ierr = 1) would print it
+            return [*space_group_lines(group, info=1, norot=-1, output_level=level), ""]
         if mode.info == 2:
             from ..Grid.space_group import identity_space_group
 
@@ -2364,7 +3161,7 @@ class ParsecTextReporter:
                     forces = forces + point_charge_forces(atoms, potentials, charges)
         except (ValueError, NotImplementedError):
             return []
-        forces = np.asarray(forces, dtype=float)
+        forces = self._reported_vectors(np.asarray(forces, dtype=float))
         lines = [
             "",
             " Forces from ion-ion interaction:",
@@ -2373,8 +3170,8 @@ class ParsecTextReporter:
             "                       [bohr]                             [Ry/bohr]            ",
             "",
         ]
-        for index, (atom, force) in enumerate(zip(atoms, forces), start=1):
-            position = np.asarray(atom.position, dtype=float)
+        positions = self._reported_positions([atom.position for atom in atoms])
+        for index, (position, force) in enumerate(zip(positions, forces), start=1):
             # gfortran does not write the trailing 1x of format 20.
             lines.append(
                 (
@@ -2408,11 +3205,21 @@ class ParsecTextReporter:
         )
 
     def _initial_moment_lines(self, system) -> list[str]:
-        """The starting magnetic moment, as ``initchrg.f90`` prints it."""
+        """The starting magnetic moment, as ``initchrg.f90`` prints it (that of PARSEC 1.5's channels, which add up to
+        twice the starting density); under ``PARSEC_SPIN_SCF_START=auto`` the moment of the channels the spin loops
+        start from (:func:`parsec_python.SCF.spin_polarized.spin_scf_start_densities`)."""
 
         channels = getattr(system, "initial_spin_densities", None)
         if channels is None:
             return []
+        from ..SCF.spin_polarized import spin_scf_start_densities, spin_scf_start_setting
+
+        if spin_scf_start_setting() == "auto":
+            try:
+                channels = spin_scf_start_densities(system)
+            except AttributeError:
+                # (a system without the species tables of the start: PARSEC 1.5's channels, as printed before)
+                pass
         moment = system.grid.integrate(channels[0]) - system.grid.integrate(channels[1])
         return [f" Initial magnetic moment [Bohr magnetons] = {moment:12.5f}"]
 
@@ -2534,6 +3341,7 @@ class ParsecTextReporter:
         # (The spinor records also carry diagonalization_seconds now: test the type.)
         from ..models import (
             ExchangeLoopIteration,
+            HybridMeshRouteRecord,
             SelfConsistentSOCIteration,
             SpinSectorFallbackRecord,
         )
@@ -2544,6 +3352,10 @@ class ParsecTextReporter:
         if isinstance(step, SpinSectorFallbackRecord):
             # Spin_Symmetry_Sectors: the sector run is not kept.
             self.write("\n".join(spin_sector_fallback_lines(step)))
+            return
+        if isinstance(step, HybridMeshRouteRecord):
+            # PARSEC_HYBRID_KPOINT_WEDGE=auto: the mesh of the Fock loop after the semilocal start.
+            self.write("\n".join(hybrid_mesh_route_lines(step)))
             return
         if isinstance(step, ExchangeLoopIteration):
             # An outer (Fock) iteration of a hybrid functional.
@@ -2563,6 +3375,12 @@ class ParsecTextReporter:
         self._mixing_energy_total += getattr(step, "mixing_energy_seconds", 0.0)
         energies = step.energies
         atom_count = len(self.problem.atoms)
+        if self.cells_in_report != 1:
+            # the supercell of a k-point mesh: the energies (and atoms) of one cell of the input
+            from ..SCF.kpoint_supercell import energies_per_cell
+
+            energies = energies_per_cell(energies, self.cells_in_report)
+            atom_count //= self.cells_in_report
         energy_per_atom_ev = (
             energies.total * RYDBERG_TO_EV / max(atom_count, 1)
         )
@@ -2697,6 +3515,14 @@ class ParsecTextReporter:
             )
         # parsec.F90:1307-1310, after getsre (Dynamic_Diag_Tol only).
         lines.extend(dynamic_tolerance_lines(step))
+        # PARSEC_STATES_CLOSE_MULTIPLET: more states from the next iteration on.
+        note = getattr(step, "state_count_note", ())
+        if note:
+            lines.extend([*note, ""])
+        # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back from the next iteration on.
+        note = getattr(step, "filter_degree_note", ())
+        if note:
+            lines.extend([*note, ""])
         self._previous_total = energies.total
         self.write("\n".join(lines))
 
@@ -2799,12 +3625,19 @@ class ParsecTextReporter:
             if result.converged
             else "Maximum SCF iterations reached without convergence."
         )
+        from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
+
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
             *dispersion_report_lines(result),
             # A hybrid functional: the energies of the Fock loop.
             *hybrid_finish_lines(result),
             status,
+            # (a loop that did not converge with its highest computed state occupied: States_Num may cut a multiplet)
+            *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             *self._held_state_lines(),
             (
@@ -2934,7 +3767,9 @@ class ParsecTextReporter:
                 [
                     *(
                         force_report_lines(
-                            forces, self.translation.output_level, periodic=self._crystal_report
+                            self._reported_forces(forces),
+                            self.translation.output_level,
+                            periodic=self._crystal_report,
                         )
                         if self.frame_detail != "brief"
                         else ()
@@ -2976,7 +3811,12 @@ class ParsecTextReporter:
         ):
             return []
         self.last_dipole = cluster_dipole_moment(density, grid, atoms, pseudopotentials)
-        return ["", *dipole_report_lines(self.last_dipole, self.problem.scf.net_charge)]
+        # PARSEC_STANDARD_ORIENTATION: printed about the origin of the frame of the input; the archive keeps the
+        # moment of the calculation frame, with its grid.
+        from ..Input.standard_orientation import dipole_to_reference
+
+        reported = dipole_to_reference(self.last_dipole, self._orientation())
+        return ["", *dipole_report_lines(reported, self.problem.scf.net_charge)]
 
     def _extended_driver_dipole_lines(self, density, atoms) -> list[str]:
         """:meth:`_dipole_lines` with the grid of the prepared system."""
@@ -3021,10 +3861,13 @@ class ParsecTextReporter:
         k-points (``SpinSectorFallbackRecord``, the symmetry guard) has no
         levels of its own: its lines, as :meth:`iteration` writes them.
         """
-        from ..models import SpinSectorFallbackRecord
+        from ..models import HybridMeshRouteRecord, SpinSectorFallbackRecord
 
         if isinstance(step, SpinSectorFallbackRecord):
             self.write("\n".join(spin_sector_fallback_lines(step)))
+            return
+        if isinstance(step, HybridMeshRouteRecord):
+            self.write("\n".join(hybrid_mesh_route_lines(step)))
             return
         energies = step.energies
         atom_count = len(self.problem.atoms)
@@ -3099,6 +3942,10 @@ class ParsecTextReporter:
                 *dynamic_tolerance_lines(step),
             ]
         )
+        # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back.
+        note = getattr(step, "filter_degree_note", ())
+        if note:
+            lines.extend([*note, ""])
         self.write("\n".join(lines))
 
     def _final_spin_k_tables(self, result) -> list[str]:
@@ -3160,6 +4007,12 @@ class ParsecTextReporter:
         if not detail:
             return []
         lines = ["", " K-point solver detail", " --------------------------------------------------"]
+        # the cell group of the k-point sectors and the atom tolerance it was built at, or why there are none
+        # (acceleration/SCF/kpoint_sectors.plan_sectors), at every output level as the symmetry_detection line of the
+        # Gamma route
+        detection = (getattr(timings, "notes", None) or {}).get("kpoint_symmetry_detection")
+        if detection:
+            lines.append(f" kpoint_symmetry_detection = {detection}")
         if "workers" in detail:
             lines.append(f" {'Workers':30s} : {int(detail['workers']):12d}")
         lines.append(f" {'Solver and worker start-up':30s} : {detail.get('solver_setup', 0.0):12.6f}")
@@ -3243,6 +4096,9 @@ class ParsecTextReporter:
             ("extra_cycles", "Extra CHEBFF cycles"),
             ("applications", "Operator applications"),
             ("application_columns", "Application columns"),
+            # the passes of the generalized Rayleigh-Ritz (PARSEC_KPOINT_GENERALIZED_RITZ) and those its audit refused
+            ("generalized_ritz_passes", "Generalized Ritz passes"),
+            ("generalized_ritz_fallbacks", "Generalized Ritz fallbacks"),
         )
         present = [(key, label) for key, label in counters if key in detail]
         if present:
@@ -3260,6 +4116,30 @@ class ParsecTextReporter:
                 f" {'Rows x states^2 of the whole':30s} : {detail.get('kpoint_sector_work_fraction', 0.0):12.4f}"
                 f"   (states added and solved again {int(detail.get('kpoint_sector_regrowths', 0))} time(s))"
             )
+            if detail.get("kpoint_sector_processes", 0.0):
+                # the sectors solved by a worker process per GPU (PARSEC_KPOINT_SECTOR_PROCESSES)
+                lines.append(
+                    f" {'Sector worker processes':30s} : {int(detail['kpoint_sector_processes']):12d}"
+                    "   (one per GPU; the threads of this process otherwise)"
+                )
+            if detail.get("kpoint_sector_pairs", 0.0):
+                # the conjugate pairs of the time-reversal invariant points in the Bloch form (PARSEC_KPOINT_TRIM_REAL)
+                lines.append(
+                    f" {'Sectors of conjugate pairs':30s} : {int(detail['kpoint_sector_pairs']):12d}"
+                    "   (not solved: the orbitals e^{-iG.r} conj(u) of their partners)"
+                )
+            if detail.get("kpoint_sector_images", 0.0):
+                # the sectors of classes under the little group beyond H_k (PARSEC_KPOINT_SECTOR_CLASSES)
+                lines.append(
+                    f" {'Sectors of classes':30s} : {int(detail['kpoint_sector_images']):12d}"
+                    "   (not solved: the images P_g u of sectors solved)"
+                )
+            if detail.get("kpoint_sector_real_forms", 0.0):
+                # the sectors solved on real blocks through an antiunitary P_g K (PARSEC_KPOINT_SECTOR_REAL)
+                lines.append(
+                    f" {'Sectors in real forms':30s} : {int(detail['kpoint_sector_real_forms']):12d}"
+                    "   (solved on real blocks: an antiunitary P_g K keeps them)"
+                )
         lines.extend(ParsecTextReporter._kpoint_guard_lines(detail))
         lines.append(" --------------------------------------------------")
         return lines
@@ -3296,6 +4176,21 @@ class ParsecTextReporter:
                 f"   {'Test 3, fractional levels':28s} : {detail['kpoint_guard_fractional_share']:12.4E}"
                 f"   (largest w_k min(f, 1-f); {SPIN_SECTOR_OCCUPATION_TOLERANCE:.0E})"
             )
+        # the inner loops of the Fock loop of a hybrid (PARSEC_KPOINT_SECTOR_GUARD_FOCK): the last one tested
+        if "kpoint_guard_fock_loops" in detail:
+            loops = int(detail["kpoint_guard_fock_loops"])
+            final = "at the final criterion" if detail.get("kpoint_guard_fock_exact") else "at a looser criterion"
+            if "kpoint_guard_fock_density_asymmetry" in detail:
+                lines.append(
+                    f"   {'Test 2, last Fock loop':28s} : {detail['kpoint_guard_fock_density_asymmetry']:12.4E}"
+                    f"   ({DENSITY_SYMMETRY_TOLERANCE:.0E}; {loops} inner loop(s) tested, the last {final},"
+                    f" {int(detail.get('kpoint_guard_fock_tightenings', 0))} tightening(s))"
+                )
+            if "kpoint_guard_fock_fractional_share" in detail:
+                lines.append(
+                    f"   {'Test 3, last Fock loop':28s} : {detail['kpoint_guard_fock_fractional_share']:12.4E}"
+                    f"   ({SPIN_SECTOR_OCCUPATION_TOLERANCE:.0E})"
+                )
         return lines
 
     def finish_spin_polarized(
@@ -3315,12 +4210,18 @@ class ParsecTextReporter:
             if result.converged
             else "Maximum SCF iterations reached without convergence."
         )
+        from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
+
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
             *dispersion_report_lines(result),
             # A hybrid functional: the energies of the Fock loop.
             *hybrid_finish_lines(result),
             status,
+            *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             f"Time for self-consistent field [sec] : {elapsed_seconds:10.2f}",
             *self._extended_driver_dipole_lines(
@@ -3359,7 +4260,9 @@ class ParsecTextReporter:
             ]
         return [
             *force_report_lines(
-                forces, self.translation.output_level, periodic=self._crystal_report
+                self._reported_forces(forces),
+                self.translation.output_level,
+                periodic=self._crystal_report,
             ),
             f"Time for forces [sec] : {forces.seconds:11.2f}",
             *_force_phase_lines(forces),
@@ -3400,8 +4303,16 @@ class ParsecTextReporter:
         """Per-iteration report for :func:`run_self_consistent_soc`.
 
         Eigenvalues here are already SOC-split spinor states (one set, not
-        two spin channels), each holding at most one electron.
+        two spin channels), each holding at most one electron.  The note that
+        a non-collinear k-point loop leaves the sectors of its k-points
+        (``SpinSectorFallbackRecord``, the symmetry guard) has no levels of
+        its own: its lines, as :meth:`iteration` writes them.
         """
+        from ..models import SpinSectorFallbackRecord
+
+        if isinstance(step, SpinSectorFallbackRecord):
+            self.write("\n".join(spin_sector_fallback_lines(step)))
+            return
         energies = step.energies
         atom_count = len(self.problem.atoms)
         energy_per_atom_ev = energies.total * RYDBERG_TO_EV / max(atom_count, 1)
@@ -3475,6 +4386,10 @@ class ParsecTextReporter:
                 *dynamic_tolerance_lines(step),
             ]
         )
+        # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back.
+        note = getattr(step, "filter_degree_note", ())
+        if note:
+            lines.extend([*note, ""])
         self.write("\n".join(lines))
 
     @staticmethod
@@ -3536,6 +4451,51 @@ class ParsecTextReporter:
                     lines.append(f" {label:34s} : {text}")
             lines.append(" " + "-" * 50)
             lines.append(" (worker rows are seconds summed over the workers)")
+        if "noncollinear_guard_asymmetry" in timings:
+            # test 2 of the guard of a non-collinear loop in the sectors of its k-points (PARSEC_KPOINT_SECTOR_GUARD)
+            from ..acceleration.SCF.spin_sectors import DENSITY_SYMMETRY_TOLERANCE
+
+            lines.append(
+                " K-point sector guard (measured, tolerance"
+                + ("; in the sectors the loop left)" if timings.get("noncollinear_sector_abandoned") else ")")
+            )
+            lines.append(
+                f"   {'Test 2, asymmetry':28s} : {timings['noncollinear_guard_asymmetry']:12.4E}"
+                f"   (largest int |n(g r) - n(r)| [e] or int sum_j |m_j(g r) - (R' m(r))_j| [mu_B];"
+                f" {DENSITY_SYMMETRY_TOLERANCE:.0E})"
+            )
+            if "noncollinear_stability_largest" in timings:
+                # the stability test of the state of the sectors (PARSEC_NONCOLLINEAR_SECTOR_STABILITY)
+                from ..acceleration.SCF.noncollinear_stability import BOUND
+
+                lines.append(
+                    f"   {'Stability, response':28s} : {timings['noncollinear_stability_largest']:12.4E}"
+                    "   (largest eigenvalue of the SCF response to perturbations that break the operations of the"
+                    f" sectors; unstable from {BOUND:g}; {int(timings.get('noncollinear_stability_probes', 0))} probes,"
+                    f" {timings.get('noncollinear_stability_seconds', 0.0):.2f} s)"
+                )
+            if "noncollinear_line_gain" in timings:
+                # PARSEC_NONCOLLINEAR_SECTOR_CONTINUATION=auto: the line search along the top Ritz vector
+                from ..acceleration.SCF.noncollinear_stability import GAIN
+
+                lines.append(
+                    f"   {'Stability, line search':28s} : {timings['noncollinear_line_gain']:12.4E}"
+                    "   (free energy [Ry] below the state of the sectors along the top Ritz vector; a continuation"
+                    f" from {GAIN:g}; largest change {timings.get('noncollinear_line_shift', 0.0):+.4g} Ry,"
+                    f" {int(timings.get('noncollinear_line_points', 0))} points,"
+                    f" {timings.get('noncollinear_line_seconds', 0.0):.2f} s)"
+                )
+        if "noncollinear_frame_left_axis" in timings:
+            # PARSEC_NONCOLLINEAR_GGA_FRAME: the guard of the axis frame (V_xc.noncollinear.NoncollinearFrame)
+            from ..V_xc.noncollinear import GUARD_DEAD_BAND, GUARD_EVALUATIONS, GUARD_MOMENT, GUARD_RATIO
+
+            lines.append(
+                f" NOTE: the magnetization left the axis of the axis frame (PARSEC_NONCOLLINEAR_GGA_FRAME): from XC "
+                f"evaluation {int(timings['noncollinear_frame_left_axis'])} on the local frame (n +- |m|)/2, after "
+                f"{GUARD_EVALUATIONS} evaluations in a row with int |m| >= {GUARD_MOMENT:g} and the second eigenvalue "
+                f"of sum m m^T above {GUARD_RATIO:g} of the first or more than {GUARD_DEAD_BAND:g} of int |m| where "
+                "|sigma| < |m|/2"
+            )
         lines.append("")
         return lines
 
@@ -3551,12 +4511,19 @@ class ParsecTextReporter:
             if result.converged
             else "Maximum SCF iterations reached without convergence."
         )
+        from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
+
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
             *dispersion_report_lines(result),
             # A hybrid functional: the energies of the Fock loop.
             *hybrid_finish_lines(result),
             status,
+            # (the spinors of every k-point: a highest computed spinor occupied in a loop that did not converge)
+            *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             f"Time for self-consistent field [sec] : {elapsed_seconds:10.2f}",
             "",
@@ -3627,6 +4594,8 @@ class ParsecTextReporter:
         counts = [int(value) for value in result.segment_counts]
         states = result.eigenvalues.shape[2]
         worst = float(np.max(result.residual_norms)) if result.residual_norms.size else 0.0
+        # the levels the residual covers, where the sectors of the k-points left their margin states out of the test
+        scope = getattr(result, "residual_scope", None)
         lines = [
             " Band structure (non-self-consistent, Fortran calc_bands)",
             " -------------------------------------------------------",
@@ -3642,7 +4611,7 @@ class ParsecTextReporter:
         lines.extend(
             [
                 "",
-                f" Largest eigenpair residual |H v - e v| : {worst:12.4E} [Ry]",
+                f" Largest eigenpair residual |H v - e v| : {worst:12.4E} [Ry]" + (f" ({scope})" if scope else ""),
             ]
         )
         attempts = getattr(result, "attempts", None)
@@ -3652,11 +4621,42 @@ class ParsecTextReporter:
                 f" CHEBDAV re-solved {retried} k-point(s) with a larger block "
                 f"(up to {int(attempts.max())} attempts) to converge degenerate levels."
             )
-        if worst > 1.0e-2:
-            if self.problem.eigensolver.method == "chebff":
+        from ..SCF.bands import unconverged_band_points
+
+        test = getattr(result, "residual_test", None)
+        failed = unconverged_band_points(
+            result.residual_norms, result.eigenvalues, test, getattr(result, "residual_tested", None)
+        )
+        if np.any(failed):
+            # a converged first solve stopped at its cap before its residual test: name the residual
+            from ..Eigensolvers.eigval import first_solve_extra_cycles
+
+            bad = float(np.nanmax(np.where(failed, np.asarray(result.residual_norms, dtype=float), np.nan)))
+            points = int(np.count_nonzero(np.any(failed, axis=0)))
+            lines.append(
+                f" WARNING: the band levels of {points} of {failed.shape[1]} k-point(s) did not converge: largest "
+                f"residual {bad:.3E} Ry, above Diag_Tolerance ({test:.1E}) times the largest |e| of a k-point;"
+            )
+            lines.append(
+                "          their first solve stopped before its test (on the device after Bands_FF_MaxIter + "
+                f"PARSEC_KPOINT_EXTRA_CYCLES ({first_solve_extra_cycles()}) CHEBFF cycles): raise "
+                "PARSEC_KPOINT_EXTRA_CYCLES or PARSEC_BAND_BUFFER, or loosen Diag_Tolerance."
+            )
+        elif worst > 1.0e-2:
+            from ..SCF.bands import band_convergence_setting
+
+            if self.problem.eigensolver.method == "chebff" and band_convergence_setting() == "off":
                 advice = (
                     "CHEBFF has no convergence test: increase FF_MaxIter and/or "
                     "Chebdav_Degree, or use Eigensolver: chebdav."
+                )
+            elif self.problem.eigensolver.method == "chebff":
+                from ..Eigensolvers.eigval import first_solve_extra_cycles
+
+                advice = (
+                    "the CHEBFF cycles stopped at Bands_FF_MaxIter + PARSEC_KPOINT_EXTRA_CYCLES "
+                    f"({first_solve_extra_cycles()}) before the residual test: raise PARSEC_KPOINT_EXTRA_CYCLES, "
+                    "Bands_FF_MaxIter or Subspace_Buffer_Size."
                 )
             else:
                 advice = (

@@ -39,16 +39,18 @@ from ..Hartree.confined import (
     plan_confined_hartree,
     solve_confined_hartree,
 )
-from ..Laplacian import build_gradient, build_negative_laplacian
+from ..Laplacian import build_negative_laplacian
 from ..Laplacian.nonorthogonal import (
     NonorthogonalLaplacianCoefficients,
     grid_laplacian_coefficients,
 )
 from ..models import PreparationTimings, SinglePointInput
+from ..Pseudopotential.local_filter import apply_local_filters
 from ..V_ion import (
     apply_fourier_filters,
     build_nonlocal_projectors,
     check_core_density,
+    filtered_cores,
     ionic_charge,
     load_pseudopotentials,
     normalize_density,
@@ -63,11 +65,40 @@ from ..V_ion.wire_slab import (
     slab_ewald,
     wire_ion_ion_energy_and_forces,
 )
-from .pbc import PeriodicPreparedSinglePointSystem
+from .pbc import LazyGradient, PeriodicPreparedSinglePointSystem
 
 #: Fortran behaviours that :func:`prepare_wire_slab_single_point` can reproduce
 #: for validation (each is a documented defect, fixed by default).
 FORTRAN_QUIRKS = frozenset({"wire_axis_points", "slab_lowest_plane", "sheet_force"})
+
+#: The switch of the solve of the potential of the Gaussian charges (:func:`gaussian_solve_setting`).
+GAUSSIAN_SOLVE_ENV = "PARSEC_WIRE_SLAB_GAUSSIAN_SOLVE"
+#: The relative residual of that solve under ``auto`` (the conjugate gradients stop at
+#: ``||r|| <= rel ||r_0|| + abs``, ``r_0`` the residual of the start ``n_g``).
+GAUSSIAN_SOLVE_RELATIVE_TOLERANCE = 1.0e-12
+
+
+def gaussian_solve_setting() -> str:
+    """``PARSEC_WIRE_SLAB_GAUSSIAN_SOLVE``: the tolerance of the solve of ``V_G``, the potential of the Gaussian charges of
+    a wire or slab (``ionpot_wire.f90``/``ionpot_slab.f90`` call ``hpotcg`` once per structure, from ``n_g``).
+
+    The error of that solve enters the energy at first order (``-dV sum rho V_G``) and moves with the atoms (the start
+    ``n_g`` moves with them), so the energy over steps of 1e-3 bohr carries its slope: with the Hartree tolerance of the
+    run (relative 1e-7) 7.4e-5 Ry/bohr in F_z of B in an hBN slab, where the force of the Gaussian charges is the
+    derivative of the energy of the converged ``V_G`` within 1.3e-7.
+
+    * ``auto`` (default since 2026-11-22): relative residual 1e-12 (and an absolute one of at most 1e-14, at most 4
+      times the iterations of the run; a solve that stops short keeps what it reached), a deliberate departure from
+      PARSEC 1.5.  The energies change by the error of the former solve.
+    * ``off``: the Hartree settings of the run, as before (bit for bit).
+    """
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(GAUSSIAN_SOLVE_ENV, "auto")
+    if value not in ("auto", "off"):
+        raise ValueError(f"{GAUSSIAN_SOLVE_ENV} must be auto or off, not {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -89,6 +120,9 @@ class WireSlabPreparedSystem(PeriodicPreparedSinglePointSystem):
     charged_sheet_forces: np.ndarray | None = None
     ewald: SlabEwaldTerms | None = None
     fortran_quirks: frozenset = field(default_factory=frozenset)
+    # PARSEC_HARTREE_VARIATIONAL: the parsec_python.Hartree.variational.ConfinedVariationalHartree of a slab whose
+    # Hartree potential is the derivative of its Hartree energy; None keeps the potential of the Poisson solve.
+    hartree_variational: object | None = None
 
     @property
     def periodicity(self) -> int:
@@ -101,7 +135,10 @@ class WireSlabPreparedSystem(PeriodicPreparedSinglePointSystem):
         *,
         raise_on_nonconvergence: bool = True,
     ) -> ConfinedHartreeResult:
-        return solve_confined_hartree(
+        if self.hartree_variational is not None:
+            # the loop passes the V' it was given: the Poisson solution of that density starts the solve
+            initial_potential = self.hartree_variational.electrostatic(initial_potential)
+        result = solve_confined_hartree(
             density,
             self.hartree_plan,
             self.negative_laplacian,
@@ -109,6 +146,9 @@ class WireSlabPreparedSystem(PeriodicPreparedSinglePointSystem):
             initial_potential,
             raise_on_nonconvergence=raise_on_nonconvergence,
         )
+        if self.hartree_variational is None:
+            return result
+        return self.hartree_variational.potential(density, result)
 
 
 def check_atoms_inside(atoms, grid: ConfinedPeriodicGrid) -> None:
@@ -173,6 +213,9 @@ def prepare_wire_slab_single_point(
     pseudopotentials = apply_fourier_filters(
         pseudopotentials, problem.pseudopotentials, float(grid.spacings[0])
     )
+    # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
+    # this grid (Pseudopotential/local_filter.py)
+    pseudopotentials = apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
     laplacian_coefficients: NonorthogonalLaplacianCoefficients = grid_laplacian_coefficients(grid)
     # Symmetrize_Charge_Density: the space group of the wire or slab as
     # permutations of its grid points (symm_scalar of newrho.F90).
@@ -185,11 +228,17 @@ def prepare_wire_slab_single_point(
 
     stage_start = time.perf_counter()
     negative_laplacian = build_negative_laplacian(grid)
-    gradient = build_gradient(grid)
+    # built when first read (k points, bands, meta-GGAs, the forces): a Gamma single point never reads it
+    gradient = LazyGradient(grid)
     hartree_plan = plan_confined_hartree(
         grid, problem.hartree.multipole_order, fortran_quirks=quirks
     )
     finite_difference_seconds = time.perf_counter() - stage_start
+
+    from ..Hartree.variational import confined_variational_hartree_for
+
+    # PARSEC_HARTREE_VARIATIONAL (an unknown value is refused here, before the SCF)
+    hartree_variational = confined_variational_hartree_for(problem, hartree_plan, negative_laplacian)
 
     parts = _atom_dependent_parts(
         problem, grid, pseudopotentials, negative_laplacian, hartree_plan, atoms, quirks
@@ -219,6 +268,7 @@ def prepare_wire_slab_single_point(
         hartree_plan=hartree_plan,
         fortran_quirks=quirks,
         density_symmetry=density_symmetry,
+        hartree_variational=hartree_variational,
         **parts,
     )
 
@@ -250,16 +300,38 @@ def _atom_dependent_parts(
     short_range = short_range_local_potential(
         grid, atoms, pseudopotentials, problem.pseudopotentials
     )
-    # hpotcg starts from the Gaussian density itself (ionpot_wire.f90:223).
-    gaussian_solution = solve_confined_hartree(
-        short_range.gaussian_density,
-        hartree_plan,
-        negative_laplacian,
-        problem.hartree,
-        short_range.gaussian_density,
-    )
+    # hpotcg starts from the Gaussian density itself (ionpot_wire.f90:223); its error enters the energy at first order
+    # and moves with the atoms: a tight solve under PARSEC_WIRE_SLAB_GAUSSIAN_SOLVE=auto (gaussian_solve_setting)
+    if gaussian_solve_setting() == "auto":
+        settings = problem.hartree
+        tight = replace(
+            settings,
+            relative_tolerance=min(float(settings.relative_tolerance), GAUSSIAN_SOLVE_RELATIVE_TOLERANCE),
+            absolute_tolerance=min(float(settings.absolute_tolerance), 1.0e-14),
+            max_iterations=4 * int(settings.max_iterations),
+        )
+        gaussian_solution = solve_confined_hartree(
+            short_range.gaussian_density,
+            hartree_plan,
+            negative_laplacian,
+            tight,
+            short_range.gaussian_density,
+            raise_on_nonconvergence=False,
+        )
+    else:
+        gaussian_solution = solve_confined_hartree(
+            short_range.gaussian_density,
+            hartree_plan,
+            negative_laplacian,
+            problem.hartree,
+            short_range.gaussian_density,
+        )
     gaussian_potential = gaussian_solution.potential
     ionic_potential = short_range.potential - gaussian_potential
+    # the tail of every UPF table beyond its split out to 10 bohr, over the images along the periodic directions
+    from ..V_ion.upf_tail import add_real_space_tail
+
+    ionic_potential = add_real_space_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     if problem.charged_sheets:
         ionic_potential = ionic_potential + charged_sheet_potential(grid, problem.charged_sheets)
     local_ionic_seconds = time.perf_counter() - stage_start
@@ -296,7 +368,8 @@ def _atom_dependent_parts(
     core_density = check_core_density(
         superpose_atomic_density(
             grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors, core=True
-        )
+        ),
+        clip=not filtered_cores(pseudopotentials),
     )
     core_density_seconds = time.perf_counter() - stage_start
 

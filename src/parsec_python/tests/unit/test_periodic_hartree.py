@@ -120,6 +120,29 @@ class SolvePeriodicHartreeTests(unittest.TestCase):
         )
         np.testing.assert_allclose(warm.potential, cold.potential, atol=1.0e-9)
 
+    def test_a_warm_start_at_the_round_off_floor_converges(self) -> None:
+        # A tolerance below the attainable accuracy (1e-7 ||r_0|| for a start already near the solution, as an SCF at
+        # 1e-10 Ry gives) that the budget ends before (as a breakdown would): the best iterate counts as converged
+        # where its true residual is within the round-off of a product, instead of an error (before: not converged).
+        from parsec_python.Hartree.poisson import _ROUND_OFF_FLOOR_FACTOR
+
+        grid = _cubic_grid(8.0, 0.5)
+        operator = build_negative_laplacian(grid)
+        rng = np.random.default_rng(5)
+        density = rng.normal(size=grid.size)
+        density -= density.mean()
+        cold = solve_periodic_hartree(density, grid, operator, settings=_TIGHT_SETTINGS)
+        start = cold.potential + 1.0e-13 * rng.normal(size=grid.size)
+        strict = HartreeSettings(relative_tolerance=1.0e-7, absolute_tolerance=1.0e-25, max_iterations=40)
+        warm = solve_periodic_hartree(density, grid, operator, settings=strict, initial_potential=start)
+        self.assertTrue(warm.converged)
+        floor = (
+            _ROUND_OFF_FLOOR_FACTOR * np.finfo(float).eps * float(abs(operator).sum(axis=1).max())
+            * float(np.linalg.norm(warm.potential))
+        )
+        self.assertLessEqual(warm.residual_norm, floor)
+        np.testing.assert_allclose(warm.potential, cold.potential, atol=1.0e-9)
+
     def test_rejects_mismatched_operator_shape(self) -> None:
         grid = _cubic_grid(8.0, 0.5)
         wrong_operator = build_negative_laplacian(_cubic_grid(6.0, 0.5))

@@ -259,6 +259,59 @@ class BlochTermTests(unittest.TestCase):
                 bare = KPointKohnShamHamiltonian(laplacian, gradient, potential, _empty_projectors(size), k_point)
                 self.assertEqual(bare.spectral_margin, 0.0)
 
+    def test_targeted_bound_covers_a_vtau_spike(self) -> None:
+        """PARSEC_META_GGA_FILTER_BOUND=targeted: the host bound covers the spectrum and is tighter than gershgorin."""
+
+        from unittest import mock
+
+        from parsec_python.Eigensolvers.spectral_bounds import lanczos_upper_bound
+
+        for name, grid, _ in _grids():
+            with self.subTest(grid=name):
+                gradient = build_gradient(grid)
+                laplacian = build_negative_laplacian(grid)
+                size = grid.size
+                rng = np.random.default_rng(12)
+                k_point = np.array([0.23, -0.17, 0.08])
+                vtau = 0.3 + 0.1 * rng.random(size)
+                vtau[size // 3] = 400.0
+                flux = tuple(0.05 * rng.standard_normal(size) for _ in range(3))
+                potential = 0.2 * rng.standard_normal(size)
+                hamiltonian = KPointKohnShamHamiltonian(
+                    laplacian, gradient, potential, _empty_projectors(size), k_point,
+                    kinetic_potential=vtau, gradient_flux=flux,
+                )
+                terms = _dense_terms(gradient, k_point, vtau, flux)
+                dense = (
+                    laplacian.toarray()
+                    + 1j * 0.0
+                    + np.diag(potential + float(k_point @ k_point))
+                    - 2j * sum(k_point[axis] * gradient[axis].toarray() for axis in range(3))
+                    + terms
+                )
+                top = float(np.max(np.linalg.eigvalsh(dense)))
+                from parsec_python.acceleration.Eigensolvers.chebff_spinor import (
+                    _CountingOperator,
+                    _lanczos_upper_bound,
+                    _Stats,
+                )
+                from parsec_python.acceleration.Hamiltonian.device_bloch import DeviceBlochConverter, NumpyArrayBackend
+
+                bounds, device_bounds = {}, {}
+                for policy in ("targeted", "gershgorin", "lanczos"):
+                    with mock.patch.dict("os.environ", {"PARSEC_META_GGA_FILTER_BOUND": policy}):
+                        operator = hamiltonian.as_linear_operator()
+                        self.assertEqual(hasattr(operator, "spectral_start_vector"), policy == "targeted")
+                        bounds[policy] = lanczos_upper_bound(operator, steps=8, rng=np.random.default_rng(3)).upper_bound
+                        # the device k-point solve (the NumPy double of its operator)
+                        device = DeviceBlochConverter(NumpyArrayBackend()).operator(hamiltonian)
+                        counted = _CountingOperator(device, _Stats(None))
+                        device_bounds[policy], _ = _lanczos_upper_bound(np, counted, size, 6, np.random.default_rng(1))
+                for values in (bounds, device_bounds):
+                    self.assertGreaterEqual(values["targeted"], top)
+                    self.assertLess(values["targeted"], values["gershgorin"])
+                np.testing.assert_allclose(hamiltonian.spectral_start_vector.max(), hamiltonian.spectral_margin)
+
     def test_restart_run_of_a_periodic_meta_gga_is_refused(self) -> None:
         from parsec_python.Input import UnsupportedParsecOptionError
 
@@ -414,9 +467,10 @@ class PeriodicLoopTests(unittest.TestCase):
         self.environment.stop()
         shutil.rmtree(self.directory, ignore_errors=True)
 
-    def system(self, *, extra="", criterion=1e-7, name="parsec.in"):
+    def system(self, *, extra="", criterion=1e-7, name="parsec.in", species=""):
         path = self.directory / name
-        path.write_text(SILICON.format(extra=extra, criterion=criterion))
+        text = SILICON.format(extra=extra, criterion=criterion)
+        path.write_text(text.replace("Core_Cutoff_Radius: 2.2\n", "Core_Cutoff_Radius: 2.2\n" + species))
         return prepare_periodic_single_point(parse_parsec_input(path).problem)
 
     def test_gamma_loop_is_the_one_point_bloch_loop(self) -> None:
@@ -444,8 +498,16 @@ class PeriodicLoopTests(unittest.TestCase):
         # the unpolarized loop.  Without it the spin loop's spectrum sits ~1 Ry lower, its largest Ritz value near
         # 0 Ry, where the adaptive bound's ratio of Ritz values to the previous bound jumps, and the loop stalls
         # (150 iterations, the same energy to 1e-11 Ry; 52 with the default smart bound).
+        # The spin run starts from equal channels (Initial_Spin_Polarization 0): from the default start of 0.1 the
+        # local magnetization of SCAN on this coarse cell (h 0.6) is a soft mode that the loop does not damp below
+        # residuals of 1e-6 to 5e-6 Ry on the tables filtered to the grid (PARSEC_LOCAL_FILTER=all, the default; the
+        # channels' levels stay 1e-5 to 8e-5 Ry apart for 600 iterations at an energy 2.5e-10 Ry above that of the
+        # unpolarized loop), 1.1e-7 on the file's tables; PBE damps it in 13 iterations.  Equal channels stay equal
+        # (the filter and the loop treat them alike) and the test is about the two equal channels.
         spin = self.system(
-            extra=TWO_KPOINTS + rule + "\nSpin_Polarization: .true.\nZero_Average_Vxc: .true.", name="spin.in"
+            extra=TWO_KPOINTS + rule + "\nSpin_Polarization: .true.\nZero_Average_Vxc: .true.",
+            name="spin.in",
+            species="Initial_Spin_Polarization: 0.0\n",
         )
         from parsec_python.Grid import kpoint_sampling
 

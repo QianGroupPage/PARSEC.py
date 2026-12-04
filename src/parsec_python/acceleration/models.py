@@ -77,6 +77,20 @@ class BackendStatistics:
     initial_cleanup_seconds: float = 0.0
     initial_block_orth_calls: int = 0
     initial_block_orth_fallbacks: int = 0
+    # The pseudo-atomic start of first solves (PARSEC_ATOMIC_START): its build and Ritz seconds and the solves it began.
+    atomic_start_build_seconds: float = 0.0
+    atomic_start_seconds: float = 0.0
+    atomic_start_solves: int = 0
+    atomic_start_refusal: str = ""
+    # ... and the first solves whose start it refused after its Ritz step (atomic_start_worse: the random start instead)
+    atomic_start_fallbacks: int = 0
+    # ... and the growths of such a first solve that started from random vectors all the same
+    atomic_start_growth_random: int = 0
+    atomic_start_partial: int = 0
+    # the CHEBDAV first solves probed for members of degenerate levels and the levels they added
+    chebdav_completion_probes: int = 0
+    chebdav_completion_levels: int = 0
+    chebdav_completion_injections: int = 0
     subspace_bound_seconds: float = 0.0
     subspace_filter_seconds: float = 0.0
     subspace_orthogonalization_seconds: float = 0.0
@@ -127,6 +141,16 @@ class BackendStatistics:
             initial_cleanup_seconds=float(self.initial_cleanup_seconds),
             initial_block_orth_calls=int(self.initial_block_orth_calls),
             initial_block_orth_fallbacks=int(self.initial_block_orth_fallbacks),
+            atomic_start_build_seconds=float(self.atomic_start_build_seconds),
+            atomic_start_seconds=float(self.atomic_start_seconds),
+            atomic_start_solves=int(self.atomic_start_solves),
+            atomic_start_refusal=str(self.atomic_start_refusal),
+            atomic_start_fallbacks=int(self.atomic_start_fallbacks),
+            atomic_start_growth_random=int(self.atomic_start_growth_random),
+            atomic_start_partial=int(self.atomic_start_partial),
+            chebdav_completion_probes=int(self.chebdav_completion_probes),
+            chebdav_completion_levels=int(self.chebdav_completion_levels),
+            chebdav_completion_injections=int(self.chebdav_completion_injections),
             subspace_bound_seconds=float(self.subspace_bound_seconds),
             subspace_filter_seconds=float(self.subspace_filter_seconds),
             subspace_orthogonalization_seconds=float(

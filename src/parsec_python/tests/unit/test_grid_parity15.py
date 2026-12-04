@@ -27,6 +27,7 @@ from parsec_python.Grid.pbc import (
     GeneralPeriodicGrid,
     PeriodicRealSpaceGrid,
     adjust_step,
+    adjusted_steps,
     build_periodic_grid,
     fortran_grid_counts,
     fortran_points_per_axis,
@@ -145,6 +146,31 @@ class AdjustStepTests(unittest.TestCase):
                 np.testing.assert_allclose(steps, np.asarray(sides) / points, rtol=0.0, atol=1.0e-15)
                 grid = build_periodic_grid(PeriodicCell(np.diag(sides)), settings)
                 self.assertEqual(grid.points_per_axis.tolist(), counts)
+
+    def test_a_translation_a_rounding_off_its_fraction_settles(self) -> None:
+        # an atom pair at 4.401000000000001 and 11.999000000000001 of a 16 bohr side swapped by a mirror:
+        # 0.025 + 1.3e-16, whose commensurate step 0.4 + 2e-15 is never within parsec_tol of 16/40 (PARSEC 1.5
+        # loops there); the loop of the translations as their fractions takes the grid of the rounded input
+        pair = (4.401000000000001 + 11.999000000000001) / 16.0 - 1.0
+        self.assertNotEqual(pair, 0.025)
+        rounded = adjusted_steps([8.0, 8.0, 16.0], 0.4, [(), (), (0.025,)])
+        self.assertEqual(adjusted_steps([8.0, 8.0, 16.0], 0.4, [(), (), (pair,)]), rounded)
+        self.assertEqual(rounded, ([20, 20, 40], [0.4, 0.4, 0.4]))
+        self.assertEqual(adjusted_steps([16.0, 8.0, 8.0], 0.4, [(pair,), (), ()])[0], [40, 20, 20])
+        # a denominator beyond the snapped fractions of the space group (1/50 of 20 bohr off by the last place of
+        # the side): the relative slack of the last loop, here the counts of the fraction itself
+        tau = 1.0 / 50.0 + float(np.spacing(20.0)) / 20.0
+        self.assertEqual(adjusted_steps([20.0] * 3, 0.4, [(tau,), (), ()])[0], [50, 50, 50])
+        self.assertEqual(adjusted_steps([20.0] * 3, 0.4, [(0.02,), (), ()])[0], [50, 50, 50])
+        # without the slack the fraction 1/40 still settles the pair, 1/50 nothing
+        with mock.patch("parsec_python.Grid.pbc._ROUND_OFF_SETTLE", 0.0):
+            self.assertEqual(adjusted_steps([8.0, 8.0, 16.0], 0.4, [(), (), (pair,)]), rounded)
+            with self.assertRaisesRegex(ValueError, "do not settle"):
+                adjusted_steps([20.0] * 3, 0.4, [(tau,), (), ()])
+            # PARSEC 1.5's loop alone (no fractions, no slack): every input that settles there keeps its bits
+            with mock.patch("parsec_python.Grid.pbc._simple_fraction", lambda value: value):
+                with self.assertRaisesRegex(ValueError, "do not settle"):
+                    adjusted_steps([8.0, 8.0, 16.0], 0.4, [(), (), (pair,)])
 
 
 class OrthorhombicGridTests(unittest.TestCase):

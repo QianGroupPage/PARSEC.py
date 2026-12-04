@@ -322,6 +322,36 @@ class BlochExchangeTests(unittest.TestCase):
             np.testing.assert_allclose(operator.apply(block, scaled=False), applied, rtol=0.0, atol=1.0e-12)
             self.assertLess(operator.asymmetry, 1.0e-12)
 
+    def test_the_ace_of_a_singular_exchange_matrix_is_that_of_its_range(self) -> None:
+        """A semidefinite kernel can leave ``M = -U^H W`` singular (``M u = 0`` with ``W u = 0``): the Cholesky factor
+        fails, and the ACE of the range of ``M`` reproduces ``W`` on the block; an indefinite ``M`` is refused."""
+
+        grid = _grid((4.0, 4.0, 4.0))
+        blocks = [_smooth_orbitals(grid, 4, seed=40)]
+        orbital_set = bloch_orbital_set(
+            np.zeros((1, 3)), np.array([1.0]), blocks, [np.array([1.0, 1.0, 0.0, 0.0])], 2.0, GridBox(grid)
+        )
+        applied = np.array(apply_bloch_exchange(orbital_set, _potentials(grid)).applied[0])
+        # the exchange Q V_x Q with Q the projector off U d (semidefinite, and zero on U d): W' = Q W P with P the
+        # projector off d in the block, M' = P M P singular
+        direction = np.array([0.6, 0.0, 0.8, 0.0])
+        projector = np.eye(4) - np.outer(direction, direction)
+        along = blocks[0] @ direction
+        singular = applied @ projector
+        singular -= np.outer(along, along.conj() @ singular)
+        # (and M' a round-off below zero along d, so that the Cholesky factorization fails for sure)
+        singular += 1.0e-12 * float(np.abs(singular).max()) * np.outer(along, direction)
+        with self.assertRaises(np.linalg.LinAlgError):
+            np.linalg.cholesky(-(blocks[0].conj().T @ singular))
+        operator = compress_bloch_exchange(blocks[0], singular, fraction=0.25)
+        self.assertEqual(operator.rank, 3)
+        scale = float(np.abs(singular).max())
+        np.testing.assert_allclose(operator.apply(blocks[0], scaled=False), singular, rtol=0.0, atol=1.0e-10 * scale)
+        indefinite = applied.copy()
+        indefinite[:, 3] = 10.0 * scale * blocks[0][:, 3]
+        with self.assertRaises(np.linalg.LinAlgError):
+            compress_bloch_exchange(blocks[0], indefinite)
+
     def test_a_mesh_that_is_not_time_reversal_reduced_is_refused(self) -> None:
         grid = _grid((4.0, 4.0, 4.0))
         b1 = 2.0 * np.pi / 4.0
@@ -426,6 +456,65 @@ class KPointSamplingTests(unittest.TestCase):
         problem.kpoint_weights = np.full(5, 0.2)
         with self.assertRaises(NotImplementedError):
             mesh_counts(problem)
+
+    def test_the_note_of_a_metal_counts_the_points_of_a_generalized_grid(self) -> None:
+        from types import SimpleNamespace
+
+        from parsec_python.SCF.hybrid_periodic import BlochExchange
+
+        records = []
+        for mesh, points in ((np.array([[1, 0, 0], [1, 2, 0], [0, 0, 2]]), 4), ((2, 2, 2), 8)):
+            engine = SimpleNamespace(mesh=mesh, k_points=np.zeros((3, 3)), stars=None)
+            result = SimpleNamespace(occupations=np.array([1.0, 0.5, 0.0]))
+            BlochExchange.after_loop(engine, None, result, callback=records.append)
+            self.assertEqual(records[-1].mesh_points, points)
+            self.assertEqual(records[-1].route, "pairs_partly_filled")
+
+    def test_generalized_grids_are_found_from_their_points(self) -> None:
+        from parsec_python.Grid.generalized_kgrid import grid_labels, hermite_normal_form
+        from parsec_python.SCF.hybrid_periodic import full_mesh_counts, mesh_text, uniform_grid_superlattice
+
+        rng = np.random.default_rng(3)
+        lattice = np.array([[0.0, 5.13, 5.13], [5.13, 0.0, 5.13], [5.13, 5.13, 0.0]])
+        reciprocal = 2.0 * np.pi * np.linalg.inv(lattice).T
+        for columns, shift in (
+            ([[1, 1, 0], [1, -1, 0], [0, 0, 1]], (0, 0, 0)),
+            ([[2, 0, 0], [1, 2, 0], [1, 1, 3]], (1, 0, 0)),
+            ([[-1, 1, 1], [1, -1, 1], [1, 1, -1]], (1, 1, 1)),
+            ([[2, 1, 0], [0, 3, 0], [0, 1, 4]], (0, 1, 1)),
+        ):
+            superlattice = hermite_normal_form(np.array(columns).T)
+            labels = grid_labels(superlattice, shift)
+            fractions = labels / (2.0 * labels.shape[0])
+            # any order, any representative of each class modulo the reciprocal lattice
+            moved = fractions[rng.permutation(len(fractions))] + rng.integers(-2, 3, size=fractions.shape)
+            np.testing.assert_array_equal(uniform_grid_superlattice(moved), superlattice)
+            # the time-reversal representatives of the grid and their partners: the exchange's superlattice
+            k_points, _weights = time_reversal_reduced(fractions @ reciprocal, np.full(len(fractions), 1.0), lattice)
+            from parsec_python.V_xc.bloch_exchange import time_reversal_partners
+
+            partners = time_reversal_partners(k_points, reciprocal)
+            found = full_mesh_counts(k_points, partners, reciprocal)
+            np.testing.assert_array_equal(found, superlattice)
+            self.assertIn(f"generalized grid of {len(fractions)} points", mesh_text(found))
+            # a point missing (of more than two: one point is the grid of one point), a point twice, one off the grid
+            if len(moved) > 2:
+                self.assertIsNone(uniform_grid_superlattice(moved[:-1]))
+            twice = moved.copy()
+            twice[-1] = twice[0] + 1.0
+            self.assertIsNone(uniform_grid_superlattice(twice))
+            off = moved.copy()
+            off[-1] += 0.013
+            self.assertIsNone(uniform_grid_superlattice(off))
+        # a Monkhorst-Pack mesh stays the counts (its bits)
+        mesh = np.array([[i / 3.0, j / 2.0, 0.0] for i in range(3) for j in range(2)])
+        from parsec_python.V_xc.bloch_exchange import time_reversal_partners
+
+        k_points, _weights = time_reversal_reduced(mesh @ reciprocal, np.full(6, 1.0 / 6.0), lattice)
+        partners = time_reversal_partners(k_points, reciprocal)
+        self.assertEqual(full_mesh_counts(k_points, partners, reciprocal), (3, 2, 1))
+        with self.assertRaises(NotImplementedError):
+            full_mesh_counts(np.array([[0.1, 0.0, 0.0], [0.37, 0.0, 0.0]]) @ reciprocal, np.zeros(2, bool), reciprocal)
 
 
 def _h2_problem(functional="pbe0", spin=False, **extra):
@@ -638,6 +727,52 @@ Correlation_Type: pbe0
         self.assertIn("x_gamma extrapolation: all components", text)
         self.assertIn("Band gap (direct)", text)
         self.assertIn("Converged eigenvalues by k-point", text)
+
+    @mock.patch.dict(os.environ, {"PARSEC_HYBRID_KPOINT_WEDGE": "off"})
+    def test_generalized_grid_runs_its_pairs_with_the_kernel_of_its_superlattice(self) -> None:
+        from parsec_python.cli import main
+        from parsec_python.Grid.kpoints import kpoint_sampling
+
+        extra = (
+            "Kpoint_Method: generalized\nbegin Kpoint_Superlattice\n1 1 0\n1 -1 0\n0 0 2\nend Kpoint_Superlattice\n"
+            "Exx_Tolerance: 1e-7 Ry\nConvergence_Criterion: 1e-6 Ry\n"
+        )
+        translation = self.translation(extra=extra)
+        problem = translation.problem
+        self.assertEqual(len(problem.kpoints), 4)
+        np.testing.assert_allclose(problem.kpoint_weights, 0.25)
+        k_points, _weights = kpoint_sampling(problem)
+        self.assertEqual(len(k_points), 4)  # every point its own partner
+        notes = translation.warnings
+        self.assertTrue(any("a hybrid functional runs its time-reversal pairs" in note for note in notes))
+        code = main([str(self.directory / "parsec.in"), "--quiet", "--no-archive"])
+        self.assertEqual(code, 0)
+        text = (self.directory / "parsec.out").read_text()
+        self.assertIn("Fock loop converged", text)
+        self.assertIn("generalized k-grid of 4 points (superlattice 1 1 0; 0 2 0; 0 0 2)", text)
+        self.assertIn("4 k-points of the time-reversal-reduced mesh (generalized grid of 4 points", text)
+
+    def test_the_wedge_of_a_generalized_grid_gives_the_energy_of_its_pairs(self) -> None:
+        import re
+
+        from parsec_python.cli import main
+
+        extra = (
+            "Kpoint_Method: generalized\nKpoint_Min_Distance: 9 bohr\n"
+            "Exx_Tolerance: 1e-9 Ry\nConvergence_Criterion: 1e-9 Ry\n"
+        )
+        energies, texts = {}, {}
+        for value in ("on", "off"):
+            with mock.patch.dict(os.environ, {"PARSEC_HYBRID_KPOINT_WEDGE": value}):
+                translation = self.translation(extra=extra)
+                code = main([str(self.directory / "parsec.in"), "--quiet", "--no-archive"])
+            self.assertEqual(code, 0)
+            texts[value] = (self.directory / "parsec.out").read_text()
+            energies[value] = float(re.findall(r"Total Energy =\s*(-?[0-9.]+)", texts[value])[-1])
+            self.assertEqual(translation.problem.hybrid_kpoint_wedge, value == "on")
+        self.assertIn("k-points of the irreducible wedge", texts["on"])
+        self.assertIn("k-points of the time-reversal-reduced mesh", texts["off"])
+        self.assertAlmostEqual(energies["on"], energies["off"], delta=1.0e-7)
 
     def test_exchange_keywords_of_periodic_cells_are_refused_for_clusters_and_bulk(self) -> None:
         from parsec_python.Input import UnsupportedParsecOptionError

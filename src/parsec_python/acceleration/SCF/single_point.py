@@ -31,6 +31,11 @@ class AcceleratedPreparedSinglePointSystem:
     backend_info: BackendInfo
     eigenproblem_solver: Callable[..., object] | None = None
     hartree_solver: Callable[..., object] | None = None
+    # PARSEC_HARTREE_VARIATIONAL: the parsec_python.Hartree.variational.VariationalHartree
+    # of ``hartree_solver``, whose atomic tail the forces then differentiate;
+    # ``None`` where the potential is that of the Poisson solve (the field of
+    # ``reference`` is not read).
+    hartree_variational: object | None = None
     orbital_density_builder: Callable[..., object] | None = None
     xc_evaluator: Callable[..., object] | None = None
     # ``evaluate_spin_xc`` of the loop of two spin channels; ``None`` keeps
@@ -50,6 +55,15 @@ class AcceleratedPreparedSinglePointSystem:
     # are ``None`` where the preparation does not support moving atoms.
     geometry_updater: Callable[..., object] | None = None
     projector_gradients: Callable[[], object] | None = None
+    # The point group the moved atoms must keep: the reduction the
+    # preparation detected, which ``geometry_updater`` checks every new
+    # structure against (``Forces.local_device.sector_atom_images`` for a
+    # cluster, ``Forces.sector_symmetry.check_sector_atoms`` for a cell in
+    # sectors).  A cluster keeps it where its orbitals take the full grid,
+    # so it can differ from the reduction of the symmetry sectors; read by
+    # ``Forces.sector_symmetry.sector_force_tolerance_refusal``.  ``None``
+    # without a group.
+    move_symmetry_reduction: object | None = None
     # Stage, thread, start and end of every stage of the preparation, in
     # seconds from its entry and in the order of the starts.  Stages of
     # different threads overlap: a timeline, not a sum.
@@ -75,6 +89,13 @@ class AcceleratedPreparedSinglePointSystem:
     # sectors goes back to the full grid when its occupations are
     # fractional (driver._SpinSectorFallback); ``None`` everywhere else.
     spin_sector_fallback: object | None = None
+    # PARSEC_PERIODIC_SPIN_SECTOR_FLOOR: a spin-polarized cell that the floor keeps on the full grid (the run says so
+    # where it ends with a partly filled pair of degenerate levels, driver._say_floor_doublet).
+    spin_floor_full_grid: bool = False
+    # PARSEC_SPIN_FLIP_SYMMETRY=auto: the operation that carries the up channel
+    # onto the down channel (.spin_flip.SpinFlipOperation); the spin loop then
+    # solves the up channel alone.  ``None`` everywhere else.
+    spin_flip: object | None = None
     # A meta-GGA: its orbital term in the device Hamiltonians and tau where
     # the orbitals are (Hamiltonian.meta_gga_device.DeviceMetaGGA); ``None``
     # without a meta-GGA and on the CPU backends, which add the host term.
@@ -134,6 +155,17 @@ class AcceleratedPreparedSinglePointSystem:
             raise NotImplementedError(
                 "this accelerated system holds no exact-exchange operator in its Hamiltonians"
             )
+        if getattr(self.exchange_device, "full_grid_term", None) is not None:
+            # (a hybrid on the full grid of a CPU backend: its term beside the bound host Hamiltonian, SCF/host_hybrid.py)
+            from .host_hybrid import host_exchange_hamiltonian
+
+            return host_exchange_hamiltonian(
+                self._bound_hamiltonian(effective_potential, hubbard, kinetic_potential, gradient_flux),
+                self.exchange_device,
+            )
+        return self._bound_hamiltonian(effective_potential, hubbard, kinetic_potential, gradient_flux)
+
+    def _bound_hamiltonian(self, effective_potential, hubbard, kinetic_potential, gradient_flux) -> BoundHamiltonian:
         device = self.hubbard_device
         if device is not None:
             return device.hamiltonian(self.backend, effective_potential, hubbard)
@@ -198,6 +230,41 @@ class AcceleratedPreparedSinglePointSystem:
             return tau, tuple(components)
         reduced = self._vector_fields().reduce(np.stack(components))
         return tau, tuple(scalar.field(np.ascontiguousarray(row)) for row in reduced)
+
+    @property
+    def evaluate_meta_gga_start_xc(self):
+        """The reference system's PBE of the start density of a meta-GGA loop, in the layout of the SCF's fields.
+
+        A periodic cell has this hook (``SCF.pbc``, with its zero-average shift); on the orbits of the sectors
+        (``PARSEC_GAMMA_META_GGA_SECTORS``) the density is expanded for it and the potential reduced again, as the
+        loop does for a system without the hook (``SCF.meta_gga.MetaGGALoop.start_xc``).  A system without it
+        (a cluster) has no such attribute here either, and the full grid takes the hook itself.
+        """
+
+        return self._start_xc_hook("evaluate_meta_gga_start_xc", ("potential",))
+
+    @property
+    def evaluate_meta_gga_start_spin_xc(self):
+        """The spin counterpart of :attr:`evaluate_meta_gga_start_xc` (both channels)."""
+
+        return self._start_xc_hook("evaluate_meta_gga_start_spin_xc", ("potential_up", "potential_down"))
+
+    def _start_xc_hook(self, name: str, potentials: tuple[str, ...]):
+        hook = getattr(self.reference, name, None)
+        if not callable(hook):
+            # (raised here, __getattr__ looks in the reference, which has none either)
+            raise AttributeError(name)
+        scalar = self.scalar_field_adapter
+        if scalar is None:
+            return hook
+
+        def evaluate(*densities):
+            from dataclasses import replace
+
+            result = hook(*(scalar.to_full(density) for density in densities))
+            return replace(result, **{field: scalar.from_full(getattr(result, field)) for field in potentials})
+
+        return evaluate
 
     def _vector_fields(self):
         from ..Hamiltonian.meta_gga_device import orbit_vector_fields
@@ -271,6 +338,11 @@ def materialize_wavefunctions(system, result) -> None:
     result.  An ionic loop leaves it to the end of the last structure.
     """
 
+    if getattr(system.backend, "symmetry_eigensolver", None) is not None and system.backend_info.selected != "cupy":
+        # the sector orbitals of a CPU backend (PARSEC_CPU_SECTORS), on the host
+        from ..Eigensolvers.host_sectors import materialize_host_wavefunctions
+
+        materialize_host_wavefunctions(system, result)
     if system.backend_info.selected == "cupy":
         from time import perf_counter
 
@@ -295,6 +367,16 @@ def materialize_wavefunctions(system, result) -> None:
             )
             if callable(ensure) and getattr(wavefunctions, "sector_handovers", None):
                 ensure()
+            # A level shared at the end of the window (PARSEC_WEIGHTED_STATE_COUNT=auto) lists States_Num whole states;
+            # parsec.dat takes every partner of its solved states instead, whose orbitals give the density of the run
+            # (whole_partner_states; the listing of the result is kept).
+            whole = whole_partner_states(wavefunctions)
+            channels_before = getattr(result, "spin", None)
+            channel_whole = (
+                None
+                if channels_before is None
+                else tuple(whole_partner_states(channel.wavefunctions) for channel in channels_before)
+            )
             if callable(materialize_host):
                 result.wavefunctions = materialize_host()
             elif callable(materialize):
@@ -313,11 +395,43 @@ def materialize_wavefunctions(system, result) -> None:
                     replace(channels[0], wavefunctions=host[:, :count]),
                     replace(channels[1], wavefunctions=host[:, count:]),
                 )
+            if whole is not None:
+                result.parsec_dat_states = whole
+            if channel_whole is not None and any(item is not None for item in channel_whole):
+                result.parsec_dat_channel_states = channel_whole
             timing_stats = getattr(system.backend, "timing_stats", None)
             if timing_stats is not None:
                 timing_stats.final_wavefunction_download_seconds += (
                     perf_counter() - started
                 )
+
+
+def whole_partner_states(wavefunctions):
+    """``(levels, occupations, host orbitals)`` of every partner of each solved state of orbitals whose last level
+    shares the states left of ``States_Num`` (``CuPySymmetryOrbitals.whole_levels``, PARSEC_WEIGHTED_STATE_COUNT=auto),
+    ``None`` otherwise.
+
+    The listing of such a result holds exactly ``States_Num`` whole states, while the density of the run holds the
+    shares of every partner of the shared level; these partners are the states whose orbitals give that density
+    (``parsec.dat``: ``Output.parsec_dat.result_channels``), each with its part of the occupation of its solved state
+    (a share s of a state of weight w at the Fermi occupation f gives each of its w partners s f / w,
+    ``SCF.single_point._whole_levels``), so that they add up to the electrons.
+    """
+
+    from dataclasses import is_dataclass
+
+    whole = getattr(wavefunctions, "whole_levels", None)
+    if whole is None or not is_dataclass(wavefunctions) or not callable(getattr(wavefunctions, "to_full_host", None)):
+        return None
+    levels, occupations, weights = whole
+    partners = replace(
+        wavefunctions, state_weights=np.asarray(weights, dtype=np.int64), state_occupations=None, whole_levels=None
+    )
+    return (
+        np.asarray(levels, dtype=np.float64),
+        np.asarray(occupations, dtype=np.float64),
+        np.asarray(partners.to_full_host(), dtype=np.float64),
+    )
 
 
 def _final_state_counts(symmetry_eigensolver, symmetry_state) -> str:

@@ -23,11 +23,19 @@ half the cell), divided into its symmetry sectors; with k-points the ranks form 
   (`Use_Fortran_Routines: .false.` with a zero `Monkhorst_Pack_Shift`). At 18 points per edge the 24 symmorphic
   operations (Td about an atom) map the grid onto itself; with time reversal they give the same wedge as the full
   group: 4, 4 and 10 points for 2x2x2, 3x3x3 and 4x4x4 on a cubic supercell. The density is symmetrized with them.
+  Since 2026-11-19 a single point with a 2x2x2 mesh in a process of one GPU (`run_case.py`, whose default is
+  `--gpus 1`) runs instead as the Gamma point of the cell doubled along each axis where the size floor and the
+  estimated difference of the two kinetic forms allow it (`PARSEC_KPOINT_SUPERCELL=auto`, with a NOTE; n = 2: an
+  estimated 2.2e-3 eV per atom from the k-points); `--mpi` (`run_mpi_kpoints.py`, the tables below) and several GPUs
+  in one process keep the k-points.
 
 The defaults that matter for bulk cells (since November 2026): the later-SCF filter takes PARSEC 1.5's smart lower
 bound, and the local potential has PARSEC 1.5's zero average (with the energy's `E_alpha`) and the
 exchange-correlation potential its zero average (`Zero_Average_Vxc`). Total energies are those of the earlier
-convention; eigenvalues and the Fermi level are now those of Fortran PARSEC 1.5.
+convention; eigenvalues are now those of Fortran PARSEC 1.5. So is the Fermi level wherever the count of electrons
+fixes it; in a gap Fortran prints the level where its bisection stops, anywhere the thermal tails are below its
+tolerance of 1e-10, and this code the root of the count (`PARSEC_FERMI_GAP_ROOT`, default `on`; `off` keeps the level
+of the bisection).
 
 ## Running
 
@@ -54,7 +62,11 @@ Every run is a first calculation in a new process (no SCF or symmetry cache), wi
 storage and one warm-up run per allocation; program time is the code's own wall time from start to the end of the
 SCF. GPU memory is the largest nvidia-smi reading of any GPU (it includes CuPy's pool cache), host memory the largest
 resident memory of any rank. Code: the round's integration head (244c4ccd for most rows, d1391c63 for n = 9 and
-k3 n = 7; the two differ in no code path these runs take).
+k3 n = 7; the two differ in no code path these runs take). All tables below predate 22 November 2026, since when a
+`martins_new` projector is zero beyond the largest cutoff radius of its channels (`PARSEC_PROJECTOR_TAIL=auto`;
+`off` restores the former projector): the carbon projector of these inputs changes by 2.1e-5 of its size and the
+energy per atom by 1.1e-7 Ry ("Energy per atom" below); the cubic-spline default of that day does not reach these
+inputs, which name `Cubic_Spline`.
 
 ### Gamma point
 
@@ -177,6 +189,8 @@ projectors of one atom per orbit give those of every atom within 1e-14 (8 and 64
 (512). At n = 16 the SCF is 30.2 s instead of 142.9 s (the first eigensolve 11.7 s instead of 70.7, a later step
 2.8 s instead of 11.8): the projectors of every atom in each of the ten sectors had cost more than the stencil. The
 setup is now the larger part (n = 20: 70.2 s of 195.5, of it 8.2 s the density instead of 36.4).
+With the defaults of 2026-11-21, among them the runner's 24 MiB floor for sharing a sector among the GPUs of a rank
+(`PARSEC_CUPY_SECTOR_POOL_MIN_BYTES`), n = 6 takes 2.7 s (SCF 0.85 s, 0.7 GiB, the same 7 steps and energy).
 
 ### k-points (irreducible wedge of a Gamma-centred mesh)
 
@@ -202,9 +216,12 @@ Each k-point of the wedge is split into the sectors of the commuting involutions
 translations by half the cell (all seven for an even n, the three face-centring ones for an odd n), the twofold
 axes and mirrors of Td that fix k (`PARSEC_KPOINT_SECTORS=auto`, the default; `src/parsec_python/acceleration/README.md`,
 "The sectors of a k-point"). The sectors of all k-points are the tasks of the k-point pools, which are planned by
-the size of each task (`PARSEC_KPOINT_POOL_ASSIGN=auto`); their complex matrices run in a CSR kernel of their own on
-the device. The same inputs and launch as the table above (the default routines, 18 points per cubic edge, the mesh
-reduced by Td and time reversal, the density symmetrized), first runs; "before" is the code before the sectors (the
+the size of each task (`PARSEC_KPOINT_POOL_ASSIGN=auto`); their complex matrices ran in a CSR kernel of their own on
+the device in these runs (since 2026-11-19 the kinetic term of a sector is a stencil gathered from the grid, with the
+step of the Chebyshev recurrence in its kernel, `PARSEC_KPOINT_SECTOR_STENCIL=auto`; `off` keeps the CSR: n = 6 with
+the 3x3x3 mesh on 4 ranks 50.3 -> 38.7 s, the same energies). The same inputs and launch as the table above (the
+default routines, 18 points per cubic edge, the mesh reduced by Td and time reversal, the density symmetrized),
+first runs; "before" is the code before the sectors (the
 path of `PARSEC_KPOINT_SECTORS=off`):
 
 | n | atoms | mesh (k) | sectors | pools | SCF iterations | program (s) | first step (s) | later step (s) | GPU (GiB) | before (s) | before, GPU (GiB) | E/atom (Ry) |
@@ -233,7 +250,8 @@ These are the runs of 2026-11-17. Since 2026-11-18 each sector keeps after the f
 among those of its k-point plus a buffer (`PARSEC_KPOINT_SECTOR_REFIT=auto`), which cuts the later steps by 15 to
 21 % (n = 7: 86.6 -> 81.8 s on one allocation) and moves the energies within the SCF criterion (about 1e-6 Ry);
 times also vary between allocations by about as much (n = 6 took about 21 s with the code of 2026-11-18 on another
-allocation).
+allocation). Since 2026-11-21 the k = 0 point of these meshes is solved on real orbitals (`PARSEC_KPOINT_REAL_GAMMA=auto`,
+warm runs 1.5-11 % faster, first runs unchanged); these rows were not measured again.
 
 The other drivers of k-points take the sectors too (2026-11-17; the same inputs with one keyword changed, first runs):
 
@@ -271,6 +289,16 @@ of 27 points, SCF 33.4 instead of 52.0 s, the last energy within 2.4e-6 Ry. Such
 groups of order 2 at most: n = 6 then takes 265 s per SCF loop with the wedge (6 points, 11 tasks), and the 14 pairs
 (25 tasks) ran out of GPU memory in the second structure.
 
+Since 2026-11-19 the local forces of such runs take one atom per orbit of the wedge's group
+(`PARSEC_PERIODIC_LOCAL_ORBITS`) and the ball sums of many atoms per call on the GPU (`PARSEC_PERIODIC_LOCAL_BALLS`).
+n = 6 with the 3x3x3 mesh, one relaxation step on 16 A100: 42.3 s, forces 0.49 s (both switches off in the same
+allocation: 49.9 s, forces 13.6 s), the same total energy, forces within 1e-10 Ry/bohr. The local terms of 8,000
+atoms (n = 10) on one A100 take 0.49 s instead of 60.6 s for the force call of a k-point wedge, and those of 64,000
+atoms (n = 20) without symmetry 5.1 s instead of about 380 s (3.9 s of it the reciprocal series). A molecular-dynamics
+step of n = 6 at Gamma (one sector of the identity, 16 ranks one per GPU) takes 9.8 s instead of 22.9 s, the forces
+within 1.3e-14 Ry/bohr. The forces of these k-point runs predate `PARSEC_PROJECTOR_CENTER=auto` (2026-11-21, the atoms
+on grid points, [below](#gamma-point-forces-and-relaxations-in-the-sectors-2026-11-21)) and were not measured again.
+
 The setup of large Gamma cells (2026-11-17): the Ewald ion-ion sums on the GPU (`acceleration/V_ion/ewald_device.py`:
 the images of the host in cells of the cutoff for the real-space pairs, CuPy for the structure factors;
 `PARSEC_DEVICE_EWALD=off` keeps the host sums bit for bit), the finite-difference matrix filled by slabs on threads
@@ -292,34 +320,53 @@ GiB). By default the margin is cut for memory, a sector then misses states and g
 step, and that growth runs out of memory: the GPUs of a rank hold three sector bases of 19.3 GiB each. One rank per GPU
 (sector groups of ranks) does not fit either: the ranks are dealt to the sectors in equal numbers, not by their sizes.
 Since 2026-11-18 the default margin converges there (the SCF loop no longer holds the basis of a regrowing sector: 1044 s, 18 steps), and with the sectors placed by their cost (`PARSEC_SECTOR_PLACEMENT=size`) one rank per GPU (`--rank-per-gpu`, `Eigensolver: chebff`) runs n = 22 with the default settings in 322.9 s, 8 steps, without a margin cut, 66.4 GiB on the fullest GPU.
+Since 2026-11-21 a sector that grows keeps the vectors a later pass has refined, with the CHEBFF eigensolver these
+inputs name (`PARSEC_CUPY_SECTOR_WARM_GROWTH=auto`): the default margin then converges in 11 steps, 571.5 s, 70.1 GiB on
+the fullest GPU (one rank per node, as for the 1044 s).
 
-### Gamma point: forces and relaxations in the sectors (2026-11-18)
+### Gamma point: forces and relaxations in the sectors (2026-11-21)
 
 The forces and the `bfgs` relaxations of a cell keep the sectors of its point group (`PARSEC_PERIODIC_SECTOR_FORCES`,
 README of `acceleration`): the projector gradients of one atom per orbit, the local terms of one atom per orbit of the
 full group, the total averaged over that group. The inputs of `make_diamond.py` name `Cubic_Spline`, which puts the
-forces of a Gamma cell on the Fortran-derived routines by default; a forces run adds
+forces of a Gamma cell on the Fortran-derived routines by default; the runs below add
 
 ```bash
---set 'Skip_Force: false' --set 'Use_Fortran_Routines: .false.'   # and for a relaxation: --set 'Minimization: bfgs'
+--set 'Skip_Force: false' --set 'Use_Fortran_Routines: .false.'   # and for a relaxation: --set 'Minimization: bfgs' --set 'Movement_Num: 2'
 ```
+
+Since 2026-11-19 the forces and relaxations of the Fortran-derived routines keep the sectors as well
+(`PARSEC_FORTRAN_SECTOR_FORCES=auto`, README of `acceleration`), so `--set 'Skip_Force: false'` alone runs in them too
+(with the force terms of those routines); measured on one node with `run_case.py --gpus 4` there, program time of first
+runs with an empty kernel cache (warm reruns in brackets): forces of 4^3 on the full grid
+(`PARSEC_FORTRAN_SECTOR_FORCES=off`) -> in the sectors 33.7 -> 11.6 s (26.8 -> 7.2 s), of 6^3 (which did not fit one
+A100 on the full grid) 20.1 s (12.1 s), one relaxation step of 10^3 62.7 s (52.3 s).
 
 One relaxation step (the SCF and the forces of the perfect cubes, whose forces vanish by symmetry: the largest is
 1.5-3.7e-4 Ry/bohr at the SCF criterion of 2e-4 Ry) on 16 A100, one rank per node:
 
 | n | atoms | whole run | SCF | forces | fullest GPU |
 |---|---:|---:|---:|---:|---:|
-| 6 | 1,728 | 9.6 s | 1.5 s | 2.2 s | 1.6 GiB |
-| 10 | 8,000 | 14.6 s | 4.0 s | 3.0 s | 2.4 GiB |
-| 20 | 64,000 | 164.7 s | 118.5 s | 14.8 s | 50.6 GiB |
-| 22 | 85,184 | 304.1 s | 237.3 s | 20.0 s | 79.1 GiB |
+| 6 | 1,728 | 3.2 s | 0.8 s | 0.45 s | 0.8 GiB |
+| 10 | 8,000 | 10.2 s | 3.7 s | 1.7 s | 2.0 GiB |
+| 20 | 64,000 | 148.7 s | 106.3 s | 11.7 s | 46.0 GiB |
+| 22 | 85,184 | 281.8 s | 225.2 s | 15.4 s | 76.8 GiB |
+
+On these routines (`Use_Fortran_Routines: .false.`) the forces equal those of 2026-11-18 within 1.6e-9 Ry/bohr (n = 6;
+5.5e-11 to 5.7e-10 for n = 10 to 22), and the energies agree within 1e-9 Ry. The atoms of the second sublattice sit on
+grid points of these grids, where the projector gradients follow `PARSEC_PROJECTOR_CENTER`: `auto` takes the gradient
+within 3e-3 bohr of an atom at that distance, and on the carbon table this is the slope that the 1e-3 bohr floor of
+`off` (the forces of 2026-11-18) gives as well; `tip` gives forces up to 4.3e-5 Ry/bohr apart on that sublattice. On
+the Fortran-derived routines the forces of that sublattice shrink against those of `tip`: the largest component of the
+one-process runs above is 7.5e-6 instead of 2.6e-5 Ry/bohr at 4^3, 1.8e-5 instead of 5.3e-5 at 6^3 and 2.6e-5 instead
+of 5.0e-5 at 10^3. These cubes are perfect, so the forces vanish by symmetry whatever the gradient at those points.
 
 n = 22 with `PARSEC_CUPY_SECTOR_MARGIN=fixed` and `PARSEC_CUPY_FORCE_PREFETCH=off` (the gradients built beside the SCF
 take the last GiB otherwise); its energy is that of the SCF alone above. Before the local terms of the orbits and the
 gradients of the representatives, the local forces of n = 20 took about 520 s on one A100 and the gradients of every
 atom 188 s on the host. With the bonds of 6^3 cubes displaced by 0.04 bohr (G of 192, SCF to 1e-8 Ry), the forces in
-the sectors agree with one sector of the identity (`PARSEC_PERIODIC_SYMMETRY=off`) within 1.4e-8 Ry/bohr: 10.7 s in all
-(forces 1.0 s) against 424.3 s (forces 36.4 s) on 16 A100.
+the sectors agree with one sector of the identity (`PARSEC_PERIODIC_SYMMETRY=off`) within 1.4e-8 Ry/bohr: 5.3 s in all
+(forces 0.43 s) against 95.4 s (forces 6.1 s) on 16 A100.
 
 ### Scaling on one size
 
@@ -336,6 +383,11 @@ the sectors agree with one sector of the identity (`PARSEC_PERIODIC_SYMMETRY=off
 | 2x2x2 n = 6, 7 | -11.4039108, -11.4039172 |
 | 3x3x3 n = 6, 7 | -11.4039207, -11.4039244 |
 | 4x4x4 n = 6 | -11.4039169 |
+
+With the projector tail rule of 22 November 2026 (code of that day, one node of four A100) Gamma n = 6 gives
+-11.4039329 and 2x2x2 n = 6 -11.4039107 Ry/atom, 1.1e-7 Ry/atom above the table, in 7 and 8 SCF steps as with
+`PARSEC_PROJECTOR_TAIL=off`, which gave the values of the table to every digit (since 23 November 2026 together
+with `PARSEC_KB_QUADRATURE=trapezoid`).
 
 A Gamma-centred m x m x m mesh on an n-cell supercell samples the same k-points as the Gamma point of the
 (m n)-cell supercell, but the k-point runs discretize the Bloch operator `-(grad + ik)^2` on u, which differs from

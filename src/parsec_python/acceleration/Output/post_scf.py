@@ -12,7 +12,9 @@ here, after the accelerated SCF, with the readable post-processing of the refere
     :mod:`parsec_python.acceleration.SCF.kpoint_parallel` when a GPU is visible: the same eigensolves
     as the reference CLI makes after its own Gamma-point SCF, which runs on the host.  The SCF may
     solve in the sectors of the point group of the cell (``PARSEC_PERIODIC_SECTOR_BANDS=auto``):
-    :func:`band_hand_over` gives the bands what a full-grid SCF gives them.
+    :func:`band_hand_over` gives the bands what a full-grid SCF gives them, and the k-points of the path
+    are then solved in the sectors of their little groups under that group
+    (``PARSEC_BAND_KPOINT_SECTORS=auto``, :mod:`..SCF.band_sectors`).
 
 ``Create_DOS`` of a cluster (``dos.F90`` l.149-168)
     :func:`parsec_python.cli._run_dos`: the histogram of the occupations of the accelerated levels.
@@ -20,15 +22,20 @@ here, after the accelerated SCF, with the readable post-processing of the refere
 
 Everything else these features combine with stays on the reference solver by name
 (:func:`acceleration.cli._reference_only_features`): k-point SCFs (whose eigensolves already run on
-the device workers), spin and spin-orbit bands, LDA+U, wires and slabs, Fortran's general grid, the
-periodic DOS (it needs k-points), and both features under ``--mpi`` (the accelerated periodic path
-has no MPI; the MPI k-point solver is a reference-driver path).
+the device workers), spin and spin-orbit bands, LDA+U, wires and slabs, Fortran's general grid where
+``PARSEC_GENERAL_GRID_ACCELERATED`` leaves it to the reference solver (``off``, ``--mpi``, the CPU backends), the
+periodic DOS (it needs k-points), and the DOS under ``--mpi``.  Under ``--mpi`` every rank runs the
+accelerated SCF of a Gamma cell (the SCF of one process), and the band k-points are dealt to the ranks
+(``PARSEC_MPI_ACCELERATED_BANDS=auto``; ``off`` runs such an input on the reference solver, as before).
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import time
+
+MPI_BANDS_SWITCH = "PARSEC_MPI_ACCELERATED_BANDS"
 
 
 def _mpi_requested() -> bool:
@@ -37,12 +44,29 @@ def _mpi_requested() -> bool:
     return mpi.requested()
 
 
+def mpi_accelerated_bands_setting() -> str:
+    """``PARSEC_MPI_ACCELERATED_BANDS``: ``auto`` (the default since 2026-11-22) keeps the ``bandstruc`` of a scalar
+    Gamma-point cell on the accelerated path under ``--mpi``: every rank runs the accelerated SCF that one process
+    runs, and the band k-points are dealt to the ranks, each solved by the band solver of one process on the GPUs of its
+    rank (:func:`..SCF.band_sectors.solve_band_sectors`; k-points solved whole by
+    :func:`..SCF.kpoint_parallel.map_tasks`), so the levels are those of one process.  ``off``: such an input runs
+    whole on the reference solver under ``--mpi``, as before: its SCF on the MPI k-point pools (the full grid, another
+    route) and band levels tested on every state at ``Diag_Tolerance`` (216-atom diamond: levels 3.4e-5 Ry from one
+    process, largest residual 9.8e-4 Ry, 669 s against 16 s)."""
+
+    value = os.environ.get(MPI_BANDS_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{MPI_BANDS_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
 def accelerated_band_structure(translation) -> bool:
     """Whether the ``bandstruc`` of ``translation`` runs after the accelerated SCF.
 
     A scalar periodic cell sampled at Gamma only (the accelerated periodic SCF), not a wire or slab,
-    without spin, spin-orbit species, LDA+U or ``--mpi``.  Inputs that fail any of these keep the
-    feature on the reference solver; most of them are routed there by another feature as well.
+    without spin, spin-orbit species or LDA+U; under ``--mpi`` only with ``PARSEC_MPI_ACCELERATED_BANDS=auto``.
+    Inputs that fail any of these keep the feature on the reference solver; most of them are routed there
+    by another feature as well.
     """
 
     problem = translation.problem
@@ -58,7 +82,7 @@ def accelerated_band_structure(translation) -> bool:
     for specification in problem.pseudopotentials.values():
         if specification.spin_orbit or getattr(specification, "has_hubbard", False):
             return False
-    return not _mpi_requested()
+    return not _mpi_requested() or mpi_accelerated_bands_setting() == "auto"
 
 
 def accelerated_dos(translation) -> bool:
@@ -99,7 +123,12 @@ def band_hand_over(system, result):
     and the Fermi level of those levels as the SCF loop finds it on the full grid
     (:func:`parsec_python.Occupations.fermi_occupations` without weights): the levels past
     ``States_Num`` move the bracket of its bisection, which in a gap moves the level found by up
-    to the gap.  A result of the full grid, or of sectors whose list holds that count (whose Fermi
+    to the gap under ``PARSEC_FERMI_GAP_ROOT=off``.  Its default places the level of a gap at the
+    root of the count, which the levels past ``States_Num`` move by their thermal tails, and by
+    ``(kT/2) ln(g_full/g_kept)`` where ``States_Num`` cuts partners of the lowest empty level (a
+    six-fold level cut to 3 or 1: 0.35 or 0.90 kT): the level of the full grid's own list, which
+    holds the same ``States_Num`` levels.  A result of the
+    full grid, or of sectors whose list holds that count (whose Fermi
     level with weights is that of the full grid's list), is returned as it is.
     """
 
@@ -139,15 +168,57 @@ def run_post_scf_outputs(system, translation, result, reporter, write, directory
     dos = accelerated_dos(translation)
     if not (bands or dos):
         return
+    import parsec_python.cli as reference_cli
     from parsec_python.cli import _run_band_structure, _run_dos
+
+    from ..Parallel import mpi
 
     started = time.perf_counter()
     text_reporter = getattr(reporter, "reference", reporter)
     reference_system = getattr(system, "reference", system)
     if bands:
-        _run_band_structure(
-            reference_system, translation, band_hand_over(system, result), text_reporter, directory
+        from ..SCF.band_sectors import (
+            band_kpoint_sectors_setting,
+            band_symmetry_of,
+            host_fraction,
+            last_band_sector_record,
         )
+
+        # The k-points of the path in the sectors of their little groups where the SCF ran in sectors
+        # (PARSEC_BAND_KPOINT_SECTORS; off: every k-point on the whole grid, as before).
+        symmetry = band_symmetry_of(system) if band_kpoint_sectors_setting() == "auto" else None
+        # Under --mpi every rank solves its share of the band k-points and gets all the levels; rank 0 writes the
+        # band files (bands.dat, bands_plot.dat, parsec_python_bands.npz), the others none.
+        context = mpi.context()
+        writes = reference_cli._WRITE_DATA_FILES
+        if context is not None and not context.is_root:
+            reference_cli._WRITE_DATA_FILES = False
+        try:
+            _run_band_structure(
+                reference_system, translation, band_hand_over(system, result), text_reporter, directory,
+                **({} if symmetry is None else {"symmetry": symmetry}),
+            )
+        finally:
+            reference_cli._WRITE_DATA_FILES = writes
+        record = last_band_sector_record() if symmetry is not None else {}
+        if record:
+            write(
+                f" Band k-points in the sectors of their little groups: {record['split']} of {record['kpoints']} "
+                f"k-points split, at most {record['largest']} sectors, under the {record['group']} operations of the "
+                "SCF potential (PARSEC_BAND_KPOINT_SECTORS=auto)"
+                + (
+                    f"; {record['images']} sectors not solved, images of others (PARSEC_KPOINT_SECTOR_CLASSES=auto)"
+                    if record.get("images")
+                    else ""
+                )
+                + (
+                    f"; {record['host_parts']} chunk(s) of k-points solved in parts, their subspaces on the host "
+                    f"(up to {record['host_need'] / float(1 << 30):.1f} GiB) over {100 * host_fraction():.0f} % of the "
+                    f"{record['host_share'] / float(1 << 30):.1f} GiB available (PARSEC_BAND_HOST_CHECK)"
+                    if record.get("host_parts")
+                    else ""
+                )
+            )
     if dos:
         _run_dos(reference_system, translation, result, text_reporter, directory)
     write(f" Post-SCF band structure / DOS wall time [sec] : {time.perf_counter() - started:11.2f}")

@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from .chebyshev import FilterBlock, subspace_filter, subspace_filter_blocks
+from .filter_plan import later_filter_blocks
 from .orthogonalize import orthonormalize
 from .rayleigh_ritz import rayleigh_ritz
 from .spectral_bounds import LanczosBoundResult, lanczos_upper_bound, spectral_bound
@@ -60,6 +61,10 @@ class SubspaceSettings:
     without a clamp, ``lanczos_steps`` when it is ``None``).  1.5's single filter degree for all vectors is not
     taken over: on Si5H12 (20 states, degree 15) a later SUBSPACE call of 1.5 costs 330 Hamiltonian products
     against 313 with the split degrees, 5 % more, and saves no SCF iterations.
+
+    ``occupied_level`` (Ry) is the highest occupied level of the SCF step before, which the loops set only under
+    ``PARSEC_FILTER_DEGREE_PLAN=rate`` (:mod:`.filter_plan`: the degree of a column from the rate of its Ritz
+    value); ``None`` keeps PARSEC's split.
     """
 
     polynomial_degree: int = 15
@@ -73,6 +78,7 @@ class SubspaceSettings:
     scaled_filter: bool = False
     bounds: str = "parsec"
     bound_steps: int | None = None
+    occupied_level: float | None = None
 
     def __post_init__(self) -> None:
         if self.lower_bound_rule not in ("monotone", "smart", "adaptive"):
@@ -296,6 +302,32 @@ def subspace_filter_bounds(
     return float(lower), float(upper)
 
 
+#: The spectral-width floor of the last SUBSPACE pass of this process (0: none), which the NOTE of
+#: PARSEC_FILTER_DEGREE_STALL reads (SCF/filter_degree.py): a restored degree at or below it changes nothing.
+_LAST_SPECTRAL_FLOOR = [0]
+
+
+def spectral_width_floor(lower_bound: float, upper_bound: float) -> int:
+    """The lowest degree PARSEC's table allows for the interval ``[lower_bound, upper_bound]`` (0: no limit)."""
+
+    interval = upper_bound - lower_bound
+    if interval > 1400.0:
+        return 15
+    if interval > 1200.0:
+        return 11
+    if interval > 1000.0:
+        return 9
+    if interval > 850.0:
+        return 8
+    return 0
+
+
+def last_spectral_width_floor() -> int:
+    """The spectral-width floor of the last SUBSPACE pass of this process (0: none, or no pass yet)."""
+
+    return _LAST_SPECTRAL_FLOOR[0]
+
+
 def _adapt_polynomial_degree(
     requested_degree: int,
     lower_bound: float,
@@ -314,15 +346,10 @@ def _adapt_polynomial_degree(
     lower limits, so an already larger user/SCF degree is never reduced here.
     """
 
-    interval = upper_bound - lower_bound
-    if interval > 1400.0:
-        return max(requested_degree, 15)
-    if interval > 1200.0:
-        return max(requested_degree, 11)
-    if interval > 1000.0:
-        return max(requested_degree, 9)
-    if interval > 850.0:
-        return max(requested_degree, 8)
+    floor = spectral_width_floor(lower_bound, upper_bound)
+    _LAST_SPECTRAL_FLOOR[0] = floor
+    if floor:
+        return max(requested_degree, floor)
     return requested_degree
 
 
@@ -386,12 +413,16 @@ def run_subspace_filter(
     )
     # PARSEC rounds the degree split to complete memory blocks.  The first
     # ceil(number_of_full_blocks/2) blocks get p-delta; all other complete
-    # blocks and any final partial block get p+delta.
-    blocks = subspace_filter_blocks(
-        state.working_states,
-        settings.block_size,
+    # blocks and any final partial block get p+delta (or, under
+    # PARSEC_FILTER_DEGREE_PLAN=rate, the degree of each column's Ritz value).
+    blocks = later_filter_blocks(
+        settings,
+        state.eigenvalues,
+        lower_bound,
+        upper_bound,
         degree,
-        settings.degree_delta,
+        state.working_states,
+        first_pass=state.first_filter,
     )
 
     # Stage 2: in the non-BETA Fortran branch, lower_bound is both the start of
@@ -407,6 +438,7 @@ def run_subspace_filter(
         upper_bound=upper_bound,
         block_size=settings.block_size,
         reset_recurrence_per_block=settings.reset_recurrence_per_block,
+        blocks=blocks,
         # Chebyshev_Scaled (1.5: lowerb0 = aL, subspace.f90z:449-453).
         reference_eigenvalue=(
             float(np.min(state.eigenvalues)) if settings.scaled_filter else None

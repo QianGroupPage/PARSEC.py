@@ -353,6 +353,137 @@ def _coefficients_general(
     )
 
 
+LAPLACIAN_DIRECTIONS_ENV = "PARSEC_LAPLACIAN_DIRECTIONS"
+
+
+def laplacian_directions_setting() -> tuple[tuple[int, int, int], ...] | None:
+    """``PARSEC_LAPLACIAN_DIRECTIONS``: the auxiliary directions of the Laplacian of an oblique grid.
+
+    * ``auto`` (default): the shortest neighbours that are not grid axes, as PARSEC 1.5 chooses them
+      (:func:`pbc_grid_coefficients`; the default routines' :func:`parsec_python.Laplacian.lattice_metric.
+      second_derivative_plan` the same way).  The choice follows the order of the neighbours' lengths, which a strain
+      reverses where neighbours tie (the face diagonals of the primitive bcc cell, the two diagonals of an orthogonal
+      pair under shear): the new direction enters with a weight proportional to the strain, and the energy has a cusp
+      at the tie (bcc Fe at 0.3 bohr: -0.044 Ry per unit strain on either side), whatever rule picks among tied
+      directions.
+    * one to three offsets in grid steps, ``"i j k; i j k; i j k"`` (or ``i,j,k/i,j,k``; entries -1, 0 or 1, no grid
+      axis, no two along one line): the mixed derivatives of every oblique grid are removed with second differences along exactly these
+      directions, their weights solved from the cell's metric (exact, possibly negative), as PARSEC 1.5's formulas do
+      for the directions it picks.  A strain series with the directions of its unstrained cell (``parsec.out`` prints
+      them, ``Laplacian directions``) then has an operator that is linear in the metric, so ``E(strain)`` is smooth and
+      its curvature is that of the discretization of the reference cell; where the directions do not remove the mixed
+      derivatives of a cell the run stops at its preparation.
+
+    An unknown value is refused before the SCF."""
+
+    import os
+
+    value = os.environ.get(LAPLACIAN_DIRECTIONS_ENV, "").strip().lower()
+    if value in ("", "auto"):
+        return None
+    found = []
+    for part in value.replace(",", " ").replace("/", ";").split(";"):
+        words = part.split()
+        if not words:
+            continue
+        try:
+            offset = tuple(int(word) for word in words)
+        except ValueError:
+            offset = ()
+        if len(offset) != 3 or any(abs(entry) > 1 for entry in offset) or sum(abs(entry) for entry in offset) < 2:
+            raise ValueError(
+                f"{LAPLACIAN_DIRECTIONS_ENV} must be auto or one to three offsets 'i j k; i j k' with entries -1, 0 or 1 "
+                f"that are no grid axis, got {value!r}"
+            )
+        if any(offset == other or offset == tuple(-entry for entry in other) for other in found):
+            raise ValueError(f"{LAPLACIAN_DIRECTIONS_ENV}: two of its directions lie along one line ({value!r})")
+        found.append(offset)
+    if not 1 <= len(found) <= 3:
+        raise ValueError(f"{LAPLACIAN_DIRECTIONS_ENV} must name one to three directions, got {value!r}")
+    return tuple(found)
+
+
+def given_directions_problem(axial, offsets, weights, *, scale: float) -> str | None:
+    """Why a decomposition with given auxiliary directions (``PARSEC_LAPLACIAN_DIRECTIONS``) is refused, or ``None``.
+
+    ``axial`` are the weights of the three grid axes, ``offsets`` and ``weights`` the auxiliary directions and theirs,
+    ``scale`` the size of the metric's coefficients.  An axis whose weight is not positive, and second differences
+    whose lines do not generate the whole lattice of grid points (the face diagonals of the primitive bcc grid: the
+    two cubic sublattices of the grid decouple, and the mode staggered between them has no kinetic energy), are
+    refused."""
+
+    import itertools
+
+    tolerance = 1.0e-9 * max(float(scale), 1.0e-300)
+    lines = [np.eye(3, dtype=np.int64)[axis] for axis in range(3) if abs(float(axial[axis])) > tolerance]
+    lines += [np.asarray(offset, dtype=np.int64) for offset, weight in zip(offsets, weights)
+              if abs(float(weight)) > tolerance]
+    divisor = 0
+    for trio in itertools.combinations(lines, 3):
+        divisor = math.gcd(divisor, abs(int(round(np.linalg.det(np.array(trio, dtype=np.float64))))))
+    if divisor != 1:
+        return "the lines of its second differences do not generate the lattice of grid points"
+    if any(float(value) <= tolerance for value in axial):
+        return "an axis of the grid keeps a weight that is not positive"
+    return None
+
+
+def _coefficients_given(
+    normalized: list[list[float]],
+    a_lap: list[float],
+    spacings: np.ndarray,
+    step_ratio_quirk: bool,
+    offsets: tuple[tuple[int, int, int], ...],
+) -> NonorthogonalLaplacianCoefficients:
+    """The weights of the auxiliary directions ``offsets`` (``PARSEC_LAPLACIAN_DIRECTIONS``) that remove the mixed
+    derivatives ``a_lap[3:6]``, with the formulas of :func:`_coefficients_general`.  Raises ``ValueError`` where they
+    cannot."""
+
+    h1, h2, h3 = (float(value) for value in spacings)
+    kv = h2 / h1
+    kw = h3 / h2 if step_ratio_quirk else h3 / h1
+    vectors, steps = [], []
+    for offset in offsets:
+        scaled = [float(offset[0]), kv * offset[1], kw * offset[2]]
+        displaced = _matvec(normalized, scaled)
+        norm = math.sqrt(sum(value * value for value in displaced))
+        vectors.append([value / norm for value in scaled])
+        steps.append(norm * h1)
+    matrix = np.array(
+        [[2.0 * u[0] * u[1] for u in vectors], [2.0 * u[0] * u[2] for u in vectors], [2.0 * u[1] * u[2] for u in vectors]]
+    )
+    mixed = np.asarray(a_lap[3:6], dtype=np.float64)
+    weights, *_ = np.linalg.lstsq(matrix, mixed, rcond=None)
+    scale = max(float(np.max(np.abs(a_lap[:3]))), 1.0e-300)
+    if float(np.max(np.abs(matrix @ weights - mixed))) > 1.0e-10 * scale or (
+        len(offsets) == 3 and abs(float(np.linalg.det(matrix))) < _SINGULAR_DETERMINANT
+    ):
+        raise ValueError(
+            f"{LAPLACIAN_DIRECTIONS_ENV}: the directions {list(offsets)} do not remove the mixed derivatives of this "
+            "grid (their second differences do not span them)"
+        )
+    b_lap = [a_lap[i] - sum(float(w) * u[i] ** 2 for w, u in zip(weights, vectors)) for i in range(3)]
+    refused = given_directions_problem(b_lap, offsets, weights, scale=scale)
+    if refused is not None:
+        raise ValueError(f"{LAPLACIAN_DIRECTIONS_ENV}: the directions {list(offsets)} on this grid: {refused}")
+    directions = np.zeros((3, 3), dtype=np.int64)
+    bb = [0.0, 0.0, 0.0]
+    step_values = np.zeros(3)
+    active = [0, 0, 0]
+    for slot, (offset, weight, step) in enumerate(zip(offsets, weights, steps)):
+        directions[slot] = offset
+        bb[slot] = float(weight)
+        step_values[slot] = step
+        active[slot] = 0 if abs(float(weight)) < _INACTIVE_COEFFICIENT else 1
+    return NonorthogonalLaplacianCoefficients(
+        original=np.asarray(a_lap, dtype=float),
+        coefficients=np.asarray(b_lap + bb, dtype=float),
+        directions=directions,
+        active=tuple(active),
+        steps=step_values,
+    )
+
+
 def pbc_grid_coefficients(
     lattice_vectors: np.ndarray,
     spacings: np.ndarray,
@@ -388,6 +519,10 @@ def pbc_grid_coefficients(
             active=(0, 0, 0),
             steps=np.zeros(3),
         )
+    given = laplacian_directions_setting()
+    if given is not None:
+        # (PARSEC_LAPLACIAN_DIRECTIONS: the directions of the input, their weights from this metric)
+        return _coefficients_given(normalized, a_lap, spacings, step_ratio_quirk, given)
     if zero_mixed == 2:
         plane = 0
         for index in range(3):
@@ -531,10 +666,18 @@ def cartesian_gradient(values: np.ndarray, grid, weights: np.ndarray) -> np.ndar
     On a wire or slab grid the field is zero outside the domain along the
     confined directions (the cluster convention) and wraps along the
     periodic ones.
+
+    Under ``PARSEC_SYMMETRIC_GRADIENT=on`` a bulk grid whose lattice has index maps that are no signed permutation
+    takes the group average of this gradient (:mod:`.symmetric_gradient`).
     """
 
     if getattr(grid, "is_confined_periodic", False):
         return _confined_cartesian_gradient(values, grid, weights)
+    from .symmetric_gradient import apply_gradient, symmetric_gradient_lines
+
+    lines = symmetric_gradient_lines(grid)
+    if lines is not None:
+        return apply_gradient(values, grid, lines, weights)
     box = np.asarray(values, dtype=np.float64).reshape(grid.shape)
     along = np.empty((3, grid.size), dtype=np.float64)
     for axis in range(3):
@@ -548,11 +691,17 @@ def cartesian_gradient_transpose(fluxes: np.ndarray, grid, weights: np.ndarray) 
     """Exact transpose of :func:`cartesian_gradient` applied to ``(3, n)`` fluxes.
 
     ``D^T F = sum_i D_i^T (inv(A_n) F)_i`` with ``D_i^T = -D_i`` for the
-    antisymmetric wrapped stencil, so ``-D^T F`` is the discrete divergence.
+    antisymmetric wrapped stencil, so ``-D^T F`` is the discrete divergence.  The symmetric gradient of
+    :func:`cartesian_gradient` takes its own transpose.
     """
 
     if getattr(grid, "is_confined_periodic", False):
         return _confined_cartesian_gradient_transpose(fluxes, grid, weights)
+    from .symmetric_gradient import apply_gradient_transpose, symmetric_gradient_lines
+
+    lines = symmetric_gradient_lines(grid)
+    if lines is not None:
+        return apply_gradient_transpose(fluxes, grid, lines, weights)
     along = np.asarray(grid.gradient_transform, dtype=float).T @ np.asarray(
         fluxes, dtype=np.float64
     )

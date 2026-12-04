@@ -13,8 +13,10 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 from pathlib import Path
+import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -45,6 +47,7 @@ from parsec_python.tests.martins_old_reference import (
     write_case,
     write_martins_old,
 )
+from parsec_python.tests.parsec15_tables import start_parsec15_tables
 
 
 def assert_printed(test, value: float, printed: float, digits: int) -> None:
@@ -74,6 +77,11 @@ class FortranReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cases = load_cases()
+        # the block sizes of nonloc.F90 are those of the projectors of the files (PARSEC_LOCAL_FILTER=off; the
+        # projectors filtered to the grid end at 1.5 times their radius)
+        patcher = mock.patch.dict(os.environ, {"PARSEC_LOCAL_FILTER": "off"})
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
 
     def assert_report(self, potential, reported: dict, local_l: int) -> None:
         # g13.6 prints six significant digits.
@@ -169,11 +177,14 @@ class FortranReportTests(unittest.TestCase):
         np.testing.assert_array_equal(
             old.valence_density, valence_density_table(new, read_from_file=False)
         )
-        for angular_momentum in (0, 2):
-            np.testing.assert_array_equal(
-                old.radial_projector(angular_momentum, 1)[0],
-                new.radial_projector(angular_momentum, 1)[0],
-            )
+        # the denominators of pseudo.f90: the exact quadrature of PARSEC_KB_QUADRATURE takes the parameters of the
+        # mesh, which the two layouts give to twelve digits (below)
+        with mock.patch.dict(os.environ, {"PARSEC_KB_QUADRATURE": "trapezoid"}):
+            for angular_momentum in (0, 2):
+                np.testing.assert_array_equal(
+                    old.radial_projector(angular_momentum, 1)[0],
+                    new.radial_projector(angular_momentum, 1)[0],
+                )
         # The derived grid parameters are those of the file header to the
         # twelve digits the radii are stored with.
         self.assertAlmostEqual(
@@ -248,6 +259,12 @@ class FortranReportTests(unittest.TestCase):
 
 class ProjectorBuilderGuardTests(unittest.TestCase):
     """A substituted builder must end the projectors at the core radius."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # the guard of the linear tables: no projector value beyond the core radius (a spline continues past it)
+        start_parsec15_tables(cls)
+        super().setUpClass()
 
     @staticmethod
     def next_sample_builder(grid, atoms, potentials, specifications):
@@ -496,7 +513,7 @@ class SpeciesInputTests(unittest.TestCase):
             SpeciesPotential("Si_POTR.DAT", 1, pseudopotential_format="martins_old")
         with self.assertRaisesRegex(ValueError, "belong to a martins_old"):
             SpeciesPotential("H_POTRE.DAT", 0, core_cutoff_radius=2.5)
-        with self.assertRaisesRegex(ValueError, "'martins_wang' or 'fhipp'"):
+        with self.assertRaisesRegex(ValueError, "'martins_wang', 'fhipp' or 'upf'"):
             SpeciesPotential("X_POT.DAT", 0, pseudopotential_format="martins_older")
         with self.assertRaisesRegex(ValueError, "a fhipp pseudopotential needs"):
             SpeciesPotential("X_FHIPP.DAT", 0, pseudopotential_format="fhipp")

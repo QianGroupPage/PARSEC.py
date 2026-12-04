@@ -13,8 +13,12 @@ The level is found by the bisection of ``flevel.f90``, statement by
 statement: it starts at the highest eigenvalue of both channels, with the
 lowest and highest eigenvalues as bounds, and stops when the electron count
 is within ``1e-10`` (the limits of PARSEC 1.5, ``utilities/flevel.f90:43-51``;
-the previous tree had ``1e-12``).  Between two levels of a gapped system the level is
-not unique, and this is the value PARSEC reports.
+the previous tree had ``1e-12``).  Between two levels of a gapped system the level
+that meets the count is not unique, and the bisection's is the value PARSEC reports;
+under ``PARSEC_FERMI_GAP_ROOT=on`` (default) a level whose count leaves it open in a gap
+becomes the root of the count there
+(:func:`parsec_python.Occupations.fermi_dirac.gap_fermi_level`), and ``off`` keeps
+PARSEC's.
 
 A negative ``Fermi_Temp`` takes the occupations of both channels from
 ``occup.in`` (``initial.f90``): a section per channel, up first.  The n-th
@@ -34,7 +38,9 @@ from .fermi_dirac import (
     FERMI_COUNT_TOLERANCE,
     FERMI_EXPONENT_CUTOFF,
     FERMI_MAX_BISECTIONS,
+    fermi_gap_root_setting,
     fermi_occupations,
+    gap_fermi_level,
 )
 from .fixed import ELECTRON_COUNT_TOLERANCE
 
@@ -116,15 +122,23 @@ def spin_fermi_occupations(
     eigenvalues_down: np.ndarray,
     electron_count: float,
     temperature_kelvin: float = 80.0,
+    *,
+    weights: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> SpinOccupationResult:
     """Occupy two spin channels up to their common Fermi level.
 
     At zero temperature the states of both channels are filled in ascending
     order of energy, a degenerate frontier sharing what is left equally, as
     :func:`parsec_python.Occupations.fermi_occupations` does for one
-    channel.
+    channel.  ``weights`` (one array per channel) are the weights of the
+    states of weighted symmetry sectors: see
+    :func:`weighted_spin_fermi_occupations`.
     """
 
+    if weights is not None:
+        return weighted_spin_fermi_occupations(
+            eigenvalues_up, eigenvalues_down, weights, electron_count, temperature_kelvin
+        )
     up, down = _channels(eigenvalues_up, eigenvalues_down)
     electron_count = float(electron_count)
     states = up.size + down.size
@@ -175,9 +189,131 @@ def spin_fermi_occupations(
             f"channels cannot hold {electron_count:g} electrons with an empty "
             "state above them; increase States_Num"
         )
+    level = _gap_root(up, down, None, electron_count, temperature_kelvin, level, beta)
     return _result(
         level, _fermi_function(up, level, beta), _fermi_function(down, level, beta)
     )
+
+
+def _gap_root(up, down, weights, electron_count, temperature_kelvin, level, beta) -> float:
+    """``level`` of the bisection, or the root of the count in a gap (``PARSEC_FERMI_GAP_ROOT``).
+
+    The levels of both channels form one list (one Fermi level, each state one
+    electron, ``weights`` per state or ``None``); the root replaces the level
+    only where its count stays within ``COUNT_TOLERANCE``.
+    """
+
+    if fermi_gap_root_setting() != "on":
+        return level
+    values = np.concatenate((up, down))
+    held = None if weights is None else np.concatenate(weights)
+    root = gap_fermi_level(
+        values,
+        held,
+        electron_count,
+        BOLTZMANN_RYDBERG_PER_KELVIN * float(temperature_kelvin),
+        level,
+        COUNT_TOLERANCE,
+    )
+    if root is None:
+        return level
+    filled = _fermi_function(values, root, beta)
+    count = float(np.sum(filled) if held is None else np.dot(held, filled))
+    return root if abs(electron_count - count) < COUNT_TOLERANCE else level
+
+
+def _channel_weights(weights, up: np.ndarray, down: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    pair = []
+    for name, values, given in (("up", up, weights[0]), ("down", down, weights[1])):
+        given = np.asarray(given, dtype=np.float64)
+        if given.shape != values.shape:
+            raise ValueError(f"the {name} channel needs one weight per state")
+        if not np.all(np.isfinite(given)) or np.any(given <= 0.0):
+            raise ValueError("state weights must be finite and positive")
+        pair.append(given)
+    return pair[0], pair[1]
+
+
+def weighted_spin_fermi_occupations(
+    eigenvalues_up: np.ndarray,
+    eigenvalues_down: np.ndarray,
+    weights: tuple[np.ndarray, np.ndarray],
+    electron_count: float,
+    temperature_kelvin: float = 80.0,
+) -> SpinOccupationResult:
+    """:func:`spin_fermi_occupations` with a weight per state (the weighted symmetry sectors).
+
+    A state of weight ``w`` stands for ``w`` degenerate partners of one
+    channel, each holding one electron at most: the common Fermi level solves
+    ``sum_i w_up,i f_up,i + sum_i w_down,i f_down,i = N_e`` by the bisection of
+    :func:`spin_fermi_occupations` (the same bounds, tolerances and steps),
+    and the states of equal weights one give its levels.  The occupations
+    returned are per partner, in ``[0, 1]``; ``electrons`` count every partner.
+    At zero temperature both channels are filled in ascending order as one
+    list (:func:`parsec_python.Occupations.weighted_fermi_occupations`).
+    """
+
+    up, down = _channels(eigenvalues_up, eigenvalues_down)
+    weights_up, weights_down = _channel_weights(weights, up, down)
+    electron_count = float(electron_count)
+    states = float(np.sum(weights_up) + np.sum(weights_down))
+    if not np.isfinite(electron_count) or not 0.0 <= electron_count <= states:
+        raise ValueError(
+            f"{electron_count:g} electrons do not fit the {states:g} states "
+            "of the two spin channels"
+        )
+    if not np.isfinite(temperature_kelvin) or temperature_kelvin < 0:
+        raise ValueError(
+            "the Fermi temperature must be finite and nonnegative; a negative "
+            "one selects fixed occupations"
+        )
+
+    def result(level: float, filled_up: np.ndarray, filled_down: np.ndarray) -> SpinOccupationResult:
+        return SpinOccupationResult(
+            fermi_level=float(level),
+            occupations=(filled_up, filled_down),
+            electrons=(float(np.dot(weights_up, filled_up)), float(np.dot(weights_down, filled_down))),
+        )
+
+    if temperature_kelvin == 0:
+        from .fermi_dirac import weighted_fermi_occupations
+
+        merged = np.concatenate((up, down))
+        merged_weights = np.concatenate((weights_up, weights_down))
+        order = np.argsort(merged, kind="stable")
+        filled = weighted_fermi_occupations(merged[order], merged_weights[order], 2.0 * electron_count, 0.0)
+        occupations = np.empty_like(merged)
+        occupations[order] = filled.occupations
+        return result(filled.fermi_level, occupations[: up.size], occupations[up.size :])
+
+    beta = (1.0 / BOLTZMANN_RYDBERG_PER_KELVIN) / float(temperature_kelvin)
+    lower = float(min(up[0], down[0]))
+    upper = float(max(up[-1], down[-1]))
+    level = upper
+    previous = None
+    for _ in range(MAXIMUM_BISECTIONS):
+        count = float(
+            np.dot(weights_up, _fermi_function(up, level, beta))
+            + np.dot(weights_down, _fermi_function(down, level, beta))
+        )
+        if abs(electron_count - count) < COUNT_TOLERANCE:
+            break
+        if level == previous and abs(electron_count - count) < STALLED_COUNT_TOLERANCE:
+            break
+        previous = level
+        if count < electron_count:
+            lower = level
+        else:
+            upper = level
+        level = (upper + lower) * 0.5
+    else:
+        raise RuntimeError(
+            "Fermi level not found: the computed states of the two spin "
+            f"channels cannot hold {electron_count:g} electrons with an empty "
+            "state above them; increase States_Num"
+        )
+    level = _gap_root(up, down, (weights_up, weights_down), electron_count, temperature_kelvin, level, beta)
+    return result(level, _fermi_function(up, level, beta), _fermi_function(down, level, beta))
 
 
 def check_spin_fixed_occupations(
@@ -209,9 +345,38 @@ def spin_fixed_occupations(
     electron_count: float,
     occupations_up: Sequence[float],
     occupations_down: Sequence[float],
+    *,
+    weights: tuple[np.ndarray, np.ndarray] | None = None,
+    partners: tuple | None = None,
 ) -> SpinOccupationResult:
-    """Give each channel its occupations of ``occup.in`` in order of energy."""
+    """Give each channel its occupations of ``occup.in`` in order of energy.
 
+    ``weights`` (one array per channel): the states of weighted symmetry
+    sectors, each standing for ``w`` partners that take ``w`` consecutive
+    entries of the section of their channel, which must be equal
+    (:func:`parsec_python.Occupations.fixed.partner_occupations`); the
+    occupations returned are per partner and ``electrons`` count every one.
+    ``partners`` (with ``weights``, one sequence or ``None`` per channel): the
+    partner masks of the states, whose degenerate partners in several solved
+    states must take equal entries too.
+    """
+
+    if weights is not None:
+        from .fixed import partner_occupations
+
+        up, down = _channels(eigenvalues_up, eigenvalues_down)
+        weights_up, weights_down = _channel_weights(weights, up, down)
+        values_up = np.array(occupations_up, dtype=np.float64)
+        values_down = np.array(occupations_down, dtype=np.float64)
+        check_spin_fixed_occupations(values_up, values_down, electron_count)
+        partners_up, partners_down = (None, None) if partners is None else partners
+        filled_up = partner_occupations(up, weights_up, values_up, channel="up", partners=partners_up)
+        filled_down = partner_occupations(down, weights_down, values_down, channel="down", partners=partners_down)
+        return SpinOccupationResult(
+            fermi_level=float("nan"),
+            occupations=(filled_up, filled_down),
+            electrons=(float(np.dot(weights_up, filled_up)), float(np.dot(weights_down, filled_down))),
+        )
     up, down = _channels(eigenvalues_up, eigenvalues_down)
     values_up = np.array(occupations_up, dtype=np.float64)
     values_down = np.array(occupations_down, dtype=np.float64)
@@ -258,4 +423,5 @@ __all__ = [
     "spin_density_from_orbitals",
     "spin_fermi_occupations",
     "spin_fixed_occupations",
+    "weighted_spin_fermi_occupations",
 ]

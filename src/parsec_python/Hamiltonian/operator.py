@@ -105,6 +105,12 @@ class KohnShamHamiltonian:
 
         return 0.0 if self.kinetic is None else float(self.kinetic.spectral_margin)
 
+    @property
+    def spectral_start_vector(self):
+        """The Gershgorin row sums of the orbital term (the targeted Lanczos bound's start), ``None`` without it."""
+
+        return None if self.kinetic is None else self.kinetic.spectral_start_vector
+
     def apply_kinetic(self, vectors: np.ndarray) -> np.ndarray:
         """Apply the complete central and off-diagonal FD ``-nabla^2``."""
         return np.asarray(self.negative_laplacian @ vectors)

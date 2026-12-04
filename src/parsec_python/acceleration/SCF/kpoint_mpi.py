@@ -7,7 +7,10 @@ Every rank holds rows ``[start, stop)`` of the Ritz subspace of every task, appl
 its rows (:mod:`..Hamiltonian.distributed_bloch`: halo rows from the neighbours, projector overlaps
 summed over the ranks) and takes part in the orthonormalization, the Rayleigh-Ritz projection and
 the residuals, whose reductions are ``count x count`` matrices
-(:mod:`..Eigensolvers.chebff_spinor`).  The tasks are solved one after the other.
+(:mod:`..Eigensolvers.chebff_spinor`).  The tasks are solved one after the other.  The jobs of the spinor drivers
+take it under ``PARSEC_MPI_SPINOR_POOLS=off`` only (by default they run on the k-point pools of
+:mod:`.kpoint_pools`, which also share a basis too large for one device by columns over the ranks of a pool), and a
+job whose extras do not sum over the states.
 
 The SCF driver is replicated on every rank (see :mod:`..Parallel.mpi`): all ranks receive the same
 eigenvalues, so the Fermi level and the occupations agree; the densities are formed from the local
@@ -90,6 +93,8 @@ class MPIKPointSolver:
         backend = self.backend
         backend.use()
         eigenvalues = []
+        from parsec_python.Eigensolvers.eigval import first_solve_converges
+
         for task in range(self.job.n_tasks):
             start = time.perf_counter()
             hamiltonian = self.job.make_hamiltonian(task, potentials)
@@ -110,7 +115,7 @@ class MPIKPointSolver:
                 state=state,
                 xp=backend.xp,
                 sync=backend.synchronize,
-                converge_first=settings.initial_method == "chebdav",
+                converge_first=first_solve_converges(settings),
             )
             self._tick("solve", start)
             for name, value in result.stats.items():
@@ -134,6 +139,10 @@ class MPIKPointSolver:
         backend = self.backend
         backend.use()
         free, total = backend.cp.cuda.runtime.memGetInfo()
+        # what the SCF step of every rank holds on its device beside them (the multicollinear XC of a non-collinear
+        # loop)
+        resident = getattr(self.job, "resident_device_bytes", None) or {}
+        needed += int(resident.get(int(backend.cp.cuda.Device().id), 0))
         usable = 0.92 * total
         if needed > usable and self.context.is_root:
             total_needed = needed * self.context.size
@@ -178,8 +187,9 @@ class MPIKPointSolver:
             results.append(self.context.allsum_host(partial))  # the extras are sums over the rows
         return results
 
-    def vectors(self, task: int) -> np.ndarray:
-        """Wavefunctions are not gathered: an empty block of the right number of rows."""
+    def vectors(self, task: int, columns: int | None = None) -> np.ndarray:
+        """Wavefunctions are not gathered: an empty block of the right number of rows (``columns`` changes
+        nothing)."""
         return np.empty((self.job_dimension(), 0), dtype=np.complex128)
 
     def job_dimension(self) -> int:

@@ -423,6 +423,81 @@ class BandsFromArchiveTests(unittest.TestCase):
             e = bands.eigenvalues[0]
             np.testing.assert_allclose(e[0], e[2], atol=5e-3)  # time reversal
 
+    def test_a_gamma_archive_with_a_completed_multiplet_gives_the_states_of_the_input(self) -> None:
+        # A Gamma SCF in the sectors of the point group lists every weighted level for each partner: its archive can
+        # hold more levels than States_Num (782 for 778).  The bands take the States_Num lowest and the Fermi level of
+        # those, as the band stage after that SCF does (band_hand_over); a k-point archive keeps its count, and so does
+        # an archive whose levels past States_Num are levels of their own (a run with another States_Num) or whose
+        # States_Num does not hold the occupied levels.
+        from types import SimpleNamespace
+
+        from parsec_python.Occupations import fermi_occupations
+        from parsec_python.SCF.bands import load_scf_for_bands
+
+        grid_points = 64
+        scf = SimpleNamespace(number_of_states=6, fermi_temperature_kelvin=500.0, fixed_occupations=None)
+        problem = SimpleNamespace(scf=scf)
+        system = SimpleNamespace(
+            input=SimpleNamespace(scf=scf, eigensolver=SimpleNamespace(subspace_buffer=4)),
+            electron_count=8.0,
+            grid=SimpleNamespace(size=grid_points),
+            atoms=(),
+        )
+        levels = np.array([-1.0, -0.6, -0.6, -0.2, 0.1, 0.1, 0.1, 0.1])  # the last multiplet completed past 6
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scf.npz"
+            np.savez(
+                path,
+                output_effective_potential_ry=np.zeros(grid_points),
+                eigenvalues_ry=levels,
+                fermi_level_ry=np.asarray(0.123),
+            )
+            _, fermi_level, count = load_scf_for_bands(path, problem, system, "scalar")
+            self.assertEqual(count, 6)
+            expected = fermi_occupations(levels[:6], 8.0, 500.0).fermi_level
+            self.assertAlmostEqual(fermi_level, float(expected), places=14)
+            # as many levels as the input asks for: the archive as it is
+            np.savez(
+                path,
+                output_effective_potential_ry=np.zeros(grid_points),
+                eigenvalues_ry=levels[:6],
+                fermi_level_ry=np.asarray(0.123),
+            )
+            self.assertEqual(load_scf_for_bands(path, problem, system, "scalar")[1:], (0.123, 6))
+            # levels of their own past States_Num (0.5 is no partner of the sixth level): the archive as it is
+            np.savez(
+                path,
+                output_effective_potential_ry=np.zeros(grid_points),
+                eigenvalues_ry=np.concatenate([levels, [0.5]]),
+                fermi_level_ry=np.asarray(0.123),
+            )
+            self.assertEqual(load_scf_for_bands(path, problem, system, "scalar")[1:], (0.123, 9))
+            # States_Num below the occupied levels (no temperature: 14 electrons, 7 occupied, 6 states): the archive's
+            # Fermi level and count, not the error of a bisection over too few levels
+            cold = SimpleNamespace(number_of_states=6, fermi_temperature_kelvin=0.0, fixed_occupations=None)
+            few = SimpleNamespace(
+                input=SimpleNamespace(scf=cold, eigensolver=SimpleNamespace(subspace_buffer=4)),
+                electron_count=14.0,
+                grid=SimpleNamespace(size=grid_points),
+                atoms=(),
+            )
+            np.savez(
+                path,
+                output_effective_potential_ry=np.zeros(grid_points),
+                eigenvalues_ry=levels,
+                fermi_level_ry=np.asarray(0.123),
+            )
+            self.assertEqual(load_scf_for_bands(path, SimpleNamespace(scf=cold), few, "scalar")[1:], (0.123, 8))
+            # a k-point archive: its count per k-point, its Fermi level
+            np.savez(
+                path,
+                output_effective_potential_ry=np.zeros(grid_points),
+                eigenvalues_ry=np.concatenate([levels[:8], levels[:8]]),
+                n_kpoints=np.asarray(2),
+                fermi_level_ry=np.asarray(0.123),
+            )
+            self.assertEqual(load_scf_for_bands(path, problem, system, "scalar")[1:], (0.123, 8))
+
     def test_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -595,6 +670,59 @@ class BandRetryTests(unittest.TestCase):
                     )
                 self.assertEqual(len(cycles), 3)
                 self.assertEqual(set(cycles), {expected})
+
+
+    def test_the_host_routes_and_the_band_buffer(self) -> None:
+        # PARSEC_BAND_BUFFER reaches the CHEBFF-based converged first solves only: the host CHEBDAV keeps
+        # Subspace_Buffer_Size (it converges every working state) and its own test (no WARNING of the relative
+        # test); the host CHEBFF takes the buffer and the relative test
+        from unittest import mock
+
+        from parsec_python.Eigensolvers import solve_eigval as real_solve
+        from parsec_python.driver import prepare_periodic_single_point
+        from parsec_python.Grid import kpoint_sampling
+        from parsec_python.SCF import bands as bands_module
+        from parsec_python.SCF.kpoints import run_scf_kpoints
+
+        for method in ("chebdav", "chebff"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                shutil.copy(_AU_POTRE, directory / "Au_POTRE.DAT")
+                text = _INPUT.format(states=12, so_psp="false", extra="", kpoints=_MP, bands=_PATH)
+                text = text.replace("Eigensolver: chebdav", f"Eigensolver: {method}")
+                (directory / "parsec.in").write_text(text, encoding="utf-8")
+                problem = parse_parsec_input(directory / "parsec.in").problem
+                system = prepare_periodic_single_point(problem)
+                k_points, weights = kpoint_sampling(problem)
+                scf = run_scf_kpoints(system, k_points, weights)
+                potentials = bands_module.band_potentials(scf, "scalar")
+                buffers: list[int] = []
+
+                def recording(operator, requested, *, settings, state):
+                    buffers.append(int(settings.safety_buffer))
+                    return real_solve(operator, requested, settings=settings, state=state)
+
+                with mock.patch.dict(os.environ, {"PARSEC_BAND_BUFFER": "auto"}), mock.patch.object(
+                    bands_module, "solve_eigval", recording
+                ):
+                    result = bands_module.run_band_structure(
+                        system,
+                        problem.bands,
+                        mode="scalar",
+                        potentials=potentials,
+                        fermi_level=scf.fermi_level,
+                        number_of_states=12,
+                        workers=1,
+                        backend="cpu",
+                    )
+                base = int(problem.eigensolver.working_buffer)
+                self.assertIsNotNone(result.residual_test)
+                if method == "chebdav":
+                    self.assertEqual(set(buffers), {base})
+                    self.assertFalse(np.any(result.residual_tested))
+                else:
+                    self.assertEqual(set(buffers), {max(base, int(np.ceil(bands_module.BAND_BUFFER_FRACTION * 12)))})
+                    self.assertTrue(np.all(result.residual_tested))
 
 
 class ParallelBandTests(unittest.TestCase):

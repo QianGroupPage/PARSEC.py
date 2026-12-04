@@ -209,17 +209,33 @@ class KPointKohnShamHamiltonian:
             return 0.0
         cached = self.__dict__.get("_spectral_margin")
         if cached is None:
+            rows = self._spectral_rows()
+            cached = float(rows.max()) if rows.size else 0.0
+            object.__setattr__(self, "_spectral_margin", cached)
+        return cached
+
+    @property
+    def spectral_start_vector(self):
+        """The Gershgorin row sums of the meta-GGA terms (the targeted Lanczos bound's start), ``None`` without them."""
+
+        if self.kinetic_potential is None:
+            return None
+        return self._spectral_rows()
+
+    def _spectral_rows(self):
+        """The Gershgorin row sums of the meta-GGA terms with this k-point, made once (the margin and the start)."""
+
+        cached = self.__dict__.get("_spectral_row_sums")
+        if cached is None:
             from ..V_xc.meta_gga import GridGradient, KineticPotentialOperator
 
-            cached = float(
-                KineticPotentialOperator(
-                    GridGradient(tuple(sp.csr_matrix(matrix) for matrix in self.gradient)),
-                    self.kinetic_potential,
-                    self.k_point,
-                    gradient_flux=self.gradient_flux,
-                ).spectral_margin
-            )
-            object.__setattr__(self, "_spectral_margin", cached)
+            cached = KineticPotentialOperator(
+                GridGradient(tuple(sp.csr_matrix(matrix) for matrix in self.gradient)),
+                self.kinetic_potential,
+                self.k_point,
+                gradient_flux=self.gradient_flux,
+            ).spectral_rows()
+            object.__setattr__(self, "_spectral_row_sums", cached)
         return cached
 
     def as_linear_operator(self) -> "LinearOperator":
@@ -235,7 +251,16 @@ class KPointKohnShamHamiltonian:
         if self.kinetic_potential is not None:
             # the eigensolvers' spectral bounds read it (orbital_term_margin)
             operator.spectral_margin = self.spectral_margin
+            if _targeted_bound():
+                # (PARSEC_META_GGA_FILTER_BOUND=targeted: the start of the targeted Lanczos bound)
+                operator.spectral_start_vector = self.spectral_start_vector
         return operator
+
+
+def _targeted_bound() -> bool:
+    from ..Eigensolvers.spectral_bounds import filter_bound_policy
+
+    return filter_bound_policy() == "targeted"
 
 
 @dataclass(frozen=True)

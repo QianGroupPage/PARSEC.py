@@ -93,8 +93,14 @@ from scipy.special import erf
 from ..Grid.cell import fractional_coordinates
 from ..models import Atom, SpeciesPotential
 from ..Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
+from ..Pseudopotential import radial_derivatives as _radial_derivatives
 from ..Pseudopotential.radial_derivatives import (
+    density_derivative_table,
+    evaluate_density_derivative,
+    evaluate_local_potential_derivative,
+    local_potential_derivative_table,
     radial_projector_with_derivative,
+    separable_channel_slopes,
     spline_derivative,
 )
 from ..V_ion.ewald import (
@@ -124,27 +130,84 @@ from .symmetry import POSITION_TOLERANCE, SpaceGroupAtomOperation, symmetrize_fo
 # ---------------------------------------------------------------------------
 # Radial slopes of the interpolants the energy uses.
 
-#: How the nonlocal force differentiates the radial projectors:
-#: ``"interpolant"`` (default) the slope of the sampled projector, so that the
-#: force is the derivative of the computed energy; ``"tabulated"`` the slope
-#: table of ``pseudo.f90`` that Fortran's ``forcnloc.f90`` uses (and the forces
-#: of an isolated system here).  On 2-atom fcc and 8-atom cubic Si cells at
-#: h = 0.6-0.64 bohr the two differ by up to 1e-2 Ry/bohr.  The environment
-#: variable ``PARSEC_PERIODIC_FORCE_SLOPES`` selects one for
-#: :func:`compute_periodic_forces`.
-RADIAL_SLOPES = ("interpolant", "tabulated")
+#: How the forces of these routines differentiate the radial tables of a species with linear tables (``Cubic_Spline:
+#: .false.``, or no value under ``PARSEC_CUBIC_SPLINE_DEFAULT=off``):
+#: ``"interpolant"`` (default) the slopes of the linear interpolants the energy samples (local potential, densities,
+#: projectors), the exact derivative of the computed energy; ``"tabulated"`` the slope table ``dvw`` of
+#: ``pseudo.f90`` for the projectors only, as Fortran's ``forcnloc.f90`` (its nonlocal forces to 1e-6 Ry/bohr);
+#: ``"tables"`` every slope from the tables of ``pseudo.f90`` (``dvion``, ``drhodr``, ``ddenc`` and ``dvw``,
+#: interpolated linearly as ``forcloc.f90`` and ``forcnloc.f90`` do), the forces of the clusters and of the default
+#: routines of a cell (``PARSEC_LINEAR_TABLE_SLOPES=tabulated``).  The energy of linear tables is rough on the scale
+#: of a relaxation step, so its exact derivative is a noisy force.  On 2-atom fcc and 8-atom cubic Si cells at
+#: h = 0.6-0.64 bohr the projector slopes differ by up to 1e-2 Ry/bohr.  The environment variable
+#: ``PARSEC_PERIODIC_FORCE_SLOPES`` selects one for :func:`compute_periodic_forces`.
+RADIAL_SLOPES = ("interpolant", "tabulated", "tables")
 SLOPES_ENV = "PARSEC_PERIODIC_FORCE_SLOPES"
 
 
-#: The distance below which ``1/|d|`` of a projector gradient is clamped (bohr), and at most the first radial knot:
-#: an atom within round-off of a grid point (ideal positions on the grid) gets the gradient of this distance instead
-#: of ``1/1e-15`` (found when both sets of routines were compared).  Far below any physical displacement, far above round-off.
-#: The projectors take the same rule for their harmonics (``V_ion.ionic_potential.PROJECTOR_CENTER_ROUND_OFF``).
+#: The round-off distance (bohr): under ``PARSEC_PROJECTOR_CENTER=off`` the distance below which ``1/|d|`` of a
+#: projector gradient is clamped, at most the first radial knot (an atom within round-off of a grid point got the
+#: gradient of this distance instead of ``1/1e-15``, found when both sets of routines were compared), and the radius
+#: within which ``PARSEC_SPLINE_FORCE_CENTER=tip`` drops the spline slopes.  Far below any physical displacement,
+#: far above round-off.  The projectors take the same rule for their harmonics under ``off``
+#: (``V_ion.ionic_potential.PROJECTOR_CENTER_ROUND_OFF``); ``auto`` and ``tip`` clamp at the first radial knot.
 ROUND_OFF_DISTANCE = _ionic_potential.PROJECTOR_CENTER_ROUND_OFF
 
 
+def _projector_inverse_radius(radius: np.ndarray, potential: ParsecPseudopotential, setting: str):
+    """``(1/|d|, inside)`` of the projector gradients with the slopes of the interpolant.
+
+    ``PARSEC_PROJECTOR_CENTER=tip`` (:func:`parsec_python.V_ion.ionic_potential.projector_center_setting`): the
+    distance clamped below to the first radial sample ``rs(2)`` (``nonloc.F90``'s ``rnorm``), for a point on the
+    atom too, and ``inside`` the points closer than ``rs(2)``: their projector is ``w(rs(2)) P(d/rs(2))``, whose
+    gradient ``w(rs(2)) dP/du / rs(2)`` (:func:`real_harmonics_with_gradients` with ``inside``) is its derivative for
+    displacements within ``rs(2)``.  ``off``: ``min(rs(2), ROUND_OFF_DISTANCE)``, zero on the atom, as
+    before (``inside`` ``None``).  (``auto`` does not come here: :func:`_interpolant_gradient_terms`.)  The 1/|d| of a
+    round-off distance (an atom within round-off of a grid point) was
+    first clamped to ``ROUND_OFF_DISTANCE`` because ``1/1e-15`` made ``w(r0) grad Y`` 1e15 (Si64, h 0.513: nonlocal
+    forces of 82 Ry/bohr); with the true direction of the harmonics down to 1e-6 bohr that left ``w(rs(2))/1e-6``
+    at such a point, 13 (carbon POTRE) to 1000 (FHI tables) times the slope of a p projector.
+    """
+
+    if setting == "tip":
+        center = float(potential.radii[0])
+        inside = radius < center
+        return 1.0 / np.maximum(radius, center), (inside if np.any(inside) else None)
+    inverse = np.zeros_like(radius)
+    nonzero = radius > 0.0
+    inverse[nonzero] = 1.0 / np.maximum(radius[nonzero], min(potential.radii[0], ROUND_OFF_DISTANCE))
+    return inverse, None
+
+
+def _interpolant_gradient_terms(radius, potential, radial_grid, spline, setting: str):
+    """``(w, w', 1/|d|, inside)`` of the projector gradients with the slopes of the interpolant or the spline.
+
+    ``PARSEC_PROJECTOR_CENTER=auto``: everything at
+    :func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance`, which is ``|d|`` from 3e-3 bohr on and
+    that distance closer to the atom, the smooth slope of the table.
+    ``tip`` and ``off``: at the true distance, with :func:`_projector_inverse_radius`.
+    """
+
+    setting = _ionic_potential.projector_gradient_rule(potential, setting)
+    if setting == "floor":
+        at = _ionic_potential.projector_gradient_distance(radius, potential)
+        if spline is not None:
+            return spline(at), spline_derivative(spline, at), 1.0 / at, None
+        radial = np.interp(at, potential.radii, radial_grid, left=radial_grid[0], right=0.0)
+        return radial, interpolant_slope(at, potential.radii, radial_grid), 1.0 / at, None
+    if spline is not None:
+        clamped = np.maximum(radius, potential.radii[0])
+        radial = spline(clamped)
+        slope = np.where(radius > potential.radii[0], spline_derivative(spline, clamped), 0.0)
+    else:
+        radial = np.interp(radius, potential.radii, radial_grid, left=radial_grid[0], right=0.0)
+        slope = interpolant_slope(radius, potential.radii, radial_grid)
+    inverse, inside = _projector_inverse_radius(radius, potential, setting)
+    return radial, slope, inverse, inside
+
+
 def radial_slope_setting() -> str:
-    """``PARSEC_PERIODIC_FORCE_SLOPES``: ``interpolant`` (default) or ``tabulated``."""
+    """``PARSEC_PERIODIC_FORCE_SLOPES``: ``interpolant`` (default), ``tabulated`` or ``tables`` (:data:`RADIAL_SLOPES`)."""
 
     import os
 
@@ -152,6 +215,52 @@ def radial_slope_setting() -> str:
     if value not in RADIAL_SLOPES:
         raise ValueError(f"{SLOPES_ENV} must be one of " + ", ".join(RADIAL_SLOPES))
     return value
+
+
+#: The switch of the radial slopes of the local forces next to an atom (:func:`spline_force_center_setting`).
+SPLINE_CENTER_ENV = _radial_derivatives.SPLINE_FORCE_CENTER_ENV
+
+
+def spline_force_center_setting() -> str:
+    """``PARSEC_SPLINE_FORCE_CENTER``: the radial slopes of the local potential and of the core density in the local
+    forces at grid points next to an atom
+    (:func:`parsec_python.Pseudopotential.radial_derivatives.spline_force_center_setting`, where the values are
+    described).
+
+    On the Fortran-derived routines of a cell (:func:`periodic_local_forces`,
+    :mod:`parsec_python.acceleration.Forces.periodic_spline` and :mod:`parsec_python.acceleration.Forces.periodic_device`):
+    ``auto`` the slope of the smooth behaviour within ``2 rs(2)`` of the atom; ``tip`` (the default
+    of 2026-11-21) the points within ``min(rs(2), 1e-6 bohr)`` of the atom (:data:`ROUND_OFF_DISTANCE`) take the
+    symmetric value at the tip of the cone of a spline, zero, every other point the slope of the spline or of the
+    interpolant (a grid point within round-off of an atom took the slope of the cone along the direction of the
+    round-off before: up to 1.5e-5 Ry/bohr on the POTRE diamond cubes, 5.6e-3 on an O FHI table); ``fortran`` every
+    spline slope closer than the first radial sample left out; ``off`` the spline slope at every positive distance.
+    """
+
+    return _radial_derivatives.spline_force_center_setting()
+
+
+def spline_center_radius(potential: ParsecPseudopotential, setting: str) -> float:
+    """The radius below which :func:`without_spline_center` drops a spline slope (0 under ``off``; ``auto`` as ``tip``,
+    whose radius lies inside that of the rule of ``auto``, :func:`smooth_center_radius`)."""
+
+    if setting == "off":
+        return 0.0
+    first = float(potential.radii[0])
+    return first if setting == "fortran" else min(first, ROUND_OFF_DISTANCE)
+
+
+def without_spline_center(slope, distances, potential: ParsecPseudopotential, setting: str):
+    """``slope`` with the values closer to the atom than :func:`spline_center_radius` set to zero (for a spline
+    slope; the caller decides), unchanged under ``off`` of :func:`spline_force_center_setting`."""
+
+    if setting == "off":
+        return slope
+    return np.where(np.asarray(distances) < spline_center_radius(potential, setting), 0.0, slope)
+
+
+smooth_center_radius = _radial_derivatives.smooth_center_radius
+with_smooth_center = _radial_derivatives.with_smooth_center
 
 
 
@@ -190,14 +299,15 @@ def local_potential_slope(
     with ``direct`` the slope of the linear interpolant of ``V``; otherwise
     ``(p'(r) - p(r)/r)/r`` with ``p`` the linear interpolant of ``r V`` (zero
     at and below the first sample, where the value is constant).  Beyond the
-    table (``r >= rs(ns-1)``) the Coulomb tail ``-2Z/r`` gives ``2Z/r^2``.
+    table (``r >= rs(ns-1)``; the spline from its own cutoff,
+    :meth:`ParsecPseudopotential.local_spline_cutoff`) the Coulomb tail ``-2Z/r`` gives ``2Z/r^2``.
     """
 
     radius = np.asarray(distances, dtype=float)
-    values = potential.channel_potentials[local_l]
+    values = potential.local_channel_potential(local_l)
     radii = potential.radii
     result = np.zeros_like(radius)
-    inside = radius < potential.interpolation_cutoff
+    inside = radius < (potential.local_spline_cutoff(local_l) if use_spline else potential.interpolation_cutoff)
     outside = ~inside
     result[outside] = 2.0 * potential.ionic_charge / (radius[outside] * radius[outside])
     if not np.any(inside):
@@ -373,6 +483,31 @@ def periodic_local_forces(
     eta: float | None = None,
     tolerance: float = 1.0e-14,
 ) -> LocalForceTerms:
+    """:func:`_split_periodic_local_forces` plus the force of the reciprocal-space tail of the UPF local potentials
+    (:func:`parsec_python.V_ion.upf_tail.upf_tail_forces`, in ``ionic``; the same terms without one)."""
+
+    from .periodic_local import _with_upf_tail
+
+    terms = _split_periodic_local_forces(
+        grid, atoms, potentials, specifications, lattice_vectors, density, potential_residual, xc_potential,
+        eta=eta, tolerance=tolerance,
+    )
+    return _with_upf_tail(terms, grid, atoms, potentials, specifications, lattice_vectors, density)
+
+
+def _split_periodic_local_forces(
+    grid,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+    lattice_vectors: np.ndarray,
+    density: np.ndarray,
+    potential_residual: np.ndarray,
+    xc_potential: np.ndarray,
+    *,
+    eta: float | None = None,
+    tolerance: float = 1.0e-14,
+) -> LocalForceTerms:
     """The three local terms of a periodic cell on its full grid, Ry/bohr.
 
     ``density`` (e/bohr^3), ``potential_residual`` (``V_out - V_in``, Ry) and
@@ -389,10 +524,15 @@ def periodic_local_forces(
     superposed atomic valence densities, both with their lattice images.
 
     A provider installed with :func:`set_local_force_provider` takes the
-    cell first (see there).
+    cell first (see there), except under ``PARSEC_PERIODIC_FORCE_SLOPES=tables``
+    with a species of linear tables: the slopes of ``pseudo.f90``'s
+    tables are summed here.
     """
 
-    if _local_force_provider is not None:
+    tables = radial_slope_setting() == "tables" and any(
+        not specifications[atom.symbol].use_spline for atom in atoms
+    )
+    if _local_force_provider is not None and not tables:
         provided = _local_force_provider(
             grid,
             atoms,
@@ -450,6 +590,9 @@ def periodic_local_forces(
     xc_present = bool(np.any(xc != 0.0))
     valence_tables: dict[str, np.ndarray] = {}
     core_splines: dict[str, ParsecRadialSpline | None] = {}
+    # PARSEC_PERIODIC_FORCE_SLOPES=tables: the derivative tables of pseudo.f90 per species (dvion, drhodr, ddenc)
+    slope_tables: dict[tuple[str, str], np.ndarray] = {}
+    center = spline_force_center_setting()
     g_space = getattr(grid.settings, "local_potential", "real_space") == "g_space"
     if g_space:
         # Fortran's G-space potential has no real-space piece (its force is
@@ -465,19 +608,36 @@ def periodic_local_forces(
         # Short-range Ewald piece: every translation of the potential (whose
         # radial function is always interpolated as r*V or by the spline:
         # Old_Interpolation_Format applies to clusters only).
+        def local_slope(points, _p=potential, _s=specification, _symbol=atom.symbol):
+            if tables and not _s.use_spline:
+                # PARSEC_PERIODIC_FORCE_SLOPES=tables: dvion of pseudo.f90, interpolated as forcloc.f90 does
+                key = (_symbol, "local")
+                if key not in slope_tables:
+                    slope_tables[key] = local_potential_derivative_table(_p, _s.local_angular_momentum)
+                return evaluate_local_potential_derivative(
+                    _p, points, _s.local_angular_momentum, table=slope_tables[key], slopes="tabulated"
+                )
+            slope = local_potential_slope(
+                _p, points, _s.local_angular_momentum, use_spline=_s.use_spline, spline_padding_width=padding
+            )
+            if _s.use_spline:
+                # the cone at the atom (spline_force_center_setting)
+                slope = without_spline_center(slope, points, _p, center)
+            return slope
+
+        # the slope of the smooth behaviour next to the atom (PARSEC_SPLINE_FORCE_CENTER=auto)
+        smooth = smooth_center_radius(potential, center)
+        smooth_slope = local_slope(np.array([smooth])) if smooth > 0.0 else None
         reaching = np.linalg.norm(position + all_translations - cell_center, axis=1) <= real_cutoff + cell_radius
         for translation in all_translations[reaching]:
             relative = coordinates - (position + translation)
             radius = np.sqrt(np.einsum("ij,ij->i", relative, relative))
             slope_over_r = np.zeros_like(radius)
             nonzero = radius > 0.0
-            slope_over_r[nonzero] = local_potential_slope(
-                potential,
-                radius[nonzero],
-                specification.local_angular_momentum,
-                use_spline=specification.use_spline,
-                spline_padding_width=padding,
-            ) / radius[nonzero]
+            slope = local_slope(radius[nonzero])
+            if smooth_slope is not None:
+                slope = _radial_derivatives.apply_smooth_center(slope, radius[nonzero], smooth, smooth_slope)
+            slope_over_r[nonzero] = slope / radius[nonzero]
             slope_over_r += _erf_over_r_slope_over_r(charge, radius, eta) * nonzero
             ionic[index] += (density * slope_over_r) @ relative
 
@@ -506,7 +666,13 @@ def periodic_local_forces(
                 radius = np.sqrt(np.einsum("ij,ij->i", relative, relative))
                 if not np.any(radius < cutoff):
                     continue
-                slope = _density_slope(potential, radius, table)
+                if tables and not specification.use_spline:
+                    key = (atom.symbol, "valence")
+                    if key not in slope_tables:
+                        slope_tables[key] = density_derivative_table(potential, table)
+                    slope = evaluate_density_derivative(potential, radius, table, table=slope_tables[key])
+                else:
+                    slope = _density_slope(potential, radius, table)
                 nonzero = radius > 0.0
                 weight = np.zeros_like(radius)
                 weight[nonzero] = residual[nonzero] * slope[nonzero] / radius[nonzero]
@@ -522,6 +688,22 @@ def periodic_local_forces(
                 )
             spline = core_splines[atom.symbol]
             cutoff = _density_reach(potential, potential.core_density)
+
+            def core_slope(points, _p=potential, _c=spline, _symbol=atom.symbol):
+                if tables and _c is None:
+                    # PARSEC_PERIODIC_FORCE_SLOPES=tables: ddenc of pseudo.f90, interpolated as forcloc.f90 does
+                    key = (_symbol, "core")
+                    if key not in slope_tables:
+                        slope_tables[key] = density_derivative_table(_p, _p.core_density)
+                    return evaluate_density_derivative(_p, points, _p.core_density, table=slope_tables[key])
+                slope = _density_slope(_p, points, _p.core_density, spline=_c)
+                if _c is not None:
+                    slope = without_spline_center(slope, points, _p, center)
+                return slope
+
+            # the slope of the smooth behaviour next to the atom (PARSEC_SPLINE_FORCE_CENTER=auto)
+            smooth = smooth_center_radius(potential, center)
+            smooth_slope = core_slope(np.array([smooth])) if smooth > 0.0 else None
             for translation in _reaching_translations(
                 grid,
                 position,
@@ -532,9 +714,9 @@ def periodic_local_forces(
                 radius = np.sqrt(np.einsum("ij,ij->i", relative, relative))
                 if not np.any(radius < cutoff):
                     continue
-                slope = _density_slope(
-                    potential, radius, potential.core_density, spline=spline
-                )
+                slope = core_slope(radius)
+                if smooth_slope is not None:
+                    slope = _radial_derivatives.apply_smooth_center(slope, radius, smooth, smooth_slope)
                 nonzero = radius > 0.0
                 weight = np.zeros_like(radius)
                 weight[nonzero] = xc[nonzero] * slope[nonzero] / radius[nonzero]
@@ -568,6 +750,7 @@ def build_periodic_projector_gradients(
     k_point: np.ndarray | None = None,
     *,
     radial_slopes: str = "interpolant",
+    atom_indices=None,
 ) -> NonlocalProjectorGradients:
     """``grad beta_q`` of the periodic projectors of ``build_nonlocal_projectors``.
 
@@ -577,19 +760,29 @@ def build_periodic_projector_gradients(
     ``w(|d|) grad Y + w'(|d|) Y d/|d|`` with ``w'`` the slope of the
     interpolant (or of the spline at ``max(|d|, rs(2))``), and for a k-point
     it carries the image's Bloch phase ``exp(-i k.(r - T))``.  Columns are
-    complex for a k-point.
+    complex for a k-point.  Under ``PARSEC_PROJECTOR_CENTER=auto`` a point
+    within 3e-3 bohr of the atom takes all of this at that distance
+    (:func:`_interpolant_gradient_terms`).
 
     ``radial_slopes="tabulated"`` takes instead what ``nonloc.F90`` stores
     for ``forcnloc.f90``: the slope table ``dvw`` of ``pseudo.f90``
     (:func:`parsec_python.Pseudopotential.radial_derivatives.radial_projector_with_derivative`)
     with the distance clamped to ``rs(2)`` also in ``d/|d|``, as the forces of
-    an isolated system do.  That reproduces Fortran's nonlocal forces but is
-    not the derivative of the sampled projector (see :data:`RADIAL_SLOPES`).
+    an isolated system do.  That reproduces Fortran's nonlocal forces, under
+    every value of ``PARSEC_PROJECTOR_CENTER``, but is not the derivative of
+    the sampled projector (see :data:`RADIAL_SLOPES`).
+
+    ``atom_indices`` (the representative atoms of the orbits of symmetry
+    sectors) samples the projectors of those atoms only: their columns, in the
+    order of the projectors and with their atom indices in the labels, each
+    the same column as in the gradients of every atom.
     """
 
     if radial_slopes not in RADIAL_SLOPES:
         raise ValueError("radial_slopes must be one of " + ", ".join(RADIAL_SLOPES))
-    tabulated = radial_slopes == "tabulated"
+    tabulated = radial_slopes in ("tabulated", "tables")
+    wanted = _selected_atoms(len(atoms), atom_indices)
+    center_setting = _ionic_potential.projector_center_setting()
 
     order = int(getattr(grid.settings, "double_grid_order", 1))
     if order > 1:
@@ -602,6 +795,7 @@ def build_periodic_projector_gradients(
             k_point,
             order=order,
             tabulated=tabulated,
+            wanted=wanted,
         )
     lattice_vectors = np.asarray(lattice_vectors, dtype=np.float64)
     complex_valued = k_point is not None
@@ -615,8 +809,11 @@ def build_periodic_projector_gradients(
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
     coordinates = grid.coordinates
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index, atom in enumerate(atoms):
+        if wanted is not None and not wanted[atom_index]:
+            continue
         potential = potentials[atom.symbol]
         specification = specifications[atom.symbol]
         local_l = specification.local_angular_momentum
@@ -639,15 +836,12 @@ def build_periodic_projector_gradients(
                 images.append((support_rows, relative, radius, phase))
         if not images:
             continue
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            radial_grid, sign = potential.radial_projector(angular_momentum, local_l)
-            slope_table = (
-                radial_projector_with_derivative(potential, angular_momentum, local_l)[1]
-                if tabulated
-                else None
-            )
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
+            radial_grid, sign = channel.table, channel.sign
+            slope_table = channel_slope if tabulated else None
             spline = (
                 ParsecRadialSpline.from_positive_grid(
                     potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -659,7 +853,7 @@ def build_periodic_projector_gradients(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
             for support_rows, relative, radius, phase in images:
                 if tabulated:
                     # nonloc.F90: rnorm = max(|d|, rs(2)) in w, w' and d/|d|.
@@ -671,28 +865,15 @@ def build_periodic_projector_gradients(
                         radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
                         slope = np.interp(clamped, potential.radii, slope_table, right=0.0)
                     inverse = 1.0 / clamped
+                    inside = None
                 else:
-                    if spline is not None:
-                        clamped = np.maximum(radius, potential.radii[0])
-                        radial = spline(clamped)
-                        slope = np.where(
-                            radius > potential.radii[0], spline_derivative(spline, clamped), 0.0
-                        )
-                    else:
-                        radial = np.interp(
-                            radius, potential.radii, radial_grid, left=radial_grid[0], right=0.0
-                        )
-                        slope = interpolant_slope(radius, potential.radii, radial_grid)
-                    nonzero = radius > 0.0
-                    inverse = np.zeros_like(radius)
-                    # A round-off distance (an atom within round-off of a grid point) is clamped, as the tabulated
-                    # slopes and nonloc.F90 clamp to the first radial knot: its 1/|d| made w(r0) grad Y 1e6 (Si64,
-                    # h 0.513: nonlocal forces of 82 Ry/bohr).  ROUND_OFF_DISTANCE keeps the exact slope of a
-                    # table whose first knot is far out.  A grid point exactly on the atom keeps 1/|d| = 0.
-                    inverse[nonzero] = 1.0 / np.maximum(radius[nonzero], min(potential.radii[0], ROUND_OFF_DISTANCE))
+                    # the distance of the gradient and the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER)
+                    radial, slope, inverse, inside = _interpolant_gradient_terms(
+                        radius, potential, radial_grid, spline, center_setting
+                    )
                 unit = relative * inverse[:, None]
                 harmonics, harmonic_gradients = real_harmonics_with_gradients(
-                    angular_momentum, unit, inverse
+                    angular_momentum, unit, inverse, inside=inside
                 )
                 for harmonic_index, target in enumerate(channel_columns):
                     gradient = sqrt_dv * (
@@ -725,6 +906,19 @@ def build_periodic_projector_gradients(
     )
 
 
+def _selected_atoms(count: int, atom_indices) -> np.ndarray | None:
+    """A mask of the atoms of ``atom_indices`` among ``count`` atoms, or ``None`` for every atom."""
+
+    if atom_indices is None:
+        return None
+    selected = np.asarray(atom_indices, dtype=np.int64).reshape(-1)
+    if selected.size and (selected.min() < 0 or selected.max() >= count):
+        raise ValueError("an atom index of the projector gradients is outside the atoms")
+    wanted = np.zeros(count, dtype=bool)
+    wanted[selected] = True
+    return wanted
+
+
 def _double_grid_periodic_gradients(
     grid,
     atoms: Sequence[Atom],
@@ -735,6 +929,7 @@ def _double_grid_periodic_gradients(
     *,
     order: int,
     tabulated: bool,
+    wanted: np.ndarray | None = None,
 ) -> NonlocalProjectorGradients:
     """Gradients of the double-grid projectors of a periodic cell.
 
@@ -744,14 +939,16 @@ def _double_grid_periodic_gradients(
     carries the Bloch phase ``exp(-i k.(r - T))`` of the coarse point itself
     (``nonloc.F90:505-657``, also for its ``vylmd``).  The gradient of each
     fine sample is that of :func:`build_periodic_projector_gradients`: the
-    slope of the interpolant with the true distance (exact derivative of the
-    sampled projector), or with ``tabulated`` Fortran's ``dvw`` with the
+    slope of the interpolant with the true distance (the derivative of the
+    sampled projector; under ``PARSEC_PROJECTOR_CENTER=auto`` at 3e-3 bohr
+    for a fine point closer to the atom), or with ``tabulated`` Fortran's ``dvw`` with the
     distance clamped to ``rs(2)`` (``nonloc.F90:544-568``).  The orthorhombic
     grid only (the input reader refuses the double grid on the general one).
     """
 
     from ..V_ion.double_grid import double_grid_support
 
+    center_setting = _ionic_potential.projector_center_setting()
     k_vector = None if k_point is None else np.asarray(k_point, dtype=float)
     value_dtype = complex if k_vector is not None else float
     spacing = float(grid.spacing)
@@ -764,6 +961,8 @@ def _double_grid_periodic_gradients(
     labels: list[tuple[int, int, int]] = []
     column = 0
     for atom_index, atom in enumerate(atoms):
+        if wanted is not None and not wanted[atom_index]:
+            continue
         potential = potentials[atom.symbol]
         specification = specifications[atom.symbol]
         local_l = specification.local_angular_momentum
@@ -818,27 +1017,15 @@ def _double_grid_periodic_gradients(
                         radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
                         slope = np.interp(clamped, potential.radii, slope_table, right=0.0)
                     inverse = 1.0 / clamped
+                    inside = None
                 else:
-                    if spline is not None:
-                        radial = spline(clamped)
-                        slope = np.where(
-                            radius > potential.radii[0], spline_derivative(spline, clamped), 0.0
-                        )
-                    else:
-                        radial = np.interp(
-                            radius, potential.radii, radial_grid, left=radial_grid[0], right=0.0
-                        )
-                        slope = interpolant_slope(radius, potential.radii, radial_grid)
-                    inverse = np.zeros_like(radius)
-                    nonzero = radius > 0.0
-                    # A round-off distance (an atom within round-off of a grid point) is clamped, as the tabulated
-                    # slopes and nonloc.F90 clamp to the first radial knot: its 1/|d| made w(r0) grad Y 1e6 (Si64,
-                    # h 0.513: nonlocal forces of 82 Ry/bohr).  ROUND_OFF_DISTANCE keeps the exact slope of a
-                    # table whose first knot is far out.  A grid point exactly on the atom keeps 1/|d| = 0.
-                    inverse[nonzero] = 1.0 / np.maximum(radius[nonzero], min(potential.radii[0], ROUND_OFF_DISTANCE))
+                    # the distance of the gradient and the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER)
+                    radial, slope, inverse, inside = _interpolant_gradient_terms(
+                        radius, potential, radial_grid, spline, center_setting
+                    )
                 unit = relative * inverse[:, None]
                 harmonics, harmonic_gradients = real_harmonics_with_gradients(
-                    angular_momentum, unit, inverse
+                    angular_momentum, unit, inverse, inside=inside
                 )
                 for harmonic_index, target in enumerate(channel_columns):
                     gradient = sqrt_dv * (
@@ -996,6 +1183,75 @@ def _kpoints_invariant(rotation: np.ndarray, k_points, lattice_vectors) -> bool:
     return True
 
 
+class _PeriodicImageMatcher:
+    """The atom each mapped atom falls on, modulo the lattice: the search of ``symm_forces.f90`` with ``tol``.
+
+    For every mapped atom ``a`` (fractional coordinates ``mapped[a]``) the atoms of its species whose Cartesian
+    minimum-image distance ``|(mapped[a] - f_b - round(mapped[a] - f_b)) A|`` is at most ``tolerance`` are its
+    candidates; the operation maps the atoms where every atom has exactly one.  The candidates are those of the
+    distances of every pair (the loop over the atoms of before 2026-11-19, ``O(N^2)`` per operation: 2.5 s for the
+    24 operations of 1,728 atoms); a tree of the fractional coordinates of each species (periodic, side 1) gives the
+    atoms within ``tolerance / sigma_min(A)`` of each mapped atom, a superset of them, whose distances are then
+    those of the same expression, so the images and the decisions are the same.
+    """
+
+    def __init__(self, fractions: np.ndarray, symbols, vectors: np.ndarray, tolerance: float) -> None:
+        from scipy.spatial import cKDTree
+
+        self.fractions = np.asarray(fractions, dtype=np.float64)
+        self.vectors = np.asarray(vectors, dtype=np.float64)
+        self.tolerance = float(tolerance)
+        self.symbols = np.asarray(list(symbols))
+        count = self.fractions.shape[0]
+        smallest = float(np.linalg.svd(self.vectors, compute_uv=False).min()) if count else 1.0
+        # |df A| >= sigma_min |df|: every candidate lies within this fractional distance (with room for round-off)
+        self.radius = self.tolerance / smallest * (1.0 + 1.0e-6) + 1.0e-12
+        self.species = []
+        for symbol in dict.fromkeys(self.symbols.tolist()):
+            members = np.flatnonzero(self.symbols == symbol)
+            self.species.append((members, cKDTree(self._wrapped(self.fractions[members]), boxsize=1.0)))
+
+    @staticmethod
+    def _wrapped(values: np.ndarray) -> np.ndarray:
+        wrapped = values - np.floor(values)
+        wrapped[wrapped >= 1.0] = 0.0
+        return wrapped
+
+    def _distances(self, point: np.ndarray, others: np.ndarray) -> np.ndarray:
+        difference = point[None, :] - self.fractions[others]
+        difference -= np.round(difference)
+        return np.linalg.norm(difference @ self.vectors, axis=1)
+
+    def images(self, mapped: np.ndarray):
+        """``image[a]`` of every mapped atom, or ``None`` where an atom has no candidate or more than one."""
+
+        mapped = np.asarray(mapped, dtype=np.float64)
+        image = np.full(self.fractions.shape[0], -1, dtype=np.int64)
+        for members, tree in self.species:
+            queries = self._wrapped(mapped[members])
+            counts = np.asarray(tree.query_ball_point(queries, self.radius, return_length=True), dtype=np.int64)
+            if np.any(counts == 0):
+                return None
+            single = counts == 1
+            if np.any(single):
+                _, nearest = tree.query(queries[single], k=1)
+                chosen = members[np.asarray(nearest, dtype=np.int64)]
+                atoms = members[single]
+                difference = mapped[atoms] - self.fractions[chosen]
+                difference -= np.round(difference)
+                if np.any(np.linalg.norm(difference @ self.vectors, axis=1) > self.tolerance):
+                    return None
+                image[atoms] = chosen
+            for local in np.flatnonzero(~single):
+                atom = int(members[local])
+                others = members[np.asarray(tree.query_ball_point(queries[local], self.radius), dtype=np.int64)]
+                candidates = others[self._distances(mapped[atom], others) <= self.tolerance]
+                if candidates.size != 1:
+                    return None
+                image[atom] = int(candidates[0])
+        return image
+
+
 def periodic_symmetry_operations(
     atoms: Sequence[Atom],
     lattice_vectors: np.ndarray,
@@ -1019,29 +1275,15 @@ def periodic_symmetry_operations(
     positions = np.array([atom.position for atom in atoms], dtype=np.float64)
     symbols = [atom.symbol for atom in atoms]
     fractions = fractional_coordinates(positions, vectors) if len(atoms) else positions
+    matcher = _PeriodicImageMatcher(fractions, symbols, vectors, tolerance)
     found: list[PeriodicAtomSymmetryOperation] = []
     for rotation, matrix in _lattice_point_operations(vectors):
         if grid is not None and not _grid_invariant(grid, matrix):
             continue
         if not _kpoints_invariant(rotation, k_points, vectors):
             continue
-        mapped = fractions @ matrix
-        image = np.full(len(atoms), -1, dtype=np.int64)
-        valid = True
-        for index, point in enumerate(mapped):
-            difference = point[None, :] - fractions
-            difference -= np.round(difference)
-            distance = np.linalg.norm(difference @ vectors, axis=1)
-            candidates = [
-                other
-                for other in np.flatnonzero(distance <= tolerance)
-                if symbols[other] == symbols[index]
-            ]
-            if len(candidates) != 1:
-                valid = False
-                break
-            image[index] = candidates[0]
-        if not valid or np.unique(image).size != len(atoms):
+        image = matcher.images(fractions @ matrix)
+        if image is None or np.unique(image).size != len(atoms):
             continue
         found.append(
             PeriodicAtomSymmetryOperation(
@@ -1067,11 +1309,17 @@ def space_group_symmetry_operations(
     search and tolerance of ``symm_forces.f90``); averaging forces over these
     operations is ``symm_forces``' ``F_sym(a) = (1/N) sum_T U^T F(T a)``
     written as ``F_sym(T a) += U F(a)`` (the same sum over a group).  The
-    identity (first operation of ``symgen``) comes first.
+    identity (first operation of ``symgen``) comes first.  A magnetic group
+    whose pure translations are held apart from their cosets
+    (:func:`parsec_python.Grid.magnetic_group.compact_translations`) gives
+    every element (:func:`parsec_python.Grid.magnetic_group.every_element`):
+    a unitary element and one with time reversal turn a force alike.
     """
 
+    from ..Grid.magnetic_group import every_element
     from ..Grid.space_group import space_group_atom_images
 
+    group = every_element(group)
     vectors = np.asarray(lattice_vectors, dtype=np.float64)
     images = space_group_atom_images(group, vectors, atoms)
     rotations = np.asarray(group.cartesian_rotations, dtype=np.float64).reshape(-1, 3, 3)
@@ -1104,10 +1352,15 @@ def periodic_force_operations(system, k_points: np.ndarray | None = None):
     see :func:`parsec_python.Input.parse_parsec_input`), its operations,
     non-symmorphic ones included, as ``symm_forces.f90`` with ``symm``;
     otherwise the point operations of :func:`periodic_symmetry_operations`
-    (lattice, grid, atoms and k-points), as before.
+    (lattice, grid, atoms and k-points), as before.  Where the problem carries a
+    larger ``force_space_group`` (a wedge of the default routines that keeps
+    the grid's finite-difference operators, ``PARSEC_KPOINT_FORCE_GROUP=crystal``),
+    its operations: those that map the grid and the mesh onto themselves; the
+    k-point sum is completed over the wedge's group
+    (:func:`reduced_kpoint_operations`).
     """
 
-    group = _space_group(system)
+    group = getattr(system.input, "force_space_group", None) or _space_group(system)
     lattice = system.input.periodic_cell.lattice_vectors
     if group is not None:
         return space_group_symmetry_operations(system.atoms, lattice, group)
@@ -1132,8 +1385,11 @@ def reduced_kpoint_operations(system, result):
     if group is None or group.order <= 1 or k_points is None:
         return None
     weights = np.asarray(getattr(result, "k_weights", np.ones(len(k_points))), dtype=float)
-    reduced = getattr(system.input, "monkhorst_pack_shift", None) is not None or bool(
-        weights.size > 1 and np.any(weights != weights[0])
+    reduced = (
+        getattr(system.input, "monkhorst_pack_shift", None) is not None
+        # (the wedge of a generalized grid, whose weights may all be equal)
+        or bool(getattr(system.input, "kpoint_wedge_list", False))
+        or bool(weights.size > 1 and np.any(weights != weights[0]))
     )
     if not reduced:
         return None
@@ -1202,6 +1458,109 @@ def meta_gga_core_potential(result, xc_potential):
     return xc_potential if core is None else np.asarray(core, dtype=np.float64)
 
 
+#: The switch of the exchange-correlation potential of the core-correction force of a cell (:func:`core_force_xc_setting`).
+CORE_FORCE_XC_ENV = "PARSEC_CORE_FORCE_XC"
+
+
+def core_force_xc_setting() -> str:
+    """``PARSEC_CORE_FORCE_XC``: the exchange-correlation potential of the core-correction force of a 3-D cell.
+
+    PARSEC's ``potshift`` (``Zero_Average_Vxc``, the default of a 3-D cell without spin) removes the average of
+    ``V_xc`` from the potential the SCF loop keeps.  The core-correction force ``dV sum_r V_xc(r) d rho_c(r - R_a)/dR_a``
+    is the derivative of ``E_xc[rho + rho_c]`` only with the potential itself: with the average ``c`` removed it gains
+    ``c dQ_c/dR_a``, where ``Q_c = dV sum_r rho_c(r - R_a)`` is the grid sum of the core density, which changes as the
+    atom moves against the grid (5 to 7 % of the force of a Ge atom 0.01 to 0.1 bohr off its site, 3e-4 to 6e-3
+    Ry/bohr).
+    PARSEC 1.5 forms that term in G-space (``forpbc.f90``), where the average drops out.
+
+    ``auto`` (default): the average is added back (:func:`core_force_xc_average`).  ``shifted``: the potential as
+    the loop kept it, bit for bit as before.
+    """
+
+    import os
+
+    value = os.environ.get(CORE_FORCE_XC_ENV, "auto").strip().lower() or "auto"
+    if value not in ("auto", "shifted"):
+        raise ValueError(f"{CORE_FORCE_XC_ENV} must be auto or shifted, not {value!r}")
+    return value
+
+
+def _host_array(values) -> np.ndarray:
+    getter = getattr(values, "get", None)
+    return np.asarray(getter() if callable(getter) else values, dtype=np.float64)
+
+
+def _has_core_charge(potential) -> bool:
+    """Whether a pseudopotential carries a nonzero core density (``None`` and an array of zeros mean none)."""
+
+    core = getattr(potential, "core_density", None)
+    return core is not None and bool(np.any(np.asarray(core) != 0.0))
+
+
+def core_force_xc_average(system, result) -> float:
+    """The average of ``V_xc`` that ``potshift`` removed from the potential of ``result``, to be added back in the
+    core-correction force (``PARSEC_CORE_FORCE_XC=auto``); ``0.0`` where nothing was removed or nothing needs it.
+
+    Zero under ``shifted``, for a calculation without ``SCFSettings.zero_average_xc_potential``, for a wire or slab
+    (``potshift`` acts on 3-D cells only), without a species with a core density, and for a meta-GGA, whose core term
+    takes ``dE_xc/dn_core`` of its own record, which keeps its average.  Otherwise the potential of the density of the
+    result is evaluated once more without the shift (``evaluate_xc`` of the host system with ``zero_average=False``; a
+    collinear spin result: the mean of the channel averages, which is what the averaged potential of the core term
+    lost; collinear spin with spin-orbit coupling and an explicit ``Zero_Average_Vxc``: the same from the output
+    densities of both channels that the spinor result keeps for ``parsec.dat``, since 2026-11-22, before which its
+    core term kept the shifted potential).  Zero for a non-collinear spinor result, which keeps no channel densities.
+    """
+
+    if core_force_xc_setting() == "shifted":
+        return 0.0
+    # the host system of an accelerated one: its evaluate_xc takes the full-grid density of the result and the
+    # zero_average keyword (the device evaluator of the loop takes the loop's layout)
+    reference = getattr(system, "reference", None)
+    owner = reference if hasattr(reference, "evaluate_xc") else (system if hasattr(system, "evaluate_xc") else None)
+    settings = getattr(system, "input", None)
+    scf = getattr(settings, "scf", None)
+    if owner is None or scf is None or not getattr(scf, "zero_average_xc_potential", False):
+        return 0.0
+    if int(getattr(getattr(settings, "grid", None), "periodicity", 3) or 3) != 3:
+        return 0.0
+    if getattr(scf, "is_meta_gga", False):
+        return 0.0
+    potentials = getattr(system, "pseudopotentials", None) or getattr(owner, "pseudopotentials", {})
+    # the readers give a table without a core charge an array of zeros, not None: test the values, so a cell without
+    # a core charge pays no second evaluation of the functional (the term it would feed is zero anyway)
+    if not any(_has_core_charge(potential) for potential in potentials.values()):
+        return 0.0
+    channels = getattr(result, "spin", None)
+    if channels is not None or hasattr(result, "density_up"):
+        up, down = (
+            (channels[0].density, channels[1].density)
+            if channels is not None
+            else (result.density_up, result.density_down)
+        )
+        xc = owner.evaluate_xc_spin_polarized(_host_array(up), _host_array(down), zero_average=False)
+        return 0.5 * (float(np.mean(_host_array(xc.potential_up))) + float(np.mean(_host_array(xc.potential_down))))
+    if getattr(scf, "spin_polarized", False):
+        # collinear spin with spin-orbit coupling: the spinor result keeps the output densities of both channels in
+        # the fields of parsec.dat (kind 2, spin-orbit), the densities its potential was made of
+        fields = getattr(result, "parsec_dat_fields", None) or {}
+        densities = fields.get("densities")
+        if hasattr(result, "spinors") and fields.get("kind") == 2 and densities is not None:
+            xc = owner.evaluate_xc_spin_polarized(_host_array(densities[0]), _host_array(densities[1]), zero_average=False)
+            return 0.5 * (float(np.mean(_host_array(xc.potential_up))) + float(np.mean(_host_array(xc.potential_down))))
+        # a spin result that keeps the total density alone (a non-collinear magnetization): the channel averages
+        # cannot be formed again, the potential stays as the loop left it
+        return 0.0
+    xc = owner.evaluate_xc(_host_array(result.density), zero_average=False)
+    return float(np.mean(_host_array(xc.potential)))
+
+
+def core_force_xc(system, result, xc_potential):
+    """``xc_potential`` with the average of :func:`core_force_xc_average` added (the potential of the core term)."""
+
+    shift = core_force_xc_average(system, result)
+    return xc_potential if shift == 0.0 else xc_potential + shift
+
+
 def periodic_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``(density, V_out - V_in, V_xc)`` of a periodic result for the local terms.
 
@@ -1209,7 +1568,8 @@ def periodic_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, np.nd
     last input potential, where kept, is ``scf_input_potential``.  A
     collinear spin-polarized k-point result gives the total density and the
     averages over its two channels (``forpbc.f90``/``forcloc.f90``), from the
-    potentials ``keep_wavefunctions`` kept.
+    potentials ``keep_wavefunctions`` kept.  The potential of the core term is that of ``PARSEC_CORE_FORCE_XC``
+    (:func:`core_force_xc`).
     """
 
     if _is_spin_kpoint_result(result):
@@ -1232,7 +1592,7 @@ def periodic_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, np.nd
             + (np.asarray(outputs[1]) - np.asarray(inputs[1]))
         )
         xc = 0.5 * (np.asarray(xc_channels[0]) + np.asarray(xc_channels[1]))
-        return density, residual, meta_gga_core_potential(result, xc)
+        return density, residual, meta_gga_core_potential(result, core_force_xc(system, result, xc))
 
     density = np.asarray(result.density, dtype=np.float64)
     output_potential = np.asarray(result.output_effective_potential, dtype=np.float64)
@@ -1245,7 +1605,87 @@ def periodic_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, np.nd
         )
     else:
         residual = output_potential - np.asarray(result.input_effective_potential)
-    return density, residual, meta_gga_core_potential(result, np.asarray(result.xc_potential, dtype=np.float64))
+    xc = core_force_xc(system, result, np.asarray(result.xc_potential, dtype=np.float64))
+    return density, residual, meta_gga_core_potential(result, xc)
+
+
+def kpoint_force_operators(system, k_point, slopes: str | None = None):
+    """``(projectors, gradients)`` of the nonlocal force of these routines at ``k_point``: the Bloch projectors of
+    :func:`parsec_python.V_ion.build_nonlocal_projectors` and their gradients (:func:`build_periodic_projector_gradients`
+    with the radial slopes ``slopes``, :func:`radial_slope_setting` where ``None``) of the atoms of ``system``."""
+
+    specifications = system.input.pseudopotentials
+    lattice = np.asarray(system.input.periodic_cell.lattice_vectors, dtype=np.float64)
+    atoms = system.atoms
+    return (
+        build_nonlocal_projectors(system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point=k_point),
+        build_periodic_projector_gradients(
+            system.grid,
+            atoms,
+            system.pseudopotentials,
+            specifications,
+            lattice,
+            k_point,
+            radial_slopes=radial_slope_setting() if slopes is None else slopes,
+        ),
+    )
+
+
+class KPointNonlocalForceTerms:
+    """The nonlocal force of these routines (:func:`compute_periodic_forces`) as the ``extras`` of a k-point job whose
+    solver keeps no orbitals: the ranks of the MPI k-point pools (``KPointJob.extras_by_columns``) each sum the force of
+    their columns of a task in the last SCF step, and the solver sums the parts over the ranks.
+
+    ``k_points`` and ``weights`` are those of the loop (the weights its result keeps as ``k_weights``), task ``t`` is
+    k-point ``t % len(k_points)`` (the channels of a collinear spin loop follow one another), ``degeneracy`` 2 for the
+    orbitals of an unpolarized loop and 1 for those of one spin channel.  :meth:`set_occupations` takes the occupations
+    of every task of that last step before the solver's force pass.  A task's columns are copied to the host and its
+    force is :func:`periodic_nonlocal_forces` of the operators of :func:`kpoint_force_operators`, as for the orbitals
+    of one process (the sum over the ranks is that of one process to round-off).
+    """
+
+    def __init__(self, system, k_points, weights, *, degeneracy: float) -> None:
+        self.system = system
+        self.k_points = np.asarray(k_points, dtype=np.float64)
+        self.weights = np.asarray(weights, dtype=np.float64)
+        self.degeneracy = float(degeneracy)
+        self.slopes = radial_slope_setting()
+        self.final_occupations: dict[int, np.ndarray] = {}
+        self._operators: dict[int, tuple] = {}
+
+    def set_occupations(self, occupations_by_task) -> None:
+        self.final_occupations.update(
+            (task, np.asarray(values, dtype=np.float64)) for task, values in enumerate(occupations_by_task)
+        )
+
+    def clear(self) -> None:
+        """Drop the operators of the last k-point (after the force pass)."""
+        self._operators.clear()
+
+    def __call__(self, task, vectors, xp=np, columns=None) -> np.ndarray:
+        k_index = int(task) % int(self.k_points.shape[0])
+        occupations = self.final_occupations[int(task)]
+        if columns is not None:
+            occupations = occupations[np.asarray(columns, dtype=np.int64)]
+        operators = self._operators.get(k_index)
+        if operators is None:
+            # one k-point at a time, as compute_periodic_forces
+            self._operators.clear()
+            operators = self._operators[k_index] = kpoint_force_operators(
+                self.system, self.k_points[k_index], self.slopes
+            )
+        operator, gradients = operators
+        get = getattr(vectors, "get", None)
+        host = np.asarray(get() if get is not None else vectors)
+        return periodic_nonlocal_forces(
+            operator,
+            gradients,
+            host,
+            occupations,
+            len(self.system.atoms),
+            weight=float(self.weights[k_index]),
+            degeneracy=self.degeneracy,
+        )
 
 
 def compute_periodic_forces(
@@ -1300,7 +1740,16 @@ def compute_periodic_forces(
     slopes = radial_slope_setting()
     k_points = getattr(result, "k_points", None)
     separable = np.zeros((len(atoms), 3))
-    if k_points is not None:
+    if k_points is not None and getattr(result, "k_wavefunctions", None) is None and (
+        getattr(result, "nonlocal_forces", None) is not None
+    ):
+        # A loop on the MPI k-point pools, which gather no orbitals: the ranks summed the nonlocal force of their
+        # columns in its last step (KPointNonlocalForceTerms), the same blocks as below
+        separable = np.array(result.nonlocal_forces, dtype=np.float64)
+        completion = reduced_kpoint_operations(system, result)
+        if completion is not None:
+            separable = symmetrize_forces(separable, completion)
+    elif k_points is not None:
         # The blocks come k-point by k-point (both spin channels of one
         # k-point together): one set of Bloch projectors at a time.
         cache: dict[bytes, tuple] = {}
@@ -1308,25 +1757,7 @@ def compute_periodic_forces(
             key = np.asarray(k_point, dtype=np.float64).tobytes()
             if key not in cache:
                 cache.clear()
-                cache[key] = (
-                    build_nonlocal_projectors(
-                        system.grid,
-                        atoms,
-                        system.pseudopotentials,
-                        specifications,
-                        lattice,
-                        k_point=k_point,
-                    ),
-                    build_periodic_projector_gradients(
-                        system.grid,
-                        atoms,
-                        system.pseudopotentials,
-                        specifications,
-                        lattice,
-                        k_point,
-                        radial_slopes=slopes,
-                    ),
-                )
+                cache[key] = kpoint_force_operators(system, k_point, slopes)
             operator, gradients = cache[key]
             separable += periodic_nonlocal_forces(
                 operator,
@@ -1379,11 +1810,18 @@ def compute_periodic_forces(
 __all__ = [
     "RADIAL_SLOPES",
     "SLOPES_ENV",
+    "SPLINE_CENTER_ENV",
+    "KPointNonlocalForceTerms",
     "PeriodicAtomSymmetryOperation",
     "build_periodic_projector_gradients",
     "compute_periodic_forces",
+    "kpoint_force_operators",
     "interpolant_slope",
     "local_potential_slope",
+    "CORE_FORCE_XC_ENV",
+    "core_force_xc",
+    "core_force_xc_average",
+    "core_force_xc_setting",
     "periodic_force_fields",
     "periodic_local_forces",
     "periodic_nonlocal_forces",
@@ -1392,4 +1830,7 @@ __all__ = [
     "radial_slope_setting",
     "reduced_kpoint_operations",
     "space_group_symmetry_operations",
+    "spline_center_radius",
+    "spline_force_center_setting",
+    "without_spline_center",
 ]

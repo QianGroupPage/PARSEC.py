@@ -29,8 +29,9 @@ from ..models import AcceleratedSinglePointResult
 # report do. So is the recurrence kernel of the filter that the stencils were
 # built with (PARSEC_CUPY_STENCIL_KERNEL), which an unset variable does not
 # show, and what the Ritz steps of the sectors handed over
-# (PARSEC_CUPY_RITZ_HANDOVER). Everything remains in backend_info; this
-# allowlist controls text presentation only.
+# (PARSEC_CUPY_RITZ_HANDOVER), and the GPUs of the sectors of one process
+# with several (PARSEC_CUPY_SECTOR_PLACEMENT). Everything remains in
+# backend_info; this allowlist controls text presentation only.
 _SUMMARY_DETAIL_KEYS = frozenset({
     "symmetry_cache_directory",
     "finite_difference_builder",
@@ -42,6 +43,7 @@ _SUMMARY_DETAIL_KEYS = frozenset({
     "gpu_stencil_kernel",
     "orbital_sector_stencil_kernel",
     "orbital_sector_ritz_handover",
+    "orbital_sector_placement",
     "orbital_symmetry",
     "hartree_symmetry",
 })
@@ -177,7 +179,7 @@ class RadiusEstimatesThread:
         self._arguments = (float(settings.radius), float(system.electron_count))
         self._options = dict(
             spacing=settings.spacing,
-            shift=settings.shift[0],
+            shift=tuple(settings.shift),
             stencil_half_width=settings.stencil_half_width,
             budget=float(
                 getattr(translation, "domain_energy_tolerance", DOMAIN_ENERGY_TOLERANCE)
@@ -357,9 +359,11 @@ class AcceleratedTextReporter:
                 f"{details['ionic_setup_seconds']}, wait at its join [sec] = "
                 f"{details['ionic_setup_wait_seconds']}.\n",
             )
-        # Weighted sectors of a larger subgroup (Symmetry/orbital_groups.py): the symmetry block of the
-        # reference above lists PARSEC's Abelian subgroup, the orbitals use the group this line names.
-        weighted = str(details.get("symmetry_detection", "")).startswith("exact point group")
+        # Weighted sectors of a larger subgroup (Symmetry/orbital_groups.py), of a cluster or of a cell (whose group
+        # may hold translations: "exact group of"): the symmetry block of the reference above lists PARSEC's Abelian
+        # subgroup, the orbitals use the group this line names.
+        detection = str(details.get("symmetry_detection", ""))
+        weighted = detection.startswith(("exact point group", "exact group of"))
         if weighted:
             lines.insert(
                 0,
@@ -373,7 +377,16 @@ class AcceleratedTextReporter:
                 # (driver._cluster_full_grid_notes): at every output level.
                 lines.append(f" NOTE: {value}")
                 continue
-            if detailed or key in _SUMMARY_DETAIL_KEYS or (weighted and key == "symmetry_detection"):
+            if key == "spin_flip_symmetry":
+                # PARSEC_SPIN_FLIP_SYMMETRY=auto (driver._spin_flip_route): whether the down channel is taken as the
+                # image of the up channel, a constraint of the state, at every output level.
+                lines.append(f" NOTE: PARSEC_SPIN_FLIP_SYMMETRY={value}")
+                continue
+            # symmetry_detection, the group the orbitals use (or why they use none), at every output level since
+            # 2026-11-19: before, Output_Level 1 named only the weighted sectors of a point group without
+            # translations, so the group of a cell with translations, an abelian group and a group lost or reduced
+            # (a defect off the origin, the palette ladder) went unseen.
+            if detailed or key in _SUMMARY_DETAIL_KEYS or key == "symmetry_detection":
                 lines.append(f" {key} = {value}")
         if not detailed:
             lines.append(" Detailed backend settings: set Output_Level: 2")
@@ -438,6 +451,40 @@ class AcceleratedTextReporter:
                     ),
                 ]
             )
+        if getattr(stats, "atomic_start_solves", 0):
+            # PARSEC_ATOMIC_START: the first solves that started from the pseudo-atomic orbitals
+            lines.append(
+                f" GPU initial-eigensolver atomic starts = {stats.atomic_start_solves:12d}"
+                f" (orbitals {stats.atomic_start_build_seconds:.6f} s, Ritz step {stats.atomic_start_seconds:.6f} s)"
+            )
+        if getattr(stats, "atomic_start_fallbacks", 0):
+            # PARSEC_ATOMIC_START: first solves whose start the check after its Ritz step refused (atomic_start_worse)
+            lines.append(
+                f" GPU initial-eigensolver atomic starts refused for the random start = {stats.atomic_start_fallbacks:12d}"
+            )
+        if getattr(stats, "atomic_start_partial", 0):
+            # PARSEC_ATOMIC_START: starts of fewer columns than their basis, leading its random columns
+            lines.append(
+                " GPU initial-eigensolver atomic starts of part of their basis (random columns beside) = "
+                f"{stats.atomic_start_partial:12d}"
+            )
+        if getattr(stats, "atomic_start_growth_random", 0):
+            # PARSEC_ATOMIC_START: growths of a first solve from the start that started from random vectors
+            lines.append(
+                " GPU initial-eigensolver grown sectors without their atomic start (random vectors) = "
+                f"{stats.atomic_start_growth_random:12d}"
+            )
+        if getattr(stats, "chebdav_completion_probes", 0) or getattr(stats, "chebdav_completion_injections", 0):
+            # PARSEC_CHEBDAV_COMPLETION: random blocks injected where degenerate groups locked, and first solves
+            # probed for members of degenerate levels
+            lines.append(
+                " GPU initial-eigensolver CHEBDAV completion probes = "
+                f"{stats.chebdav_completion_probes:12d} (levels added {stats.chebdav_completion_levels}), "
+                f"injected blocks = {getattr(stats, 'chebdav_completion_injections', 0)}"
+            )
+        if getattr(stats, "atomic_start_refusal", ""):
+            # PARSEC_ATOMIC_START=auto kept the random start (an open shell at the Fermi level)
+            lines.append(f" GPU initial-eigensolver atomic start not taken: {stats.atomic_start_refusal}")
         if (
             stats.initial_bound_seconds
             or stats.initial_filter_seconds

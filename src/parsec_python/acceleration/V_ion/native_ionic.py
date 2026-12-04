@@ -18,6 +18,7 @@ import scipy.sparse as sp
 from parsec_python.Grid import RealSpaceGrid
 from parsec_python.models import Atom, SpeciesPotential
 from parsec_python.Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
+from parsec_python.Pseudopotential.potre import separable_channels_of
 from parsec_python.V_ion import NonlocalProjectorOperator
 
 from ..backends import native as native_backend
@@ -186,11 +187,18 @@ class NativeIonicBuilders:
             potential = potentials[atom.symbol]
             specification = specifications[atom.symbol]
             if atom.symbol not in tables:
-                values = _values64(potential.channel_potentials[specification.local_angular_momentum])
+                values = _values64(potential.local_channel_potential(specification.local_angular_momentum))
+                # the kernel takes -2 Z/r from rs(ns-1) of the table it is given: a splined table is cut after the
+                # sample that follows the spline's cutoff (PARSEC_SPLINE_COULOMB_TAIL; the spline keeps every knot)
+                samples = (
+                    potential.local_spline_samples(specification.local_angular_momentum)
+                    if specification.use_spline
+                    else potential.radii.size
+                )
                 tables[atom.symbol] = (values, _spline_payload(
                     potential, values, grid, specification.use_spline
-                ))
-            values, spline = tables[atom.symbol]
+                ), samples)
+            values, spline, samples = tables[atom.symbol]
             if _direct_interpolation(specification):
                 if bounds is None:
                     bounds = _coordinate_bounds(grid.coordinates)
@@ -199,8 +207,8 @@ class NativeIonicBuilders:
             total += np.asarray(
                 evaluator.local_potential(
                     _values64(atom.position),
-                    _values64(potential.radii),
-                    values,
+                    _values64(potential.radii[:samples]),
+                    values[:samples],
                     float(potential.ionic_charge),
                     *spline,
                 ),
@@ -271,6 +279,18 @@ class NativeIonicBuilders:
         column = 0
         square_root_volume = float(np.sqrt(grid.volume_element))
         tables = {}
+        # The native kernel divides the harmonics by min(rs(2), 1e-6 bohr) near the atom; under
+        # PARSEC_PROJECTOR_CENTER=auto or tip the few points within the first radial sample are evaluated again here with
+        # the reference's rule (nonloc.F90's rnorm = rs(2)).
+        from parsec_python.V_ion.ionic_potential import (
+            projector_center_radius,
+            projector_center_setting,
+            real_spherical_harmonics,
+        )
+
+        recentre = projector_center_setting() != "off"
+        splines = {}
+        separable = {}  # the separable channels of each species (separable_channels)
 
         for atom_index, atom in enumerate(atoms):
             potential = potentials[atom.symbol]
@@ -283,12 +303,13 @@ class NativeIonicBuilders:
                 evaluator = native_backend._load_native().RadialGridEvaluator(
                     _values64(grid.coordinates[box_rows])
                 )
-            for angular_momentum in sorted(potential.radial_wavefunctions):
-                if angular_momentum == local_l:
-                    continue
-                key = (atom.symbol, angular_momentum)
+            if atom.symbol not in separable:
+                separable[atom.symbol] = separable_channels_of(potential, local_l)
+            for separable_channel in separable[atom.symbol]:
+                angular_momentum = separable_channel.angular_momentum
+                key = (atom.symbol, separable_channel.key)
                 if key not in tables:
-                    radial, denominator_sign = potential.radial_projector(angular_momentum, local_l)
+                    radial, denominator_sign = separable_channel.table, separable_channel.sign
                     radial = _values64(radial)
                     tables[key] = (radial, denominator_sign, _spline_payload(
                         potential, radial, grid, specification.use_spline
@@ -307,6 +328,26 @@ class NativeIonicBuilders:
                 if box_rows is not None:
                     support_rows = box_rows[support_rows]
                 channel_values = np.asarray(payload["values"], dtype=np.float64)
+                if recentre and support_rows.size:
+                    centre = projector_center_radius(potential, "auto")
+                    relative = np.asarray(grid.coordinates[support_rows], dtype=np.float64) - np.asarray(
+                        atom.position, dtype=np.float64
+                    )
+                    distance = np.linalg.norm(relative, axis=1)
+                    near = np.flatnonzero((distance > 0.0) & (distance < centre))
+                    if near.size:
+                        if spline[0].size:
+                            if key not in splines:
+                                splines[key] = ParsecRadialSpline.from_positive_grid(
+                                    potential.radii, radial, grid.settings.stencil_half_width
+                                )
+                            value = float(splines[key](np.array([float(potential.radii[0])]))[0])
+                        else:
+                            value = float(radial[0])
+                        channel_values = channel_values.copy()
+                        channel_values[near] = (square_root_volume * value) * real_spherical_harmonics(
+                            int(angular_momentum), relative[near], center_radius=centre
+                        )
                 for harmonic_index in range(channel_values.shape[1]):
                     projector = channel_values[:, harmonic_index]
                     keep = np.abs(projector) > 1.0e-16
@@ -316,7 +357,7 @@ class NativeIonicBuilders:
                     values.append(projector[keep])
                     signs.append(denominator_sign)
                     labels.append(
-                        (atom_index, angular_momentum, harmonic_index)
+                        (atom_index, angular_momentum, separable_channel.label_offset + harmonic_index)
                     )
                     column += 1
 

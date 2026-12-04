@@ -89,6 +89,7 @@ from parsec_python.Eigensolvers.lapack_random import (
 )
 
 from ..backends.cupy import device_stage, require_cupy
+from ..backends.device_checks import all_finite
 from .chebyshev import FilterBlock
 from .distributed_filter import block_partitions, starting_sigmas
 from .distributed_state import (
@@ -100,8 +101,9 @@ from .distributed_state import (
     ColumnLayout,
     interleaved_ranges,
 )
-from .filter_graph import BlockFilterGraphs
+from .filter_graph import operator_filter
 from .lapack_random import LapackRandom
+from .sector_growth import new_column_scale
 from .rayleigh_ritz import (
     GeneralizedRitzStabilityError,
     _condition_policy,
@@ -291,7 +293,7 @@ def _device_shifted_cholesky(overlap, rows: int, *, shifted: bool):
         matrix[cp.diag_indices(states)] += shift * norm
     with cupyx.errstate(linalg="raise"):
         factor = cp.linalg.cholesky(matrix)
-    if not bool(cp.isfinite(factor).all().item()):
+    if not all_finite(factor):
         raise np.linalg.LinAlgError("the Cholesky factor of the overlap is not finite")
     return factor
 
@@ -707,7 +709,9 @@ class MPIShardGroup:
         cp, _ = require_cupy()
         layout = _as_layout(layout)
         rows = int(rows)
-        on_device = os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}
+        from .lapack_random import device_random_requested
+
+        on_device = device_random_requested()
         start = generator.seed
         with cp.cuda.Device(self.device):
             block = self.allocate_columns(rows, layout)
@@ -721,6 +725,94 @@ class MPIShardGroup:
             cp.cuda.get_current_stream().synchronize()
         generator.seed = _skip(start, rows * layout.columns)
         return SharedBasis(self, block, layout)
+
+    @_ends_the_job_on_failure
+    def fill_leading(self, basis: SharedBasis, saved) -> None:
+        """Write saved columns into the leading columns of ``basis`` and scale those of this rank behind them.
+
+        For the first solve of a sector that grows (:mod:`sector_growth`).
+        Columns that another rank saved come by ``Alltoallv``, through host
+        buffers, in rounds of at most :func:`exchange_bytes` per rank.
+        """
+
+        self._fill_block(basis.local, basis.layout, saved)
+
+    def _fill_block(self, block, layout, saved) -> None:
+        """The columns of this (virtual) rank in ``block``: see :meth:`fill_leading`."""
+
+        cp, _ = require_cupy()
+        rows = int(block.shape[0])
+        kept = int(saved.kept)
+        spans = list(layout.spans(self.rank))
+
+        def write(columns, values):
+            # ``values`` holds the columns ``columns`` (ascending, of this rank in the new layout), side by side.
+            done = 0
+            while done < len(columns):
+                offset = layout.offset(self.rank, columns[done])
+                stop = done + 1
+                while (stop < len(columns) and columns[stop] == columns[stop - 1] + 1
+                       and layout.offset(self.rank, columns[stop]) == offset + stop - done):
+                    stop += 1
+                block[:, offset : offset + stop - done].set(np.asfortranarray(values[:, done : stop]))
+                done = stop
+
+        with cp.cuda.Device(int(block.device.id)):
+            if saved.layout is None:
+                for start, offset, count in spans:
+                    held = max(0, min(start + count, kept) - start)
+                    if held:
+                        block[:, offset : offset + held].set(
+                            np.asfortranarray(saved.arrays[None][:, start : start + held]))
+            else:
+                self._exchange_saved(rows, layout, saved, write)
+            scale = new_column_scale(rows)
+            for start, offset, count in spans:
+                held = max(0, min(start + count, kept) - start)
+                if count > held:
+                    block[:, offset + held : offset + count] *= scale
+            cp.cuda.get_current_stream().synchronize()
+
+    def _exchange_saved(self, rows, layout, saved, write) -> None:
+        """Bring the saved columns that this rank holds in ``layout`` from the ranks that saved them."""
+
+        kept = int(saved.kept)
+        old = saved.layout
+        array = saved.arrays[self.rank]
+        width = max(1, exchange_bytes() // (8 * max(rows, 1)))
+
+        def columns_of(part, first, last):
+            return [column for start, stop in part for column in range(max(start, first), min(stop, last))]
+
+        for first in range(0, kept, width):
+            last = min(kept, first + width)
+            mine_old = columns_of(old.parts[self.rank], first, last)
+            mine_new = columns_of(layout.parts[self.rank], first, last)
+            sends = [sorted(set(mine_old) & set(columns_of(layout.parts[rank], first, last)))
+                     for rank in range(self.size)]
+            receives = [sorted(set(mine_new) & set(columns_of(old.parts[rank], first, last)))
+                        for rank in range(self.size)]
+            send_counts = np.asarray([rows * len(item) for item in sends], dtype=np.int64)
+            receive_counts = np.asarray([rows * len(item) for item in receives], dtype=np.int64)
+            send = np.empty(int(send_counts.sum()), dtype=np.float64)
+            position = 0
+            for item in sends:
+                for column in item:
+                    send[position : position + rows] = array[:, old.offset(self.rank, column)]
+                    position += rows
+            receive = np.empty(int(receive_counts.sum()), dtype=np.float64)
+            send_spec, receive_spec = self._specs(send, send_counts, receive, receive_counts)
+            self.comm.Alltoallv(send_spec, receive_spec)
+            if not mine_new:
+                continue
+            into = np.empty((rows, len(mine_new)), dtype=np.float64, order="F")
+            place = {column: index for index, column in enumerate(mine_new)}
+            position = 0
+            for item in receives:
+                for column in item:
+                    into[:, place[column]] = receive[position : position + rows]
+                    position += rows
+            write(mine_new, into)
 
     @_ends_the_job_on_failure
     def filter(self, basis: SharedBasis, blocks, lower, upper, reference, reset) -> SharedBasis:
@@ -752,13 +844,16 @@ class MPIShardGroup:
         if local:
             operator = self._operator()
             with cp.cuda.Device(self.device):
-                workspace = getattr(operator, "_filter_graph_workspace", None)
-                if workspace is None:
-                    workspace = BlockFilterGraphs(operator)
-                    operator._filter_graph_workspace = workspace
-                result = workspace.apply(
+                # With graphs where they can record the operator, without them otherwise (an operator without the
+                # stencil-major kernels, PARSEC_CUPY_STENCIL_MAJOR=0: filter_graph.PlainBlockFilter).
+                result = operator_filter(operator).apply(
                     block, tuple(local), lower, upper, reference, reset, initial_sigma=starts, out=block
                 )
+                # A unit of irreducible representations: this rank's columns projected onto them
+                # (irrep_projection.project_filtered).
+                projection = getattr(operator, "irrep_projection", None)
+                if projection is not None:
+                    result = projection.apply(result)
                 cp.cuda.get_current_stream().synchronize()
         self.seconds["filter"] += perf_counter() - started
         return SharedBasis(self, result, layout)
@@ -1238,6 +1333,13 @@ class MPIShardGroup:
             else:
                 columns = self.to_columns(row_basis, layout, rows, target=columns)
             del row_basis
+            # A unit of irreducible representations (PARSEC_ORBITAL_IRREPS): the QR combines the filtered columns
+            # and draws none, but divides by what remains of nearly dependent ones; this rank's columns go back
+            # into the range of its projector before the generalized Ritz step (irrep_projection).
+            projection = getattr(operator, "irrep_projection", None)
+            if projection is not None:
+                projection.apply(columns, filtered=False)
+                projection.record(repair=True)
         return self.ritz(operator, SharedBasis(self, columns, layout), stages=False)
 
     # ----- collectives ----------------------------------------------------

@@ -285,7 +285,10 @@ The reader retains radial channels, wavefunctions, occupations, cutoffs,
 valence density, and optional core density. It validates radial monotonicity and
 declared channel count. `ParsecRadialSpline` is a direct NumPy translation of
 PARSEC's clamped `spline.f90` recurrence, including the artificial
-negative-radius padding tied to `Expansion_Order/2`.
+negative-radius padding tied to `Expansion_Order/2`. The recurrence runs on
+Python floats, operation for operation, and `from_positive_grid` returns the
+spline it built before for the same table, width and inner value (copies of
+its arrays), so the routines that ask for it per batch of points build it once.
 
 ### Hartree only
 
@@ -460,6 +463,62 @@ at the Gamma point and of the little groups of k-points
 
 The Python `shift` is independent of symmetry. This avoids copying PARSEC's
 `Ignore_Symmetry -> zero shift` coupling.
+
+### Accuracy defaults that differ from PARSEC 1.5
+
+These defaults differ from PARSEC 1.5 for the sake of forces that follow the
+slope of the energy and of energies closer to the limit of their tables
+(`FORCES_AND_RELAXATION.md`, Forces; the switch table of
+`acceleration/README.md`):
+
+- A species without `Cubic_Spline` in the input takes PARSEC's cubic spline of
+  its local potential, core density and projectors, as with
+  `Cubic_Spline: .true.` (`PARSEC_CUBIC_SPLINE_DEFAULT=on`); PARSEC 1.5 reads
+  the label with the default `.false.` (linear tables). A value in the input
+  wins, and a cluster with `Old_Interpolation_Format: .true.` keeps the linear
+  tables.
+- The projectors of a `MARTINS_NEW` table are zero beyond its largest channel
+  cutoff (`PARSEC_PROJECTOR_TAIL=auto`), as in the UPF file the table was
+  converted from; PARSEC 1.5 keeps the tabulated difference up to `rcore`.
+
+- The Kleinman-Bylander denominators take the trapezoid rule in the index of
+  the logarithmic mesh with its exact Jacobian (`PARSEC_KB_QUADRATURE=auto`,
+  since 2026-11-23; a table off that mesh keeps PARSEC 1.5's weights
+  `0.5*(r(i+1) - r(i-1))`, which make every denominator too large by
+  `b^2/6`).
+- The Perdew-Zunger correlation of `Correlation_Type: ca` is continuous at
+  `r_s = 1` (`PARSEC_CA_CONTINUITY=on`, since 2026-11-23; PARSEC 1.5's
+  four-digit coefficients step there).
+- A slab whose forces are computed takes the Hartree potential that makes its
+  energy stationary (`PARSEC_HARTREE_VARIATIONAL=slab`, since 2026-11-23).
+- An FHI table is continued below its first radial sample (`0.00625/Z` bohr)
+  down to 1e-5 bohr with its even continuation, its first samples refitted
+  (`PARSEC_FHI_ORIGIN=auto`, since 2026-11-23); PARSEC 1.5 pads that
+  interval as for a POTRE table.
+- The Fermi level of a gapped system is the root of the electron count
+  (`PARSEC_FERMI_GAP_ROOT=on`, since 2026-11-23): the printed level and the
+  occupations of the empty levels, not the energy; PARSEC 1.5 reports the
+  level where its bisection stops, anywhere in the gap where the thermal
+  tails are below its tolerance.
+- The local potential and the Kleinman-Bylander projectors are
+  Fourier-filtered to the grid before they are sampled
+  (`PARSEC_LOCAL_FILTER=all`, since 2026-11-23), so that the energy hardly
+  depends on where an atom sits between the grid points (the egg-box effect:
+  2.3e-3 Ry for O2 at h 0.16 bohr with the tables as the files give them,
+  3e-5 Ry filtered); PARSEC 1.5 samples the tables as the files give them
+  (its filter `fourier_f.f90` acts on the projectors of a periodic species
+  with `Alpha_Filter` only).
+- The LDA+U projectors are the cubic spline of `R_d` tapered to zero about
+  the radius `r_c` of the 0.95 rule (`PARSEC_LDAU_SMOOTH_PROJECTORS=on`, since
+  2026-11-23), so that the LDA+U energy is a smooth function of the positions
+  and the forces follow its slope; PARSEC 1.5 interpolates `R_d` linearly and
+  cuts it at `r_c`, where it is not zero (`upot.F90`).
+
+`PARSEC_CUBIC_SPLINE_DEFAULT=off PARSEC_PROJECTOR_TAIL=off` (or `Cubic_Spline:
+.false.` for every species, where no table has such a tail) reproduce PARSEC
+1.5's interpolation; `PARSEC_FORTRAN_NUMERICS=on` gives every one of these
+rules PARSEC 1.5's value at once, with PARSEC's Hartree boundary values and its
+force rules next to an atom (a switch set in the environment wins).
 
 ### Eigensolver initialization
 

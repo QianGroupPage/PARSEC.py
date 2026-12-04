@@ -55,19 +55,40 @@ mesh (``t`` has a partner).  A tile of ``t`` solves its pairs with the
 sources of ``r > t`` and the triangle ``m >= n`` of ``r = t`` and adds both
 sides; the pairs with ``r < t`` come from the tiles of ``r``.  A third kernel
 adds the partner sides to a ``W`` of the occupied states kept on the device,
-delivered to the owners at the end.
+delivered to the owners at the end.  On a wedge (``PARSEC_HYBRID_IMAGE_PAIRS``,
+on by default) an image source ``i = (r, g)`` (``P_g u_r``) and a target ``t``
+whose mirror source ``j = (t, g^-1)`` is in the list
+(``MeshStars.mirrors``) pair up the same way: the partner of ``(n t | m i)``
+is ``(m r | n j)``, whose potential is ``P_(g^-1) conj(w)`` (``P_(g^-1) w``
+for a conjugated image) where the pair potentials keep the operation (tested
+once per pair of wave vectors, :meth:`DevicePeriodicPairSolvers.image_pair_relation`);
+a fourth kernel adds the partner sides to ``W`` of ``r`` at the turned
+points (the image's own gather); the first of the two blocks in
+``(target, source)`` order solves them (``_image_pair_roles``).  With the
+little groups of the targets (``PARSEC_HYBRID_LITTLE_GROUPS``,
+:mod:`parsec_python.V_xc.bloch_little_groups`) a tile solves one source of
+every orbit of its target's group with the orbit's weight into a second block
+of rows (the part the group averages), the other sources not at all; a mirror
+pairs up only where both of its blocks are kept, its partner side with the
+weight and into the part of its own block; at the end ``W += (1/|H|) sum_h
+P_h Y D(h)^H`` on the owner's device (``_symmetrize_device``).
 
 The Gamma point of a cell (real orbitals) takes the device loop of
 isolated systems (:func:`parsec_python.acceleration.Hamiltonian.exchange_device.apply_device_exchange`)
 with :class:`DevicePeriodicPairSolvers` in place of the Kronecker solver:
-real-to-complex FFTs of the real pair densities times ``K(G)``.
+real-to-complex FFTs of the real pair densities times ``K(G)``; the sector
+orbitals of a cell whose sectors carry half-cell translations take the
+classes of those translations, complex FFTs of the reduced box times the
+kernel on the sublattice of each class
+(:meth:`DevicePeriodicPairSolvers.solve_translation_classes`,
+:mod:`.exchange_translations`).
 
 Nothing here prints or opens files.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
@@ -76,7 +97,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from parsec_python.V_xc.exact_exchange import OCCUPATION_THRESHOLD
+from parsec_python.V_xc.exact_exchange import exchange_occupation_threshold
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +439,53 @@ def _kernels(cp):
     return found
 
 
+# The partner sides of the pairs of an image source turned onto the mirror (PARSEC_HYBRID_IMAGE_PAIRS): the kernel
+# bloch_pair_partner with the row of point p written at turn[p] (the image's own gather, P_(g^-1) of the term).  A
+# module of its own, so that the module above is compiled as before.
+_TURNED_KERNEL_SOURCE = r"""
+#include <cupy/complex.cuh>
+
+extern "C" __global__ void bloch_pair_partner_turned(
+    const complex<double>* __restrict__ box,       // (nt * ns, box_size) potentials
+    const complex<double>* __restrict__ targets,   // (nt, n) rows
+    const double* __restrict__ coefficients,       // (nt) f_t / N
+    const int conjugate,
+    const long long* __restrict__ box_index,
+    const long long* __restrict__ turn,            // (n) the point each term goes to (a permutation)
+    complex<double>* __restrict__ partner,         // (ns, n) rows
+    const long long n,
+    const long long box_size,
+    const int nt,
+    const int ns,
+    const int skip)
+{
+    const long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    const int j = blockIdx.y;
+    if (j == skip) return;
+    const long long q = box_index ? box_index[p] : p;
+    complex<double> sum(0.0, 0.0);
+    for (int i = 0; i < nt; ++i) {
+        const complex<double> t = targets[(long long)i * n + p];
+        const complex<double> w = box[((long long)i * ns + j) * box_size + q];
+        sum += coefficients[i] * (conjugate ? conj(t) * w : t * conj(w));
+    }
+    partner[(long long)j * n + turn[p]] -= sum;
+}
+"""
+_TURNED_KERNELS: dict[int, Any] = {}
+
+
+def _turned_kernel(cp):
+    device = int(cp.cuda.Device().id)
+    with _KERNELS_LOCK:
+        found = _TURNED_KERNELS.get(device)
+        if found is None:
+            module = cp.RawModule(code=_TURNED_KERNEL_SOURCE, options=("--fmad=false",))
+            found = _TURNED_KERNELS[device] = module.get_function("bloch_pair_partner_turned")
+    return found
+
+
 def _shutdown(executors: dict) -> None:
     for executor in executors.values():
         executor.shutdown(wait=False)
@@ -458,11 +526,18 @@ class DevicePeriodicPairSolvers:
         self._buffers: dict = {}
         self._lock = Lock()
         self._label = description
-        self._paths: set[str] = set()
+        # Builds by path since the last take_paths (record_path).
+        self._paths: Counter = Counter()
         # One thread per device, kept for the run: cuFFT plans are cached per thread, so the builds after the
         # first make none (a pool made per build made them again in every build).
         self._executors: dict[int, ThreadPoolExecutor] = {}
         self._chunks: dict[int, int] = {}
+        # The kernels of the translation classes per device (solve_translation_classes) and the reduced box of the
+        # latest build in such classes (describe).
+        self._class_kernels: dict = {}
+        self._translation_label = ""
+        # the tested relations of the mirror pairs of a wedge's image sources (image_pair_relation), for the run
+        self._image_relations: dict = {}
         import weakref
 
         weakref.finalize(self, _shutdown, self._executors)
@@ -504,16 +579,78 @@ class DevicePeriodicPairSolvers:
 
     @property
     def description(self) -> str:
+        """:meth:`describe` of the builds since the last :meth:`take_paths`."""
+
+        return self.describe()
+
+    def describe(self, paths=None) -> str:
+        """The solver, and the builds of ``paths`` (counts by path, :meth:`record_path`; default: those since the
+        last :meth:`take_paths`) of sector orbitals: those that took the tiles of the symmetry sectors because the
+        pooled full-grid block did not fit the device (``PARSEC_CUPY_EXCHANGE_POOL=auto``), those in the classes of
+        their half-cell translations (``PARSEC_CUPY_EXCHANGE_TRANSLATIONS=auto``) and those whose coset blocks did not
+        fit the device: how many of the builds of sector orbitals.  Without builds of the translation classes or
+        coset blocks that did not fit, the text of before."""
+
+        paths = self._paths if paths is None else paths
         shape = "x".join(str(value) for value in self.box.fft_shape)
         text = f"FP64 cuFFT pair solver of the periodic exchange kernel on the {shape} FFT box"
         if self.box.fft_shape != self.box.box_shape:
             text += " (the pair densities zero-padded along the open axis)"
         if self._label:
             text += f"; {self._label}"
-        return text + f"; devices take tiles of {self.batch_size}-column orbital blocks"
+        text += f"; devices take tiles of {self.batch_size}-column orbital blocks"
+        fallback = int(paths.get("pool-fallback", 0))
+        translations = int(paths.get("translations", 0))
+        unfit = int(paths.get("translations-unfit", 0))
+        # ("tiles": the sector tiles the MPI runner keeps for a channel of few sectors, SCF/hybrid_mpi.py)
+        builds = fallback + translations + int(paths.get("pool", 0)) + int(paths.get("tiles", 0))
+        if fallback > 0:
+            # PARSEC_CUPY_EXCHANGE_POOL=auto: builds of sector orbitals whose full-grid block did not fit its device
+            text += (
+                f" (of the symmetry sectors in {fallback} of {builds} builds, where the full-grid block of the "
+                "orbitals did not fit the device)"
+            )
+        if translations > 0:
+            # PARSEC_CUPY_EXCHANGE_TRANSLATIONS=auto: sector orbitals in the classes of their half-cell translations
+            with self._lock:
+                label = self._translation_label
+            text += (
+                f"; the pair densities of the symmetry-sector orbitals in the classes of their {label}"
+                + ("" if translations == builds else f" (in {translations} of {builds} builds)")
+            )
+        if unfit > 0:
+            # ... and the builds whose coset blocks did not fit: they took the pooled block or the tiles above
+            text += (
+                f"; the coset blocks of the half-cell translations of the sector orbitals did not fit the device in "
+                f"{unfit} of {builds} builds"
+            )
+        return text
+
+    def note_translations(self, label: str) -> None:
+        """The translations and reduced box of a build in translation classes, for :meth:`describe`."""
+
+        with self._lock:
+            self._translation_label = str(label)
 
     def record_path(self, path: str) -> None:
-        self._paths.add(str(path))
+        """Count a build that took ``path``: ``"translations"`` (the classes of the half-cell translations of sector
+        orbitals), ``"pool"`` (their pooled full-grid block) or ``"pool-fallback"`` (their sector tiles: the block did
+        not fit), ``"full"`` (the tiles of one block); ``"translations-unfit"`` beside ``"pool"``,
+        ``"pool-fallback"`` or ``"tiles"``: the coset blocks of the translation classes did not fit; ``"tiles"``:
+        the sector tiles the MPI runner keeps for a channel of fewer sectors than its floor of the full-grid block
+        (``SCF/hybrid_mpi.MPI_POOL_MIN_SECTORS``), a build with no text of its own."""
+
+        with self._lock:
+            self._paths[str(path)] += 1
+
+    def take_paths(self) -> Counter:
+        """The counts of :meth:`record_path` since the last call, forgotten here: the Fock loop names the builds of
+        each of its steps and of its run, not those of an earlier run with this cached solver
+        (:func:`parsec_python.SCF.hybrid.run_hybrid_scf`)."""
+
+        with self._lock:
+            paths, self._paths = self._paths, Counter()
+        return paths
 
     def parity_layout(self):
         """No reflection-parity classes: a periodic cell's orbitals are on the full grid."""
@@ -573,6 +710,61 @@ class DevicePeriodicPairSolvers:
         potentials = self.box.from_box(cp, values)
         return cp.asfortranarray(potentials.reshape(count, self.box.points).T)
 
+    # ----- the translation classes of sector orbitals (real orbitals) ---------
+
+    def _even_kernel(self, cp):
+        """``K(G)`` of ``q = 0`` on the whole FFT box (current device): the half spectrum of :meth:`solve` extended
+        evenly (``K(-G) = K(G)``), so that a class solve uses the values the real-to-complex path uses."""
+
+        half = self.cache.half(cp)
+        shape = self.box.fft_shape
+        last = shape[2] // 2 + 1
+        full = cp.empty(shape, dtype=cp.float64)
+        full[..., :last] = half
+        if last < shape[2]:
+            first = (-cp.arange(shape[0], dtype=cp.int64)) % shape[0]
+            second = (-cp.arange(shape[1], dtype=cp.int64)) % shape[1]
+            third = shape[2] - cp.arange(last, shape[2], dtype=cp.int64)
+            full[..., last:] = half[first[:, None, None], second[None, :, None], third[None, None, :]]
+        return full
+
+    def translation_kernel(self, cp, layout, parity: int):
+        """``K(2k + t)`` of the class ``parity`` on the reduced box of ``layout`` (current device, kept for the run):
+        the frequencies of the class, every other one along a halved axis
+        (:class:`.exchange_translations.TranslationLayout`)."""
+
+        device = int(cp.cuda.Device().id)
+        key = (device, tuple(layout.shape), int(layout.halved), int(parity))
+        with self._lock:
+            found = self._class_kernels.get(key)
+        if found is None:
+            if tuple(layout.shape) != self.box.fft_shape or not self.box.identity:
+                raise ValueError("translation classes need the FFT box of the grid itself (a bulk cell)")
+            full = self._even_kernel(cp)
+            found = cp.ascontiguousarray(full[layout.kernel_slices(parity)])
+            del full
+            with self._lock:
+                self._class_kernels[key] = found
+        return found
+
+    def solve_translation_classes(self, cp, boxes, classes, layout) -> None:
+        """Potentials of the twisted class densities ``boxes`` (``(classes, rows, |E|)`` complex, two real densities
+        a row; :func:`.exchange_translations.translation_densities`), in place: per class ``t`` the FFT of the
+        reduced box, times ``K(2k + t)``, and back (numpy's conventions on the reduced box)."""
+
+        import cupyx.scipy.fft as cufft
+
+        shape = tuple(int(value) for value in layout.reduced_shape)
+        axes = (1, 2, 3)
+        for index, parity in enumerate(classes):
+            view = boxes[index].reshape((-1,) + shape)
+            spectrum = cufft.fftn(view, axes=axes, overwrite_x=True)
+            spectrum *= self.translation_kernel(cp, layout, parity)[None]
+            values = cufft.ifftn(spectrum, axes=axes, overwrite_x=True)
+            if values.data.ptr != view.data.ptr:
+                view[...] = values
+            del spectrum, values
+
     # ----- the complex chunk of the k-point loop ------------------------------
 
     def device_chunk_pairs(self, cp) -> int:
@@ -603,7 +795,7 @@ class DevicePeriodicPairSolvers:
 
     def accumulate_bloch(self, cp, q, targets, sources, coefficients, applied, *, conjugate: bool,
                          inverse_volume: float, timing: list | None = None, partner=None,
-                         target_coefficients=None, skip_self: bool = False) -> int:
+                         target_coefficients=None, skip_self: bool = False, partner_turn=None) -> int:
         """``applied -= sum_j c_j u_s,j w(conj(u_s,j) u_t,i / dV; q)`` for every pair of rows.
 
         ``targets`` ``(nt, N)`` and ``applied`` ``(nt, N)`` are C-contiguous
@@ -620,7 +812,10 @@ class DevicePeriodicPairSolvers:
         or ``d_i conj(u_t,i) w_ij`` with ``conjugate``; ``d`` are the
         ``target_coefficients`` ``(nt,)`` ``f_t/N``.  ``skip_self`` (one target
         row) leaves out the partner of the pair with source row 0: the pair of
-        a state with itself.
+        a state with itself.  ``partner_turn`` (a device permutation of the
+        grid, ``(n,)`` int64) writes the partner side of point ``p`` at
+        ``partner_turn[p]``: the mirror of an image source's pairs
+        (``PARSEC_HYBRID_IMAGE_PAIRS``), ``P_(g^-1)`` of the term.
         """
 
         import cupyx.scipy.fft as cufft
@@ -706,7 +901,26 @@ class DevicePeriodicPairSolvers:
                         np.int32(width),
                     ),
                 )
-                if partner is not None:
+                if partner is not None and partner_turn is not None:
+                    _turned_kernel(cp)(
+                        (blocks, width),
+                        (_THREADS,),
+                        (
+                            chunk,
+                            targets[i0:i1],
+                            target_coefficients[i0:i1],
+                            np.int32(1 if conjugate else 0),
+                            index_pointer,
+                            partner_turn,
+                            partner[j0:j1],
+                            np.int64(n),
+                            np.int64(self.box.fft_size),
+                            np.int32(i1 - i0),
+                            np.int32(width),
+                            np.int32(0 if (skip_self and j0 == 0) else -1),
+                        ),
+                    )
+                elif partner is not None:
                     accumulate_partner(
                         (blocks, width),
                         (_THREADS,),
@@ -726,6 +940,77 @@ class DevicePeriodicPairSolvers:
                     )
                 solves += pairs
         return solves
+
+    def image_pair_relation(self, cp, q_first, q_mirror, operation: int, gather, conjugate: bool) -> bool:
+        """Whether the pair potentials at ``q_mirror`` of the densities turned by ``gather`` (the operation of a mirror
+        source, :attr:`parsec_python.V_xc.bloch_exchange.MeshStars.mirrors`) are those at ``q_first`` turned, to
+        round-off (:func:`parsec_python.V_xc.bloch_exchange.image_pair_relation_holds` on the current device, with the
+        cached kernel values of both wave vectors).  Tested once per ``(q_first, q_mirror, operation, conjugate)``
+        for the run."""
+
+        from parsec_python.V_xc.bloch_exchange import image_pair_relation_holds, image_pair_test_density
+        import cupyx.scipy.fft as cufft
+
+        key = (_q_key(q_first), _q_key(q_mirror), int(operation), bool(conjugate))
+        with self._lock:
+            found = self._image_relations.get(key)
+        if found is not None:
+            return found
+
+        def solve(rows, q):
+            box = self.box.to_box(cp, cp.ascontiguousarray(rows.T))
+            transformed = cufft.fftn(box, axes=(1, 2, 3))
+            transformed *= self.cache.values(cp, q)[None]
+            solved = cufft.ifftn(transformed, axes=(1, 2, 3), overwrite_x=True)
+            return cp.ascontiguousarray(self.box.from_box(cp, solved).T)
+
+        found = image_pair_relation_holds(
+            solve,
+            cp.asarray(image_pair_test_density(self.box.points)),
+            np.asarray(q_first, dtype=np.float64),
+            np.asarray(q_mirror, dtype=np.float64),
+            cp.asarray(np.asarray(gather, dtype=np.int64)),
+            bool(conjugate),
+            xp=cp,
+        )
+        with self._lock:
+            self._image_relations[key] = found
+        return found
+
+    def little_group_relation(self, cp, q_first, q_second, rotation, gather) -> bool:
+        """Whether ``solve(P rho, q_second) = P solve(rho, q_first)`` to round-off for the rows ``gather`` of an element
+        of a target's little group (``PARSEC_HYBRID_LITTLE_GROUPS``, :mod:`parsec_python.V_xc.bloch_little_groups`):
+        :func:`parsec_python.V_xc.bloch_exchange.image_pair_relation_holds` without conjugation on the current device,
+        tested once per pair of wave vectors and reciprocal rotation ``rotation`` (a tuple) for the run."""
+
+        from parsec_python.V_xc.bloch_exchange import image_pair_relation_holds, image_pair_test_density
+        import cupyx.scipy.fft as cufft
+
+        key = ("little group", _q_key(q_first), _q_key(q_second), tuple(int(value) for value in rotation))
+        with self._lock:
+            found = self._image_relations.get(key)
+        if found is not None:
+            return found
+
+        def solve(rows, q):
+            box = self.box.to_box(cp, cp.ascontiguousarray(rows.T))
+            transformed = cufft.fftn(box, axes=(1, 2, 3))
+            transformed *= self.cache.values(cp, q)[None]
+            solved = cufft.ifftn(transformed, axes=(1, 2, 3), overwrite_x=True)
+            return cp.ascontiguousarray(self.box.from_box(cp, solved).T)
+
+        found = image_pair_relation_holds(
+            solve,
+            cp.asarray(image_pair_test_density(self.box.points)),
+            np.asarray(q_first, dtype=np.float64),
+            np.asarray(q_second, dtype=np.float64),
+            cp.asarray(np.asarray(gather, dtype=np.int64)),
+            True,
+            xp=cp,
+        )
+        with self._lock:
+            self._image_relations[key] = found
+        return found
 
     def tile_bytes(self, columns: int) -> int:
         """Device bytes of one tile beside the source copies: the target rows, their ``W`` and the chunk box."""
@@ -757,22 +1042,31 @@ class DeviceBlochChannel:
     mesh_size: int
     volume_element: float
     devices: tuple
+    # the irreducible wedge of the mesh (PARSEC_HYBRID_KPOINT_WEDGE, V_xc.bloch_exchange.MeshStars), None for a mesh
+    # reduced by time reversal only
+    stars: object = None
 
     @property
     def representatives(self) -> int:
         return len(self.orbitals)
 
     def occupied(self, rep: int) -> np.ndarray:
-        return np.flatnonzero(np.asarray(self.occupations[rep]) > OCCUPATION_THRESHOLD)
+        return np.flatnonzero(np.asarray(self.occupations[rep]) > exchange_occupation_threshold())
 
     def sources(self):
-        """``(rep, k', conjugate)`` of every point of the mesh: the representative, then its partner."""
+        """``(rep, k', conjugate, operation)`` of every point of the mesh: the representative, then its partner
+        (``operation`` -1), then on a wedge the images under the operations of the grid (their rows permuted)."""
 
+        if self.stars is not None:
+            return [
+                (int(rep), np.asarray(k_source, dtype=np.float64), bool(conjugate), int(operation))
+                for rep, operation, conjugate, k_source in self.stars.sources
+            ]
         found = []
         for rep in range(self.representatives):
-            found.append((rep, np.asarray(self.k_points[rep], dtype=np.float64), False))
+            found.append((rep, np.asarray(self.k_points[rep], dtype=np.float64), False, -1))
             if bool(self.partners[rep]):
-                found.append((rep, -np.asarray(self.k_points[rep], dtype=np.float64), True))
+                found.append((rep, -np.asarray(self.k_points[rep], dtype=np.float64), True, -1))
         return found
 
 
@@ -795,7 +1089,11 @@ def device_bloch_channel(orbital_set, volume_element: float) -> DeviceBlochChann
     if not (k_points.shape[0] == weights.size == partners.size == len(occupations) == count):
         raise ValueError("one k-point, weight, partner flag and occupation set per representative is needed")
     mesh_size = int(orbital_set.mesh_size)
-    if mesh_size != int(count + np.count_nonzero(partners)):
+    stars = getattr(orbital_set, "stars", None)
+    if stars is not None:
+        if mesh_size != len(stars.sources):
+            raise ValueError("the images of the representatives do not make up the mesh")
+    elif mesh_size != int(count + np.count_nonzero(partners)):
         raise ValueError("the representatives and their partners do not make up the mesh")
     devices = []
     for vectors, values in zip(orbitals, occupations):
@@ -812,6 +1110,7 @@ def device_bloch_channel(orbital_set, volume_element: float) -> DeviceBlochChann
         mesh_size=mesh_size,
         volume_element=float(volume_element),
         devices=tuple(devices),
+        stars=stars,
     )
 
 
@@ -874,6 +1173,9 @@ class DeviceBlochExchangeApplication:
     pair_solves: int
     poisson_seconds: float
     seconds: float
+    #: ``(targets with a group, targets, largest leakage, largest change of a density matrix)`` of the little groups
+    #: of this build (``PARSEC_HYBRID_LITTLE_GROUPS``), ``None`` without a plan.
+    little_groups: tuple | None = None
 
 
 @dataclass
@@ -883,6 +1185,10 @@ class _Tile:
     cost: int
     # A block of occupied target columns: ``start`` is its first position in the occupied list of ``rep``.
     start: int | None = None
+    # the little group of the target (PARSEC_HYBRID_LITTLE_GROUPS): the weights of the sources for these columns
+    # (None: every source once) and the sources whose pairs go to the part the group averages
+    weights: np.ndarray | None = None
+    averaged: np.ndarray | None = None
 
 
 #: Columns of one tile.
@@ -909,28 +1215,84 @@ def pair_symmetry_setting() -> bool:
     return value == "on"
 
 
-def _symmetric(channel, target: int, conjugate: bool) -> bool:
+def _symmetric(channel, target: int, conjugate: bool, operation: int = -1) -> bool:
     """Whether the pairs of an occupied target of ``target`` with a source are paired with their partners.
 
     Always for a source of the mesh point itself (the partner pair has the
     potential ``conj(w)``); for the partner ``-k`` of a representative only
     when the target has a partner too (the partner pair's source is then
-    ``-k_target``, a point of the sum with the same density and ``q``).
+    ``-k_target``, a point of the sum with the same density and ``q``); never
+    here for the image of a representative under an operation of the grid (a
+    wedge's star, whose columns are no targets: its pairs have the mirrors of
+    :func:`_image_pair_roles` instead).
     """
 
-    return (not conjugate) or bool(channel.partners[target])
+    return operation < 0 and ((not conjugate) or bool(channel.partners[target]))
 
 
-def _tile_cost(channel, tile: _Tile, sources, counts, symmetric: bool) -> int:
-    """Pairs a tile solves."""
+def _image_pair_roles(cp, channel, solvers, sources, counts, device: int, symmetric: bool) -> dict:
+    """``{(target, source index): (role, mirror source index)}`` of the image sources of a wedge whose pairs with the
+    occupied targets are solved once for both sides (``PARSEC_HYBRID_IMAGE_PAIRS``,
+    :attr:`parsec_python.V_xc.bloch_exchange.MeshStars.mirrors`).
+
+    Of the two blocks ``(t, i)`` and ``(r, j)`` of a mirror the first in ``(target, source)`` order solves its pairs
+    and adds the partners (``lead``), the other leaves its occupied tiles to it (``follow``); a block that is its own
+    mirror (``self``: ``g = g^-1``) solves the triangle ``m >= n``, as the source of the representative itself does.
+    Only mirrors whose pair potentials keep the operation to round-off (tested once on ``device``,
+    :meth:`DevicePeriodicPairSolvers.image_pair_relation`) are taken; ``{}`` without a wedge, without pair symmetry
+    or under ``off``."""
+
+    from parsec_python.V_xc.bloch_exchange import image_pairs_setting
+
+    stars = getattr(channel, "stars", None)
+    if stars is None or not symmetric or not getattr(stars, "mirrors", None) or not image_pairs_setting():
+        return {}
+    roles: dict = {}
+    with cp.cuda.Device(int(device)):
+        for (target, index), mirror in sorted(stars.mirrors.items()):
+            rep = int(sources[index][0])
+            if not counts[target] or not counts[rep]:
+                continue
+            own, other = (int(target), int(index)), (rep, int(mirror))
+            lead_target, lead_index = min(own, other)
+            lead_rep = int(sources[lead_index][0])
+            lead_mirror = int(stars.mirrors[(lead_target, lead_index)])
+            operation = int(sources[lead_mirror][3])
+            holds = solvers.image_pair_relation(
+                cp,
+                np.asarray(channel.k_points[lead_target], dtype=np.float64) - np.asarray(sources[lead_index][1]),
+                np.asarray(channel.k_points[lead_rep], dtype=np.float64) - np.asarray(sources[lead_mirror][1]),
+                operation,
+                stars.gathers[operation],
+                bool(sources[lead_index][2]),
+            )
+            if holds:
+                roles[own] = ("self" if own == other else ("lead" if own < other else "follow"), int(mirror))
+    return roles
+
+
+def _tile_cost(channel, tile: _Tile, sources, counts, symmetric: bool, roles: dict | None = None,
+               mirror_of=None) -> int:
+    """Pairs a tile solves (``mirror_of(t, s)``: the weight of the mirror block of the occupied pairs, or ``None``)."""
 
     width = int(tile.columns.size)
     total = 0
-    for rep, _k, conjugate in sources:
+    for index, (rep, _k, conjugate, operation) in enumerate(sources):
         count = counts[rep]
-        if not count:
+        if not count or (tile.weights is not None and float(tile.weights[index]) == 0.0):
             continue
-        if tile.start is None or not symmetric or not _symmetric(channel, tile.rep, conjugate):
+        paired = tile.start is not None and symmetric
+        if paired and mirror_of is not None and mirror_of(tile.rep, index)[0] == 0.0:
+            # (its mirror's source is left out there: this block solves all of its pairs)
+            total += width * count
+            continue
+        role = (roles or {}).get((tile.rep, index)) if paired else None
+        if role is not None:
+            if role[0] == "lead":
+                total += width * count
+            elif role[0] == "self":
+                total += width * max(0, count - tile.start - width) + width * (width + 1) // 2
+        elif tile.start is None or not symmetric or not _symmetric(channel, tile.rep, conjugate, operation):
             total += width * count
         elif rep > tile.rep:
             total += width * count
@@ -940,29 +1302,55 @@ def _tile_cost(channel, tile: _Tile, sources, counts, symmetric: bool) -> int:
 
 
 def planned_bloch_exchange_bytes(channel: DeviceBlochChannel, solvers: DevicePeriodicPairSolvers,
-                                 devices: Sequence[int]) -> dict[int, int]:
-    """Device bytes of one build: the source copies and a tile's work on every solving device, ``W`` on the owners."""
+                                 devices: Sequence[int], groups=None, *, applied: bool = True) -> dict[int, int]:
+    """Device bytes of one build: the source copies and a tile's work on every solving device, ``W`` on the owners
+    (``applied=False``: without ``W``, which a completion holds already), and with the little groups of ``groups``
+    (``PARSEC_HYBRID_LITTLE_GROUPS``) the averaged part of ``W`` of their targets on the owners, its partner sides on
+    every solving device and the rows of the groups' operations and of the generators the tests read."""
 
     points = int(solvers.box.points)
     sources = 16 * points * sum(int(channel.occupied(rep).size) for rep in range(channel.representatives))
     if pair_symmetry_setting():
         sources *= 2  # the W of the occupied states that partner pairs reach, as large as the copies
+    if getattr(channel, "stars", None) is not None:
+        # the image of the occupied columns of one representative under an operation of the grid (a wedge's star),
+        # with the gather of its rows
+        largest = max((int(channel.occupied(rep).size) for rep in range(channel.representatives)), default=0)
+        sources += 16 * points * largest + 8 * points * len(channel.stars.gathers)
     work = solvers.tile_bytes(TILE_COLUMNS) + solvers.cache.array_bytes
     needed = {int(device): sources + work for device in devices}
     for rep in range(channel.representatives):
         device = int(channel.devices[rep])
-        needed[device] = needed.get(device, 0) + 16 * points * int(np.asarray(channel.occupations[rep]).size)
+        if applied:
+            needed[device] = needed.get(device, 0) + 16 * points * int(np.asarray(channel.occupations[rep]).size)
+        else:
+            needed.setdefault(device, 0)
+    if groups is not None:
+        occupied = 16 * points * sum(int(channel.occupied(rep).size) for rep in range(channel.representatives))
+        elements = {int(element) for item in groups.targets if item is not None for element in item.operations}
+        for values in (getattr(groups.plan, "kept_generators", None) or {}).values():
+            elements.update(int(element) for element, _conjugate in values)
+        rows = (4 if points < 2**31 - 1 else 8) * points * len(elements)
+        for device in devices:
+            needed[int(device)] = needed.get(int(device), 0) + (occupied if pair_symmetry_setting() else 0)
+        for rep, item in enumerate(groups.targets):
+            if item is None:
+                continue
+            device = int(channel.devices[rep])
+            needed[device] = needed.get(device, 0) + 16 * points * int(np.asarray(channel.occupations[rep]).size)
+        for device in set(int(value) for value in channel.devices):
+            needed[device] = needed.get(device, 0) + rows
     return needed
 
 
 def require_bloch_exchange_memory(channel: DeviceBlochChannel, solvers: DevicePeriodicPairSolvers,
-                                  devices: Sequence[int]) -> None:
+                                  devices: Sequence[int], groups=None) -> None:
     """Refuse, with the numbers, a build whose copies, tiles or ``W`` do not fit the devices."""
 
     from ..backends.cupy import require_cupy
 
     cp, _ = require_cupy()
-    for device, count in sorted(planned_bloch_exchange_bytes(channel, solvers, devices).items()):
+    for device, count in sorted(planned_bloch_exchange_bytes(channel, solvers, devices, groups).items()):
         with cp.cuda.Device(device):
             free, total = cp.cuda.runtime.memGetInfo()
             available = int(free) + int(cp.get_default_memory_pool().free_bytes())
@@ -976,6 +1364,180 @@ def require_bloch_exchange_memory(channel: DeviceBlochChannel, solvers: DevicePe
             )
 
 
+# The rows of the operations of the little groups on each device (``owner``: the plan they belong to, held so that its
+# id is not taken by others; ``rows``: ``device -> {element: rows}``): uploaded once, given up with the next plan.
+_GROUP_ROWS: dict = {"owner": None, "rows": {}}
+
+
+class _DeviceRows:
+    """The rows of the plan's elements on one device, uploaded where first read (int32 below 2^31 points, as the host
+    keeps them): the generators a build tests and the operations of the groups it takes, never the rest."""
+
+    def __init__(self, cp, plan, device: int) -> None:
+        self._cp = cp
+        self._plan = plan
+        self._device = int(device)
+        self._rows: dict = {}
+
+    def __getitem__(self, element):
+        found = self._rows.get(element)
+        if found is None:
+            with self._cp.cuda.Device(self._device):
+                found = self._rows[element] = self._cp.asarray(self._plan.gathers[element])
+        return found
+
+
+def _group_rows(cp, plan, device: int) -> _DeviceRows:
+    """The rows of the plan's elements on ``device`` (:class:`_DeviceRows`), kept for the plan."""
+
+    if _GROUP_ROWS["owner"] is not plan:
+        _GROUP_ROWS["owner"] = plan
+        _GROUP_ROWS["rows"] = {}
+    found = _GROUP_ROWS["rows"].get(int(device))
+    if found is None:
+        found = _GROUP_ROWS["rows"][int(device)] = _DeviceRows(cp, plan, int(device))
+    return found
+
+
+def _little_groups_fit(cp, channel, solvers, devices, groups, completion: bool) -> bool:
+    """Whether the bytes the little groups add (:func:`planned_bloch_exchange_bytes`) fit the free memory of every
+    device where the build without them fits (without ``W`` for a ``completion``, which holds it already)."""
+
+    plain = planned_bloch_exchange_bytes(channel, solvers, devices, applied=not completion)
+    grouped = planned_bloch_exchange_bytes(channel, solvers, devices, groups, applied=not completion)
+    for device, count in sorted(grouped.items()):
+        with cp.cuda.Device(int(device)):
+            free, _total = cp.cuda.runtime.memGetInfo()
+            available = int(free) + int(cp.get_default_memory_pool().free_bytes())
+        if count > available and plain.get(device, 0) <= available:
+            return False
+    return True
+
+
+def _device_little_groups(cp, channel, solvers, wanted, occupied, device: int, budget=None):
+    """The :class:`parsec_python.V_xc.bloch_little_groups.LittleGroupApplication` of one device build, or ``None`` (no
+    plan or ``PARSEC_HYBRID_LITTLE_GROUPS=off``)."""
+
+    stars = getattr(channel, "stars", None)
+    lazy = None if stars is None else getattr(stars, "little_groups", None)
+    if lazy is None:
+        return None
+    from parsec_python.V_xc.bloch_little_groups import (
+        LittleGroupApplication,
+        little_group_gate,
+        little_groups_setting,
+        prepare_application,
+        resolved_plan,
+    )
+
+    if little_groups_setting() == "off":
+        return None
+    points = None if budget is None else int(solvers.box.fft_size)
+    # (decided before the plan is made: a build that cannot take the groups never makes it)
+    may, note = little_group_gate(budget, points, wanted, occupied, tuple(stars.sources))
+    if not may:
+        return LittleGroupApplication([None] * channel.representatives, None, note=note)
+    plan = resolved_plan(lazy)
+    if plan is None:
+        return None
+
+    def xp_of(block):
+        return cp if isinstance(block, cp.ndarray) else np
+
+    def gathers_on(block):
+        if not isinstance(block, cp.ndarray):
+            return plan.gathers
+        return _group_rows(cp, plan, int(block.device.id))
+
+    def relation(first, second, element) -> bool:
+        rotation = tuple(int(value) for value in np.rint(plan.rotations[element]).astype(np.int64).ravel())
+        with cp.cuda.Device(int(device)):
+            return solvers.little_group_relation(cp, first, second, rotation, plan.gathers[element])
+
+    def run_on(block, work):
+        if isinstance(block, cp.ndarray):
+            with cp.cuda.Device(int(block.device.id)):
+                return work()
+        return work()
+
+    found = prepare_application(
+        xp_of,
+        plan,
+        tuple(channel.orbitals),
+        tuple(channel.occupations),
+        tuple(tuple(int(value) for value in values) for values in wanted),
+        occupied,
+        tuple(stars.sources),
+        channel.k_points,
+        relation,
+        gathers_on,
+        on_device=run_on,
+        budget=budget,
+        points=points,
+    )
+    return found
+
+
+def _mirror_weights(channel, sources, groups):
+    """``mirror_of(t, s) -> (weight, averaged)`` of the mirror block of the occupied pairs of target ``t`` with source
+    ``s`` (its own source's weight for the occupied columns of its target and whether that part is averaged), or
+    ``None`` without little groups (every block is there once)."""
+
+    if groups is None:
+        return None
+    stars = channel.stars
+    identity = {(int(item[0]), bool(item[2])): index for index, item in enumerate(stars.sources) if int(item[1]) < 0}
+    mirrors = dict(getattr(stars, "mirrors", {}) or {})
+    any_column = {rep: (int(channel.occupied(rep)[0]) if channel.occupied(rep).size else 0)
+                  for rep in range(channel.representatives)}
+
+    def mirror_of(target: int, index: int):
+        rep, _k, conjugate, operation = sources[index]
+        if int(operation) < 0:
+            found = identity.get((int(target), bool(conjugate)))
+        else:
+            found = mirrors.get((int(target), int(index)))
+        if found is None:
+            return 1.0, False
+        return groups.weight(int(rep), int(found), any_column[int(rep)], True)
+
+    return mirror_of
+
+
+def _symmetrize_device(cp, channel, groups, partial, applied, wanted, occupied) -> None:
+    """``W[:, C] += (1/|H|) sum_h P_h Y[:, C] D(h)^H`` for the occupied columns and the closed other columns ``C`` of
+    every target with a little group (:func:`parsec_python.V_xc.bloch_little_groups.symmetrized`)."""
+
+    from parsec_python.V_xc.bloch_little_groups import symmetrized
+
+    for rep, item in enumerate(groups.targets):
+        if item is None or rep not in partial:
+            continue
+        held = set(int(value) for value in wanted[rep])
+        sets = [[int(value) for value in item.closed if int(value) in held]]
+        if item.occupied_weights is not None:
+            sets.append([int(value) for value in occupied[rep] if int(value) in held])
+        device = int(channel.devices[rep])
+        with cp.cuda.Device(device):
+            block = channel.orbitals[rep]
+            if not isinstance(block, cp.ndarray):
+                block = cp.asarray(np.asarray(block))
+            rows = _group_rows(cp, groups.plan, device)
+            for columns in sets:
+                if not columns:
+                    continue
+                if np.all(np.diff(np.asarray(columns)) == 1):
+                    # (a run of columns: views of the blocks, the sum in place)
+                    run = slice(int(columns[0]), int(columns[-1]) + 1)
+                    applied[rep][:, run] += symmetrized(cp, partial[rep][:, run], block, columns, item.operations, rows)
+                    continue
+                index = cp.asarray(np.asarray(columns, dtype=np.int64))
+                applied[rep][:, index] = applied[rep][:, index] + symmetrized(
+                    cp, partial[rep][:, index], block, columns, item.operations, rows
+                )
+            cp.cuda.get_current_stream().synchronize()
+
+
 def apply_device_bloch_exchange(
     channel: DeviceBlochChannel,
     solvers: DevicePeriodicPairSolvers,
@@ -983,6 +1545,7 @@ def apply_device_bloch_exchange(
     *,
     columns: str = "all",
     known: DeviceBlochExchangeApplication | None = None,
+    little_group_budget=None,
 ) -> DeviceBlochExchangeApplication:
     """``W_t = V_x U_t`` of every representative of a channel on ``devices`` (see the module text).
 
@@ -1024,35 +1587,70 @@ def apply_device_bloch_exchange(
     sources = channel.sources()
     symmetric = pair_symmetry_setting()
     counts = [len(values) for values in occupied]
+    # the little groups of the targets (PARSEC_HYBRID_LITTLE_GROUPS, V_xc.bloch_little_groups): the weights of the
+    # sources of each column, the part of W each group averages; None: every source, as before
+    groups = _device_little_groups(cp, channel, solvers, wanted, occupied, devices[0], little_group_budget)
+    little_groups = None if groups is None else groups.record
+    if groups is not None and not groups.active:
+        groups = None
+    if groups is not None and not _little_groups_fit(cp, channel, solvers, devices, groups, known is not None):
+        # what the groups add does not fit where the build without them does: every source, as off
+        little_groups = (0, little_groups[1], little_groups[2], little_groups[3], "memory")
+        groups = None
+    mirror_of = _mirror_weights(channel, sources, groups)
     tiles = []
     for rep in range(count):
         # Blocks of occupied targets (by their positions in the occupied list) and of empty ones.
         positions = {int(state): index for index, state in enumerate(occupied[rep])}
         targets = [int(state) for state in wanted[rep] if int(state) in positions]
         empty = [int(state) for state in wanted[rep] if int(state) not in positions]
+        item = None if groups is None else groups.targets[rep]
+        occupied_weights = None if item is None else item.occupied_weights
         for start in range(0, len(targets), TILE_COLUMNS):
             block = np.asarray(targets[start : start + TILE_COLUMNS], dtype=np.int64)
-            tiles.append(_Tile(rep, block, 0, positions[int(block[0])]))
-        for start in range(0, len(empty), TILE_COLUMNS):
-            tiles.append(_Tile(rep, np.asarray(empty[start : start + TILE_COLUMNS], dtype=np.int64), 0))
+            tiles.append(
+                _Tile(rep, block, 0, positions[int(block[0])], occupied_weights,
+                      None if occupied_weights is None else item.averaged)
+            )
+        closed = set() if item is None else {int(value) for value in item.closed}
+        parts = [([state for state in empty if state not in closed], None, None)]
+        if closed:
+            parts.append(([state for state in empty if state in closed], item.weights, item.averaged))
+        for part, weights, averaged in parts:
+            for start in range(0, len(part), TILE_COLUMNS):
+                tiles.append(
+                    _Tile(rep, np.asarray(part[start : start + TILE_COLUMNS], dtype=np.int64), 0, None, weights,
+                          averaged)
+                )
+    # the image sources of a wedge whose pairs with occupied targets are solved once (PARSEC_HYBRID_IMAGE_PAIRS)
+    roles = _image_pair_roles(cp, channel, solvers, sources, counts, devices[0], symmetric)
     for tile in tiles:
         if tile.start is not None and not np.array_equal(
             tile.columns, np.asarray(occupied[tile.rep][tile.start : tile.start + tile.columns.size])
         ):
             raise AssertionError("an occupied tile must be a contiguous run of the occupied list")
-        tile.cost = _tile_cost(channel, tile, sources, counts, symmetric)
+        tile.cost = _tile_cost(channel, tile, sources, counts, symmetric, roles, mirror_of)
     if len(devices) > 1 and sum(tile.cost for tile in tiles) * float(solvers.box.fft_size) < SMALL_BUILD_POINTS:
         held = [sum(1 for owner in channel.devices if owner == device) for device in devices]
         devices = (devices[int(np.argmax(held))],)
     if known is not None:
         applied = known.applied
     else:
-        require_bloch_exchange_memory(channel, solvers, devices)
+        require_bloch_exchange_memory(channel, solvers, devices, groups)
         applied = []
         for rep in range(count):
             with cp.cuda.Device(channel.devices[rep]):
                 states = int(np.asarray(channel.occupations[rep]).size)
                 applied.append(cp.zeros((points, states), dtype=cp.complex128, order="F"))
+    # the part Y = Vt U of each target that its little group averages, on its owner's device
+    partial: dict = {}
+    if groups is not None:
+        for rep, item in enumerate(groups.targets):
+            if item is None:
+                continue
+            with cp.cuda.Device(channel.devices[rep]):
+                states = int(np.asarray(channel.occupations[rep]).size)
+                partial[rep] = cp.zeros((points, states), dtype=cp.complex128, order="F")
     locks = [Lock() for _ in range(count)]
     # Most expensive tiles first, each to the least loaded device, its owner on a tie.
     loads = {device: 0 for device in devices}
@@ -1072,11 +1670,12 @@ def apply_device_bloch_exchange(
     for device in sorted(set(channel.devices) | set(devices)):
         cp.cuda.Device(device).synchronize()
 
-    def deliver(rep: int, positions: np.ndarray, rows) -> None:
-        """Add the rows ``(b, N)`` to the columns ``positions`` of ``W`` of ``rep`` on the owner's device."""
+    def deliver(rep: int, positions: np.ndarray, rows, averaged: bool = False) -> None:
+        """Add the rows ``(b, N)`` to the columns ``positions`` of ``W`` of ``rep`` on the owner's device (of its
+        averaged part where ``averaged``)."""
 
         owner = channel.devices[rep]
-        target = applied[rep]
+        target = partial[rep] if averaged else applied[rep]
         ready = cp.cuda.get_current_stream().record()
         with locks[rep]:
             with cp.cuda.Device(owner):
@@ -1111,44 +1710,113 @@ def apply_device_bloch_exchange(
             pending: list = []
             # W of the occupied states of every representative that partner pairs reach, on this device.
             partners: dict = {}
+            # the gathers of the operations of a wedge's stars on this device (the rows of P_g u)
+            gathers: dict = {}
 
-            def partner_rows(rep: int):
-                found = partners.get(rep)
+            def image_rows(rep: int, operation: int):
+                """The occupied rows of ``rep`` under ``operation`` (``P_g u``), made for one tile at a time."""
+
+                found = gathers.get(operation)
+                if found is None:
+                    # (int64 on the device, which the turned partner kernel reads; the host keeps int32 rows)
+                    found = gathers[operation] = cp.asarray(channel.stars.gathers[operation]).astype(cp.int64)
+                return cp.take(copies[rep][0], found, axis=1)
+
+            def partner_rows(rep: int, averaged: bool = False):
+                found = partners.get((rep, bool(averaged)))
                 if found is None:
                     found = cp.zeros((counts[rep], points), dtype=cp.complex128)
-                    partners[rep] = found
+                    partners[(rep, bool(averaged))] = found
                 return found
 
             for tile in work:
                 targets = _rows_on(cp, channel.orbitals[tile.rep], tile.columns, device)
-                rows = cp.zeros(targets.shape, dtype=cp.complex128)
+                direct_rows = cp.zeros(targets.shape, dtype=cp.complex128)
+                # (the pairs of the sources a little group averages, PARSEC_HYBRID_LITTLE_GROUPS)
+                averaged_rows = None if tile.averaged is None else cp.zeros(targets.shape, dtype=cp.complex128)
+                rows = direct_rows
                 k_target = np.asarray(channel.k_points[tile.rep], dtype=np.float64)
-                target_weights = None
+                tile_target_weights = None
                 if tile.start is not None and symmetric:
-                    target_weights = cp.asarray(
+                    tile_target_weights = cp.asarray(
                         np.asarray(channel.occupations[tile.rep])[tile.columns] / float(channel.mesh_size)
                     )
-                for rep, k_source, conjugate in sources:
+                for index, (rep, k_source, conjugate, operation) in enumerate(sources):
                     if rep not in copies:
                         continue
+                    scaled = 1.0 if tile.weights is None else float(tile.weights[index])
+                    if scaled == 0.0:
+                        # a source of the little group's orbit of another one: its pairs are not solved
+                        continue
                     source_rows, weights = copies[rep]
+                    if scaled != 1.0:
+                        weights = weights * scaled
+                    rows = averaged_rows if (tile.averaged is not None and bool(tile.averaged[index])) else direct_rows
+                    target_weights = tile_target_weights
+                    side_averaged = False
+                    if target_weights is not None and mirror_of is not None:
+                        # the mirror block of these occupied pairs: its weight and part, or no partners at all
+                        mirror_weight, side_averaged = mirror_of(tile.rep, index)
+                        if mirror_weight == 0.0:
+                            target_weights = None
+                        elif mirror_weight != 1.0:
+                            target_weights = target_weights * mirror_weight
                     keywords = dict(conjugate=conjugate, inverse_volume=inverse_volume, timing=pending)
                     q = k_target - k_source
-                    if target_weights is None or not _symmetric(channel, tile.rep, conjugate):
+                    role = roles.get((tile.rep, index)) if (operation >= 0 and target_weights is not None) else None
+                    if role is not None and role[0] == "follow":
+                        # the pairs of these occupied targets come as the partners of the mirror's tiles
+                        continue
+                    if role is not None:
+                        # an image source with its mirror: the partner sides go to W of rep, turned by the
+                        # operation of the mirror source (g^-1: point p to the image's own gather[p])
+                        image = image_rows(rep, operation)
+                        side = partner_rows(rep, side_averaged)
+                        keywords["partner_turn"] = gathers[operation]
+                        if role[0] == "lead":
+                            solved[device] += solvers.accumulate_bloch(
+                                cp, q, targets, image, weights, rows,
+                                partner=side, target_coefficients=target_weights, **keywords
+                            )
+                        else:
+                            # its own mirror (rep is the target's): the triangle m >= n, as for the
+                            # representative itself
+                            width = int(tile.columns.size)
+                            start = int(tile.start)
+                            if start + width < counts[rep]:
+                                solved[device] += solvers.accumulate_bloch(
+                                    cp, q, targets, image[start + width :], weights[start + width :], rows,
+                                    partner=side[start + width :], target_coefficients=target_weights, **keywords
+                                )
+                            for row in range(width):
+                                begin, end = start + row, start + width
+                                solved[device] += solvers.accumulate_bloch(
+                                    cp, q, targets[row : row + 1], image[begin:end], weights[begin:end],
+                                    rows[row : row + 1], partner=side[begin:end],
+                                    target_coefficients=target_weights[row : row + 1], skip_self=True, **keywords
+                                )
+                        del image, side
+                        continue
+                    if operation >= 0:
+                        # an image of the representative (a wedge's star): its rows permuted, no partner pairs
+                        image = image_rows(rep, operation)
+                        solved[device] += solvers.accumulate_bloch(cp, q, targets, image, weights, rows, **keywords)
+                        del image
+                    elif target_weights is None or not _symmetric(channel, tile.rep, conjugate):
                         solved[device] += solvers.accumulate_bloch(
                             cp, q, targets, source_rows, weights, rows, **keywords
                         )
                     elif rep > tile.rep:
                         solved[device] += solvers.accumulate_bloch(
                             cp, q, targets, source_rows, weights, rows,
-                            partner=partner_rows(rep), target_coefficients=target_weights, **keywords
+                            partner=partner_rows(rep, side_averaged), target_coefficients=target_weights, **keywords
                         )
                     elif rep == tile.rep:
                         # The pairs (n, m) with m at or after n in the occupied list: a rectangle of the
                         # columns after the tile, then one row at a time (its own pair without partner).
                         width = int(tile.columns.size)
                         start = int(tile.start)
-                        mine = partner_rows(rep)
+                        mine = partner_rows(rep, side_averaged)
                         if start + width < counts[rep]:
                             solved[device] += solvers.accumulate_bloch(
                                 cp, q, targets, source_rows[start + width :], weights[start + width :], rows,
@@ -1166,16 +1834,22 @@ def apply_device_bloch_exchange(
                     end.synchronize()
                     timing[device] += cp.cuda.get_elapsed_time(begin, end) * 1.0e-3
                 pending.clear()
-                deliver(tile.rep, tile.columns, rows)
-                del targets, rows
-            for rep, values in partners.items():
-                deliver(rep, np.asarray(occupied[rep], dtype=np.int64), values)
-            del copies, partners
+                deliver(tile.rep, tile.columns, direct_rows)
+                if averaged_rows is not None:
+                    deliver(tile.rep, tile.columns, averaged_rows, averaged=True)
+                del targets, rows, direct_rows, averaged_rows
+            for (rep, averaged), values in partners.items():
+                deliver(rep, np.asarray(occupied[rep], dtype=np.int64), values, averaged=averaged)
+            del copies, partners, gathers
 
     try:
         solvers.run_on_devices(run, devices)
     finally:
         solvers.release_blocks()
+    if groups is not None:
+        # W = (1/|H|) sum_h P_h Y D(h)^H of the columns each little group averages, on the owners' devices
+        _symmetrize_device(cp, channel, groups, partial, applied, wanted, occupied)
+        partial.clear()
     energy = 0.0
     if known is None:
         for rep in range(count):
@@ -1205,6 +1879,7 @@ def apply_device_bloch_exchange(
         pair_solves=pair_solves + (0 if known is None else int(known.pair_solves)),
         poisson_seconds=float(max(timing.values(), default=0.0)) + (0.0 if known is None else known.poisson_seconds),
         seconds=float(perf_counter() - started) + (0.0 if known is None else known.seconds),
+        little_groups=little_groups,
     )
 
 
@@ -1430,7 +2105,11 @@ def _device_cholesky(cp, matrix):
     except Exception as error:  # cuSOLVER's info flag (LinAlgError), or another failure of the factor
         raise np.linalg.LinAlgError(message) from error
     diagonal = cp.diagonal(lower)
-    if not bool(cp.all(cp.isfinite(lower))) or not bool(cp.all(diagonal.real > 0.0)):
+    # (tests without CuPy's CUB reductions, backends/device_checks.py; a finite diagonal is positive where none of
+    # it is at most zero)
+    from ..backends.device_checks import all_finite, any_set
+
+    if not all_finite(lower) or any_set(diagonal.real <= 0.0):
         raise np.linalg.LinAlgError(message)
     return lower
 
@@ -1468,10 +2147,22 @@ def compress_device_bloch_exchange(
             if scale > 0.0:
                 asymmetry = float(cp.abs(overlap - overlap.conj().T).max()) / scale
             overlap = 0.5 * (overlap + overlap.conj().T)
-            lower = _device_cholesky(cp, overlap)
-            if not applied.flags.f_contiguous:
-                applied = cp.asfortranarray(applied)
-            _right_solve_lower_adjoint(cp, lower, applied)
+            try:
+                lower = _device_cholesky(cp, overlap)
+            except np.linalg.LinAlgError:
+                # a singular M (a semidefinite pair kernel; V_x.bloch_exchange.ace_range_projectors): the ACE of its
+                # range, exact on the span of the block; an indefinite one is refused as before
+                from parsec_python.V_xc.bloch_exchange import ace_range_projectors
+
+                lower = None
+                projectors = ace_range_projectors(cp, overlap, applied)
+                if projectors is None:
+                    raise
+                applied = cp.asfortranarray(projectors)
+            if lower is not None:
+                if not applied.flags.f_contiguous:
+                    applied = cp.asfortranarray(applied)
+                _right_solve_lower_adjoint(cp, lower, applied)
             cp.cuda.get_current_stream().synchronize()
         operators.append(DeviceBlochACE(projectors=applied, fraction=float(fraction), asymmetry=asymmetry))
         application.applied[rep] = None
@@ -1482,7 +2173,7 @@ def device_cross_energy(xp, operator: DeviceBlochACE, vectors, occupations, weig
     """``(s/2) w_t sum_n f_n <u_n|V_ACE|u_n>`` (unscaled) of one k-point as an ``xp`` array of shape ``(1,)``."""
 
     occupations = np.asarray(occupations, dtype=np.float64)
-    occupied = np.flatnonzero(occupations > OCCUPATION_THRESHOLD)
+    occupied = np.flatnonzero(occupations > exchange_occupation_threshold())
     if operator is None or not occupied.size:
         return xp.zeros(1, dtype=xp.float64)
     columns = vectors[:, : int(occupied[-1]) + 1] if occupied.size == occupied[-1] + 1 else vectors[:, occupied]

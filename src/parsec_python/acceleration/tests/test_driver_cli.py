@@ -150,7 +150,13 @@ class DriverIntegrationTests(unittest.TestCase):
         self.assertEqual(disabled_details["symmetry_mode"], "off")
         self.assertEqual(disabled_details["symmetry_detection"], "disabled by option")
         self.assertIn("disabled", disabled_details["orbital_symmetry"])
-        with self.assertRaisesRegex(ValueError, "selected backend"):
+        # The CPU backends solve the orbitals in the sectors (PARSEC_CPU_SECTORS=auto); off keeps the full grid,
+        # where symmetry='on' finds no reduced component of SciPy.
+        forced = prepare_single_point(self.problem, backend="scipy", symmetry="on")
+        self.assertIn("CPU (host)", dict(forced.backend_info.details)["orbital_symmetry"])
+        with patch.dict(os.environ, {"PARSEC_CPU_SECTORS": "off"}), self.assertRaisesRegex(
+            ValueError, "selected backend"
+        ):
             prepare_single_point(
                 self.problem, backend="scipy", symmetry="on"
             )
@@ -382,8 +388,13 @@ class PeriodicDriverTests(unittest.TestCase):
         self.assertIs(driver_module._selection_for_problem(hybrid, cluster), hybrid)
 
     def test_what_a_periodic_cell_cannot_have_is_refused_by_name(self) -> None:
-        # The point group of a cell is a route of the CuPy backend (PARSEC_PERIODIC_SYMMETRY).
-        with self.assertRaisesRegex(ValueError, "symmetry='on' needs"):
+        # The point group of a cell (PARSEC_PERIODIC_SYMMETRY) on a CPU backend: its sectors on the host
+        # (PARSEC_CPU_SECTORS=auto), refused under off.
+        forced = prepare_single_point(self.problem, backend="scipy", symmetry="on")
+        self.assertIn("CPU (host)", dict(forced.backend_info.details)["orbital_symmetry"])
+        with patch.dict(os.environ, {"PARSEC_CPU_SECTORS": "off"}), self.assertRaisesRegex(
+            ValueError, "symmetry='on' needs"
+        ):
             prepare_single_point(self.problem, backend="scipy", symmetry="on")
         # A periodic cell that one sector of the identity does not take is refused
         # in an MPI run before a rank prepares anything, by name.
@@ -399,9 +410,14 @@ class PeriodicDriverTests(unittest.TestCase):
             "_resolve_and_prepare_reference",
             side_effect=AssertionError("the rank prepared a reference"),
         ):
-            for problem, name in ((oblique, "an oblique cell"), (sampled, "k-point sampling")):
+            # (an oblique cell under PARSEC_OBLIQUE_SECTORS=off: under its default the ranks take it in the sectors
+            # of the frame of its grid indices since 2026-11-28, and prepare its reference)
+            for problem, name, environment in (
+                (oblique, "an oblique cell", {"PARSEC_OBLIQUE_SECTORS": "off"}),
+                (sampled, "k-point sampling", {}),
+            ):
                 for rank in (0, 1):
-                    with self.subTest(name=name, rank=rank), self.assertRaisesRegex(
+                    with self.subTest(name=name, rank=rank), patch.dict(os.environ, environment), self.assertRaisesRegex(
                         ValueError, f"{name}.*does not run as an MPI SCF"
                     ):
                         prepare_single_point(
@@ -409,6 +425,10 @@ class PeriodicDriverTests(unittest.TestCase):
                             backend="scipy",
                             mpi_context=SimpleNamespace(rank=rank, root=0, size=2),
                         )
+            with patch.dict(os.environ, {"PARSEC_OBLIQUE_SECTORS": "auto"}), self.assertRaisesRegex(
+                AssertionError, "the rank prepared a reference"
+            ):
+                prepare_single_point(oblique, backend="scipy", mpi_context=SimpleNamespace(rank=0, root=0, size=2))
         # A cell that the route takes, on a backend that has no sectors: refused once
         # the reference shows that it cannot be one sector of the identity.
         with self.assertRaisesRegex(ValueError, "does not take here .*backend scipy"):
@@ -453,14 +473,25 @@ class PeriodicDriverTests(unittest.TestCase):
         sector = run_scf(system)
         self.assertTrue(full.converged and sector.converged)
         self.assertEqual(sector.iterations, full.iterations)
-        self.assertAlmostEqual(sector.energies.total, full.energies.total, delta=1.0e-6)
+        # The sector keeps the states of the full grid (PARSEC_IDENTITY_SECTOR_STATES): the same SCF steps.
+        self.assertAlmostEqual(sector.energies.total, full.energies.total, delta=1.0e-10)
 
     def test_the_cells_that_one_sector_of_the_identity_takes(self) -> None:
         refusal = driver_module.periodic_sector_refusal
         self.assertIsNone(refusal(self.problem))
         scf = self.problem.scf
+        spin = replace(self.problem, scf=replace(scf, spin_polarized=True))
+        # Collinear spin takes the sectors (PARSEC_GAMMA_SPIN_SECTORS=auto, SCF/gamma_spin.py); off refuses it.
+        with patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "auto"}):
+            self.assertIsNone(refusal(spin))
+            self.assertIn(
+                "Spin_Symmetry_Sectors: off",
+                refusal(replace(spin, scf=replace(spin.scf, spin_symmetry_sectors="off"))),
+            )
+        with patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "off"}):
+            self.assertIn("spin polarization", refusal(spin))
         for changed, name in (
-            (replace(self.problem, scf=replace(scf, spin_polarized=True)), "spin polarization"),
+            (replace(self.problem, scf=replace(scf, spin_polarized=True, noncollinear=True)), "non-collinear"),
             (replace(self.problem, scf=replace(scf, xc_functional="pbe0")), "a hybrid functional"),
             (replace(self.problem, monkhorst_pack_dimensions=(1, 1, 2)), "k-point sampling"),
             (
@@ -479,9 +510,12 @@ class PeriodicDriverTests(unittest.TestCase):
         comm = SimpleNamespace(rank=0, size=1, allgather=lambda value: [value])
         text = PERIODIC_SILICON.read_text()
         for added, message in (
-            ("Kpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n2 2 2\nend Monkhorst_Pack_Grid\n",
+            # a 3 x 3 x 3 mesh: a 2 x 2 x 2 one (time-reversal invariant points) runs as the Gamma point of its
+            # supercell by default (PARSEC_KPOINT_SUPERCELL=auto, SCF/kpoint_supercell.py)
+            ("Kpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n3 3 3\nend Monkhorst_Pack_Grid\n",
              "k-point sampling.*main.py --mpi"),
-            ("Spin_Polarization: true\n", "spin polarization"),
+            # collinear spin runs in the sectors (SCF/gamma_spin.py), not with its channels on the full grid
+            ("Spin_Polarization: true\nSpin_Symmetry_Sectors: off\n", "spin polarization with Spin_Symmetry_Sectors"),
         ):
             with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
                 source = Path(directory) / "parsec.in"

@@ -39,7 +39,8 @@ padded with zeros at the end of that axis and ``w`` cropped.
 
 Exchange operator and energy
 ----------------------------
-With the full Monkhorst-Pack mesh of ``N`` points (weights ``1/N``),
+With the full Monkhorst-Pack mesh of ``N`` points (weights ``1/N``; or the ``N`` points of a generalized regular
+grid, ``Kpoint_Method: generalized``, whose kernel is that of its superlattice),
 
 ``(V_x u)_nk = - (1/N) sum_k' sum_m f_mk' u_mk' w[conj(u_mk') u_nk; k - k']``,
 
@@ -51,9 +52,23 @@ two factors): there is no separate energy constant.  Those are the representativ
 mesh under time reversal (:class:`BlochOrbitalSet`): the finite-difference
 Bloch operator satisfies ``H_{-k} = conj(H_k)`` exactly, so the factor at
 ``-k`` is ``conj(u_k)``, used with the label ``-k`` (never moved by a
-reciprocal lattice vector).  At the Gamma point alone the orbitals are real
-and :class:`PeriodicPairPoisson` serves the exchange operator of
-:mod:`parsec_python.V_xc.exchange_operator` unchanged (``q = 0``).
+reciprocal lattice vector).  Or (``PARSEC_HYBRID_KPOINT_WEDGE``, since
+2026-11-19; under ``auto`` for the Fock loop of an insulating start) the
+irreducible wedge of the mesh under the operations of the space group that map
+the grid, its finite-difference operators and the mesh onto themselves and time reversal
+(:class:`MeshStars`; a mesh that time reversal does not keep keeps the pairs,
+and the whole space group of a density average on the Fortran-derived
+routines is not used for the images): the factor at an image ``k' = M^-T k`` is ``u_k`` with
+the grid points permuted (``P_g u_k``, up to a constant phase that drops out
+of ``u conj(u)``), as Quantum ESPRESSO's ``exxinit`` rotates the
+wavefunctions of the irreducible k-points for the q-sum; the targets of
+``V_x`` (the ACE operators, the energies with the wedge's weights) are the
+k-points solved, the sources every point of the mesh (since 2026-11-29, ``PARSEC_HYBRID_LITTLE_GROUPS``, one point
+of every orbit of the little group of each target where its orbitals are closed under it, the rest by the average
+over that group: :mod:`parsec_python.V_xc.bloch_little_groups`).  At the Gamma point
+alone the orbitals are real and :class:`PeriodicPairPoisson` serves the
+exchange operator of :mod:`parsec_python.V_xc.exchange_operator` unchanged
+(``q = 0``).
 
 ACE per k-point
 ---------------
@@ -67,7 +82,7 @@ Numerical modules do not print or open files: everything is returned.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from time import perf_counter
 from typing import Sequence
@@ -76,7 +91,7 @@ import numpy as np
 from scipy import fft as scipy_fft
 from scipy.linalg import solve_triangular
 
-from .exact_exchange import OCCUPATION_THRESHOLD
+from .exact_exchange import exchange_occupation_threshold
 
 
 #: Pair densities solved together unless a caller chooses (``Exx_Batch_Size``).
@@ -234,7 +249,15 @@ def periodic_exchange_kernel(
         keywords["x_gamma_extrapolation"] = extrapolation
     if auxiliary_exponent is not None:
         keywords["auxiliary_exponent"] = float(auxiliary_exponent)
-    return PeriodicExchangeKernel(box.lattice, box.shape, tuple(int(n) for n in k_mesh), **keywords)
+    return PeriodicExchangeKernel(box.lattice, box.shape, _mesh_argument(k_mesh), **keywords)
+
+
+def _mesh_argument(k_mesh):
+    """Three counts, or the 3x3 integer superlattice of a generalized grid (``Kpoint_Method: generalized``)."""
+
+    if np.asarray(k_mesh).shape == (3, 3):
+        return np.asarray(k_mesh, dtype=np.int64)
+    return tuple(int(n) for n in k_mesh)
 
 
 class PeriodicPairPotentials:
@@ -372,7 +395,7 @@ def periodic_pair_solver(
     alpha, beta, omega = kernel_coefficients(functional, fraction)
     kernel = periodic_exchange_kernel(
         box,
-        tuple(int(n) for n in k_mesh),
+        _mesh_argument(k_mesh),
         alpha=alpha,
         beta=beta,
         omega=omega,
@@ -397,6 +420,401 @@ def time_reversal_partners(k_points, box_reciprocal) -> np.ndarray:
 
 
 @dataclass(frozen=True)
+class MeshStars:
+    """The points of a uniform mesh as images of the k-points solved (an irreducible wedge) under operations of the
+    grid and time reversal (``PARSEC_HYBRID_KPOINT_WEDGE``, :func:`mesh_stars`).
+
+    An operation ``g: f -> M (f - t)`` of the space group (fractional coordinates) that maps the grid onto itself
+    commutes with the Hamiltonian, so ``P_g psi_k`` (``(P_g psi)(r) = psi(g^-1 r)``) is an orbital at
+    ``k' = M^-T k`` (reciprocal coordinates), and its Bloch factor is ``e^{2 pi i k.t} P_g u_k``: the factor at
+    ``k'`` is ``u_k`` with its grid points permuted, up to one constant phase, which drops out of the exchange
+    (the source enters as ``u conj(u)``).  ``-k'`` takes the complex conjugate (time reversal).  Each point of the
+    mesh is used with the label ``k'`` of its image (never moved by a reciprocal lattice vector, as the partner
+    ``-k`` of the time-reversal sets).
+
+    ``sources`` holds ``(rep, operation, conjugate, k')`` (Cartesian ``k'``) for every point of the mesh, each
+    once, the identity (``operation`` -1) first: the representative itself, then its partner ``-k`` where that is
+    another point of the mesh (``partners``), then the images by the operations.  ``gathers[operation]`` are the
+    rows ``P_g u = u[gathers[operation]]`` (int32 below 2^31 grid points, int64 before 2026-11-22: the same
+    integers in half the bytes); ``point_counts[rep]`` the points of the mesh the representative stands for (its
+    weight times ``mesh_size``).
+
+    ``mirrors[(t, i)] = j``: the image source ``i = (r, g, c, k')`` and the target ``t`` have the mirror source
+    ``j = (t, g^-1, c, k'')`` of the target ``r``, a source of the list (``PARSEC_HYBRID_IMAGE_PAIRS``).  The pair
+    of the target ``(t, n)`` with ``(i, m)`` and the pair of ``(r, m)`` with ``(j, n)`` have the densities
+    ``rho`` and ``P_(g^-1) conj(rho)`` (``P_(g^-1) rho`` where ``c`` conjugates), at ``q`` and ``-R^-1 q``
+    (``R^-1 q``): where the pair potentials keep the operation (:func:`image_pair_relation_holds`), the second
+    potential is ``P_(g^-1) conj(w)`` (``P_(g^-1) w``) and one transform serves both.  ``mirrors[(r, j)] = i``.
+
+    ``needed[rep]`` are the operations ``(operation, conjugate, steps)`` other than the identity under which the
+    density matrix of the representative ``rep`` must be invariant for the images to be the exchange of one density
+    matrix of the mesh (:func:`_needed_groups`; a subgroup of its little group): the Bloch factor ``e^{i G.r} P_g u``
+    (``conj`` of ``P_g u`` where ``conjugate``) is a factor of the same k-point, ``G`` the reciprocal lattice vector
+    ``(R k - k)`` of the box with the integer coordinates ``steps``.  The rows of those that ``gathers`` does not hold
+    are ``needed_gathers[operation]`` (``PARSEC_HYBRID_WEDGE_LEVELS``, :mod:`parsec_python.SCF.wedge_levels`).
+
+    ``little_groups`` (``PARSEC_HYBRID_LITTLE_GROUPS``) is the
+    :class:`parsec_python.V_xc.bloch_little_groups.LittleGroupPlan` of the targets, ``None`` where it is off or no
+    target has a group (:func:`with_little_groups`).
+    """
+
+    mesh_size: int
+    sources: tuple
+    gathers: dict
+    point_counts: np.ndarray
+    partners: np.ndarray
+    mirrors: dict = field(default_factory=dict)
+    needed: dict = field(default_factory=dict)
+    needed_gathers: dict = field(default_factory=dict)
+    # the little groups of the targets (PARSEC_HYBRID_LITTLE_GROUPS, V_xc.bloch_little_groups.LittleGroupPlan), or None
+    little_groups: object = None
+
+    def rotated(self, block, operation: int, conjugate: bool):
+        """The source columns of ``block`` (rows of the grid, an ``xp`` array) under ``operation``, conjugated."""
+
+        if operation >= 0:
+            block = block[self.gathers[operation]]
+        return block.conj() if conjugate else block
+
+
+def _gather_type(points: int):
+    """The integer type of the gathers of :class:`MeshStars` on a grid of ``points`` points: int32 below 2^31."""
+
+    return np.int32 if int(points) < 2**31 - 1 else np.int64
+
+
+def _image_row(symmetry, images, index: int) -> np.ndarray:
+    """``images[index]`` of ``symmetry`` as an integer array: through
+    :meth:`parsec_python.Grid.space_group.PeriodicGridSymmetry.image_row` where the group has it (a group without its
+    table forms the row where it is read), else the row of ``images``."""
+
+    reader = getattr(symmetry, "image_row", None)
+    row = reader(int(index)) if reader is not None else images[index]
+    return np.asarray(row)
+
+
+def _generalized_mesh(superlattice, shift):
+    """``(size, mesh_index, keeps_mesh)`` of the generalized regular grid ``H^-T (m + t/2)`` (``superlattice`` ``H``,
+    columns in lattice coordinates; ``shift`` the bits ``t``): the index of a point among the grid's points (or
+    ``None`` off the grid), and whether ``f -> +-R f`` maps every point of the grid onto one (tested on all of them,
+    exact integers ``2 n f``)."""
+
+    from ..Grid.generalized_kgrid import grid_labels
+
+    hermite = np.asarray(superlattice, dtype=np.int64)
+    bits = tuple(int(round(float(value))) % 2 for value in shift)
+    labels = grid_labels(hermite, bits)
+    size = int(labels.shape[0])
+    modulus = 2 * size
+    index = {tuple(int(v) for v in row): position for position, row in enumerate(labels)}
+    keys = set(index)
+
+    def mesh_index(fraction):
+        scaled = np.asarray(fraction, dtype=np.float64) * modulus
+        rounded = np.rint(scaled)
+        if np.max(np.abs(scaled - rounded)) > 1.0e-6:
+            return None
+        return index.get(tuple(int(value) % modulus for value in rounded))
+
+    def keeps_mesh(rotation, conjugate):
+        mapped = np.rint(labels.astype(np.float64) @ np.asarray(rotation, dtype=np.float64).T).astype(np.int64)
+        if conjugate:
+            mapped = -mapped
+        return all(tuple(int(v) for v in row) in keys for row in np.mod(mapped, modulus))
+
+    return size, mesh_index, keeps_mesh
+
+
+def mesh_stars(k_points, weights, counts, shift, reciprocal, symmetry, *, usable=None,
+               superlattice=None) -> MeshStars:
+    """:class:`MeshStars` of the k-points ``k_points`` (Cartesian, rows) of weights ``weights`` in the mesh
+    ``(i + shift)/counts`` (reciprocal coordinates along the rows of ``reciprocal``), or in the generalized regular
+    grid of ``superlattice`` ``H`` (``shift`` its bits ``t``: the points ``H^-T (m + t/2)``, ``Kpoint_Method:
+    generalized``; ``counts`` unused), under the operations of
+    ``symmetry`` (a :class:`parsec_python.Grid.space_group.PeriodicGridSymmetry`: the fractional matrices ``M`` and
+    the grid points each operation maps a point to) and time reversal.
+
+    Only operations whose reciprocal rotation, with time reversal where the image is conjugated, maps the whole mesh
+    onto itself are used (those of :func:`parsec_python.Grid.kpoints.hybrid_wedge_group`): the exchange operator of
+    the mesh commutes with these alone, so only they carry an orbital of the Hamiltonian onto one.  ``symmetry`` may
+    hold more (the density average of the Fortran-derived routines takes the whole space group for any mesh).
+    ``usable`` (one flag per operation of ``symmetry``, or ``None`` for all): the operations the wedge was reduced
+    by beyond the mesh test (those that keep the finite-difference operators of the grid,
+    ``PARSEC_HYBRID_KPOINT_WEDGE``); the others are not used for images.
+    Raises ``NotImplementedError`` where the images do not make up the mesh, each point once, with the weights given
+    (``w = count / N``).
+    """
+
+    k_points = np.atleast_2d(np.asarray(k_points, dtype=np.float64))
+    weights = np.asarray(weights, dtype=np.float64).reshape(-1)
+    reciprocal = np.asarray(reciprocal, dtype=np.float64)
+    if superlattice is not None:
+        size, generalized_index, generalized_keeps = _generalized_mesh(superlattice, shift)
+        counts = np.asarray([size, 1, 1], dtype=np.int64)
+        mesh_name = f"generalized grid of {size} points"
+    else:
+        counts = np.asarray([int(value) for value in counts], dtype=np.int64)
+        shift = np.asarray([float(value) for value in shift], dtype=np.float64)
+        size = int(np.prod(counts))
+        mesh_name = f"{'x'.join(str(n) for n in counts)} mesh"
+    fractions = k_points @ np.linalg.inv(reciprocal)
+    matrices = np.asarray(getattr(symmetry, "matrices", np.zeros((0, 3, 3))), dtype=np.float64)
+    images = getattr(symmetry, "images", None)
+    # the reciprocal rotations M^-T of the operations, with the identity (-1) first
+    operations = [(-1, np.eye(3))] + [
+        (index, np.linalg.inv(matrix).T)
+        for index, matrix in enumerate(matrices)
+        if usable is None or bool(usable[index])
+    ]
+
+    def mesh_index(fraction):
+        steps = fraction * counts - shift
+        rounded = np.round(steps)
+        if np.max(np.abs(steps - rounded)) > 1.0e-6:
+            return None
+        return int(np.ravel_multi_index(tuple(int(value) % int(n) for value, n in zip(rounded, counts)), tuple(counts)))
+
+    # f -> +-R f maps the mesh f = (i + s)/n onto itself when n (+-R f) - s is whole for every i: an affine function
+    # of i, tested on the corners of one cell of the mesh (Grid.kpoints.mesh_preserving_operations)
+    corners = (np.array([[a, b, c] for a in (0, 1) for b in (0, 1) for c in (0, 1)], dtype=np.float64) + shift) / counts
+
+    def keeps_mesh(rotation, conjugate):
+        target = (-1.0 if conjugate else 1.0) * (corners @ rotation.T) * counts - shift
+        return bool(np.max(np.abs(target - np.round(target))) <= 1.0e-6)
+
+    if superlattice is not None:
+        mesh_index, keeps_mesh = generalized_index, generalized_keeps
+
+    admissible = [
+        (index, rotation, conjugate)
+        for index, rotation in operations
+        for conjugate in (False, True)
+        if keeps_mesh(rotation, conjugate)
+    ]
+    covered: dict[int, tuple] = {}
+    used: set[int] = set()
+    for rep, fraction in enumerate(fractions):
+        for index, rotation, conjugate in admissible:
+            image = rotation @ fraction
+            point = -image if conjugate else image
+            found = mesh_index(point)
+            if found is None or found in covered:
+                continue
+            covered[found] = (rep, int(index), bool(conjugate), point @ reciprocal)
+            if index >= 0:
+                used.add(int(index))
+    point_counts = np.bincount([value[0] for value in covered.values()], minlength=k_points.shape[0])
+    expected = weights * float(size)
+    if len(covered) != size or not np.allclose(point_counts, expected, rtol=0.0, atol=1.0e-8):
+        kept = len({index for index, _rotation, _conjugate in admissible if index >= 0})
+        raise NotImplementedError(
+            "the exchange of a periodic cell on an irreducible wedge needs the images of its k-points under the "
+            f"operations of the grid that keep the {mesh_name} ({kept} of "
+            f"{len(matrices)}) and time reversal to make up the mesh with the weights of the wedge: {len(covered)} of "
+            f"{size} points reached, points per k-point {point_counts.tolist()} against "
+            f"{[round(float(value), 6) for value in expected]} from the weights; PARSEC_HYBRID_KPOINT_WEDGE=off keeps "
+            "the time-reversal pairs"
+        )
+    sources = tuple(sorted(covered.values(), key=lambda item: (item[0], item[1] >= 0, item[1], item[2])))
+    gathers = {}
+    for index in sorted(used):
+        mapped = _image_row(symmetry, images, index)
+        # (P_g u)[images[i]] = u[i]: the rows of P_g u are those of u at the inverse permutation; int32 below 2^31
+        # points (half the bytes of int64, the same integers)
+        gather = np.empty(mapped.size, dtype=_gather_type(mapped.size))
+        gather[mapped] = np.arange(mapped.size, dtype=gather.dtype)
+        gathers[index] = gather
+    partners = np.array(
+        [any(source[0] == rep and source[1] < 0 and source[2] for source in sources) for rep in range(k_points.shape[0])],
+        dtype=bool,
+    )
+    # the inverse of each operation of the images among them (the same rotation inverted, the inverse permutation of
+    # the grid points: (P_b P_a u) = u), then the mirror of every (target, image source) whose (target, a^-1, conj)
+    # is a source of the list (its label is then +-R_a^-1 k_t, as the mirror's pair needs)
+    rotation_of = {index: rotation for index, rotation in operations}
+    inverse: dict[int, int] = {}
+    for a in sorted(used):
+        row = None  # (the image row of a, formed once: a group without its table computes it where it is read)
+        for b in sorted(used):
+            if not np.allclose(rotation_of[b] @ rotation_of[a], np.eye(3), rtol=0.0, atol=1.0e-9):
+                continue
+            if row is None:
+                row = _image_row(symmetry, images, a)
+            if np.array_equal(gathers[b], row):
+                inverse[a] = b
+                break
+    position = {(item[0], item[1], item[2]): index for index, item in enumerate(sources) if item[1] >= 0}
+    mirrors: dict = {}
+    for index, (rep, operation, conjugate, _label) in enumerate(sources):
+        if operation < 0 or operation not in inverse:
+            continue
+        for target in range(k_points.shape[0]):
+            found = position.get((target, inverse[operation], conjugate))
+            if found is not None:
+                mirrors[(target, index)] = found
+    needed, needed_gathers = _needed_groups(
+        fractions, covered, operations, reciprocal, mesh_index, symmetry, images, gathers
+    )
+    return MeshStars(
+        size, sources, gathers, point_counts.astype(np.int64), partners, mirrors, needed, needed_gathers
+    )
+
+
+def _needed_groups(fractions, covered, operations, reciprocal, mesh_index, symmetry, images, gathers) -> tuple[dict, dict]:
+    """``(needed, needed_gathers)`` of :class:`MeshStars`: for every representative ``r`` the operations ``h`` under
+    which its density matrix must be invariant for the images to be the exchange of one density matrix of the mesh,
+    and the rows of those that ``gathers`` does not hold.
+
+    The factor at a point ``k`` of the star of ``r`` is ``P_(g_k) u_r`` for the one operation ``g_k`` of ``covered``.
+    The mesh density matrix of these images is invariant under an operation ``g`` (and the wedge's sum of the exchange
+    is then the mesh's) where every ``P_r`` is invariant under ``h = g_(g k)^-1 g g_k`` for each ``k`` of its star; it
+    must be for every ``g`` of the group generated by the operations ``g_k`` used, whose covariance the wedge's sum
+    assumes.  ``needed[r]`` lists those ``h`` other than the identity as ``(operation, conjugate, steps)``
+    (``operation`` -1: the identity of the grid, with time reversal where ``conjugate``; ``steps`` the reciprocal
+    lattice vector ``h r - r`` of the box).  Often a subgroup of the little group of ``r``: an fcc Mg4 cube on 2x2x2
+    needs ``{E, C3, C3^2}`` at Gamma and R and nothing at X and M (little groups of 96 and 32 with time reversal)."""
+
+    def key(rotation, conjugate):
+        return tuple(int(value) for value in np.round(rotation).astype(np.int64).ravel()), bool(conjugate)
+
+    def closure(members):
+        found = {key(np.eye(3), False): (np.eye(3), False)}
+        frontier = list(found.values())
+        while frontier:
+            fresh = []
+            for rotation, conjugate in frontier:
+                for other, flip in members:
+                    product = (np.round(rotation @ other), conjugate != flip)
+                    name = key(*product)
+                    if name not in found:
+                        found[name] = product
+                        fresh.append(product)
+            frontier = fresh
+        return found
+
+    rotation_of = {int(index): np.round(np.asarray(rotation, dtype=np.float64)) for index, rotation in operations}
+    by_rotation = {key(rotation, False)[0]: index for index, rotation in rotation_of.items()}
+    inverse_reciprocal = np.linalg.inv(np.asarray(reciprocal, dtype=np.float64))
+    # every mesh point: its representative, the operation of its image and its label (reciprocal coordinates)
+    points = {
+        found: (int(rep), int(index), bool(conjugate), np.asarray(label, dtype=np.float64) @ inverse_reciprocal)
+        for found, (rep, index, conjugate, label) in covered.items()
+    }
+    group = closure([(rotation_of[index], conjugate) for _rep, index, conjugate, _label in points.values()])
+    needed: dict = {}
+    extra: dict = {}
+    for rep, fraction in enumerate(fractions):
+        star = [value for value in points.values() if value[0] == rep]
+        members = []
+        for rotation, conjugate in group.values():
+            for _rep, index, flipped, label in star:
+                image = (-1.0 if conjugate else 1.0) * (rotation @ label)
+                target = mesh_index(image)
+                if target is None or target not in points:
+                    continue
+                _r, index_to, flipped_to, _label = points[target]
+                h = np.round(np.linalg.inv(rotation_of[index_to]) @ rotation @ rotation_of[index])
+                members.append((h, (flipped_to != conjugate) != flipped))
+        # (the group the h generate: the average runs over a whole group)
+        found: dict = {}
+        for name, (h, h_conjugate) in closure(members).items():
+            if name == key(np.eye(3), False):
+                continue
+            operation = by_rotation.get(key(h, False)[0])
+            moved = (-1.0 if h_conjugate else 1.0) * (h @ fraction)
+            steps = np.round(moved - fraction)
+            if operation is None or np.max(np.abs(moved - fraction - steps)) > 1.0e-6:
+                continue
+            found[name] = (int(operation), bool(h_conjugate), tuple(int(v) for v in steps))
+        needed[rep] = tuple(found[name] for name in sorted(found))
+        for operation, _conjugate, _steps in needed[rep]:
+            if operation >= 0 and operation not in gathers and operation not in extra:
+                mapped = _image_row(symmetry, images, operation)
+                gather = np.empty(mapped.size, dtype=_gather_type(mapped.size))
+                gather[mapped] = np.arange(mapped.size, dtype=gather.dtype)
+                extra[operation] = gather
+    return needed, extra
+
+
+#: ``PARSEC_HYBRID_IMAGE_PAIRS``: ``on`` (default, since 2026-11-21) solves a pair of an image source of a wedge and
+#: its mirror pair (:class:`MeshStars`) by one transform where the pair potentials keep the operation; ``off`` solves
+#: both, as before, bit for bit.
+IMAGE_PAIRS_ENV = "PARSEC_HYBRID_IMAGE_PAIRS"
+
+
+def image_pairs_setting() -> bool:
+    """Whether the mirror pairs of the image sources of a wedge are solved once (``PARSEC_HYBRID_IMAGE_PAIRS``).
+
+    ``on`` (default): the pair ``(t, n | i, m)`` of an image source ``i`` (``P_g u_r``) and the pair
+    ``(r, m | j, n)`` of its mirror source ``j`` (``P_(g^-1) u_t``, :attr:`MeshStars.mirrors`) come from one
+    transform (the second potential is the first turned by ``g^-1`` and conjugated), where a test of the pair
+    potentials shows that they keep the operation to round-off (:func:`image_pair_relation_holds`); the energies are
+    those of ``off`` to round-off.  Only pairs of two occupied states have mirrors (the target of the mirror is the
+    source column).  ``off``: every pair of an image source is solved, as before."""
+
+    value = os.environ.get(IMAGE_PAIRS_ENV, "on").strip().lower() or "on"
+    if value not in ("on", "off"):
+        raise ValueError(f"{IMAGE_PAIRS_ENV} must be on or off, got {value!r}")
+    return value == "on"
+
+
+def _wave_vector_key(q) -> tuple:
+    """A cache key of a wave vector (Cartesian bohr^-1), far below any mesh spacing."""
+
+    return tuple(np.round(np.asarray(q, dtype=np.float64).reshape(3) / K_TOLERANCE).astype(np.int64).tolist())
+
+
+def _relation_cache(potentials) -> dict:
+    """The tested relations of the mirror pairs of ``potentials`` (kept with them for the run: the kernel is fixed)."""
+
+    found = getattr(potentials, "_image_pair_relations", None)
+    if found is None:
+        found = {}
+        try:
+            potentials._image_pair_relations = found
+        except AttributeError:  # a stand-in without attributes of its own tests again at every application
+            pass
+    return found
+
+
+#: The largest relative deviation of the test of :func:`image_pair_relation_holds` that counts as round-off.
+IMAGE_PAIR_RELATION_TOLERANCE = 1.0e-10
+#: The seed of its test density (every process and device draws the same one).
+IMAGE_PAIR_RELATION_SEED = 20261121
+
+
+def image_pair_test_density(size: int) -> np.ndarray:
+    """The complex test density of :func:`image_pair_relation_holds` (``size`` grid points, a fixed seed)."""
+
+    generator = np.random.default_rng(IMAGE_PAIR_RELATION_SEED)
+    return generator.standard_normal(int(size)) + 1j * generator.standard_normal(int(size))
+
+
+def image_pair_relation_holds(solve, density, q_first, q_mirror, gather, conjugate: bool, xp=np) -> bool:
+    """Whether ``solve(P conj(rho), q_mirror) = P conj(solve(rho, q_first))`` (``conjugate``: without the two
+    conjugations) holds to round-off for the test density ``density`` (a grid vector, :func:`image_pair_test_density`),
+    ``P v = v[gather]`` (the operation ``g^-1`` of a mirror source, :attr:`MeshStars.mirrors`).
+
+    ``solve(rows, q)`` returns the potentials of ``(points, 1)`` densities (the pair solver of the run, on ``xp``).  The
+    relation holds where ``K(q_mirror + G)`` is ``K(q_first + G')`` at the turned frequencies, which an isotropic kernel
+    with symmetric Nyquist planes gives for operations that permute and flip the axes of the FFT box; a random density
+    tests every frequency at once."""
+
+    rho = xp.asarray(density).reshape(-1, 1)
+    first = solve(rho.copy(), q_first)
+    if conjugate:
+        turned = xp.ascontiguousarray(rho[gather])
+        expected = first[gather]
+    else:
+        turned = xp.ascontiguousarray(xp.conj(rho)[gather])
+        expected = xp.conj(first)[gather]
+    direct = solve(turned, q_mirror)
+    scale = float(xp.max(xp.abs(direct)))
+    deviation = float(xp.max(xp.abs(direct - expected)))
+    return bool(scale > 0.0 and deviation <= IMAGE_PAIR_RELATION_TOLERANCE * scale)
+
+
+@dataclass(frozen=True)
 class BlochOrbitalSet:
     """The Bloch factors of one spin channel (or of both, ``spin_weight`` 2) at the k-points solved.
 
@@ -405,7 +823,10 @@ class BlochOrbitalSet:
     weights (``2/N``, or ``1/N`` where ``partners`` is false: ``-k = k``
     modulo a reciprocal lattice vector).  ``orbitals[t]`` is the ``(points,
     states)`` complex block of k-point ``t`` and ``occupations[t]`` its
-    occupations (``[0, 1]`` per spin).
+    occupations (``[0, 1]`` per spin).  ``stars`` (:class:`MeshStars`) makes
+    the k-points an irreducible wedge of the mesh under operations of the grid
+    as well (``PARSEC_HYBRID_KPOINT_WEDGE``): the weights are those of the
+    stars, and the points of the mesh are the images of the representatives.
     """
 
     k_points: np.ndarray
@@ -415,28 +836,75 @@ class BlochOrbitalSet:
     spin_weight: float
     partners: np.ndarray
     mesh_size: int
+    stars: MeshStars | None = None
 
-    def sources(self, occupation_threshold: float = OCCUPATION_THRESHOLD):
-        """``(k', occupied columns of u_k', their occupations)`` of every point of the full mesh."""
+    @property
+    def point_counts(self) -> np.ndarray:
+        """The points of the mesh each k-point stands for (its share of the norm of the outer DIIS)."""
 
+        if self.stars is not None:
+            return np.asarray(self.stars.point_counts, dtype=np.float64)
+        return np.where(np.asarray(self.partners, dtype=bool), 2.0, 1.0)
+
+    def mesh_sources(self) -> tuple:
+        """``(rep, operation, conjugate, k')`` of every point of the mesh (operation -1: the representative or its
+        partner ``-k``; see :class:`MeshStars`)."""
+
+        if self.stars is not None:
+            return tuple(self.stars.sources)
+        found = []
+        for rep, k_point in enumerate(self.k_points):
+            found.append((rep, -1, False, np.asarray(k_point, dtype=np.float64)))
+            if self.partners[rep]:
+                found.append((rep, -1, True, -np.asarray(k_point, dtype=np.float64)))
+        return tuple(found)
+
+    def sources(self, occupation_threshold: float | None = None):
+        """``(k', occupied columns of u_k', their occupations)`` of every point of the full mesh.
+
+        ``occupation_threshold`` ``None``: :func:`~parsec_python.V_xc.exact_exchange.exchange_occupation_threshold`."""
+
+        if occupation_threshold is None:
+            occupation_threshold = exchange_occupation_threshold()
         sources = []
-        for t, (k_point, block, values) in enumerate(zip(self.k_points, self.orbitals, self.occupations)):
+        for rep, operation, conjugate, k_source in self.mesh_sources():
+            values = self.occupations[rep]
             occupied = np.flatnonzero(np.asarray(values) > occupation_threshold)
             if not occupied.size:
                 continue
-            columns = np.ascontiguousarray(block[:, occupied])
+            columns = np.ascontiguousarray(self.orbitals[rep][:, occupied])
+            if self.stars is not None:
+                columns = np.ascontiguousarray(self.stars.rotated(columns, operation, conjugate))
+            elif conjugate:
+                columns = np.conj(columns)
             weights = np.asarray(values, dtype=np.float64)[occupied]
-            sources.append((np.asarray(k_point, dtype=np.float64), columns, weights))
-            if self.partners[t]:
-                sources.append((-np.asarray(k_point, dtype=np.float64), np.conj(columns), weights))
+            sources.append((np.asarray(k_source, dtype=np.float64), columns, weights))
         return sources
 
 
-def bloch_orbital_set(k_points, weights, orbitals, occupations, spin_weight: float, box: GridBox) -> BlochOrbitalSet:
-    """A :class:`BlochOrbitalSet`, checked to be a time-reversal-reduced uniform mesh."""
+def bloch_orbital_set(
+    k_points, weights, orbitals, occupations, spin_weight: float, box: GridBox, stars: MeshStars | None = None
+) -> BlochOrbitalSet:
+    """A :class:`BlochOrbitalSet`, checked to be a time-reversal-reduced uniform mesh, or with ``stars`` the
+    irreducible wedge those describe (checked by :func:`mesh_stars`)."""
 
     k_points = np.atleast_2d(np.asarray(k_points, dtype=np.float64))
     weights = np.asarray(weights, dtype=np.float64)
+    if stars is not None:
+        expected = np.asarray(stars.point_counts, dtype=np.float64) / float(stars.mesh_size)
+        if weights.shape != (k_points.shape[0],) or not np.allclose(weights, expected, rtol=0.0, atol=1.0e-10):
+            raise NotImplementedError("the weights of the k-points are not those of the stars of the wedge")
+        blocks = tuple(np.asarray(block, dtype=np.complex128) for block in orbitals)
+        values = tuple(np.asarray(item, dtype=np.float64) for item in occupations)
+        if len(blocks) != k_points.shape[0] or len(values) != k_points.shape[0]:
+            raise ValueError("one orbital block and one set of occupations per k-point are needed")
+        for block, item in zip(blocks, values):
+            if block.ndim != 2 or block.shape[0] != box.size or item.shape != (block.shape[1],):
+                raise ValueError("the orbital blocks must have shape (grid points, states) with one occupation per state")
+        return BlochOrbitalSet(
+            k_points, weights, blocks, values, float(spin_weight), np.asarray(stars.partners, dtype=bool),
+            int(stars.mesh_size), stars,
+        )
     partners = time_reversal_partners(k_points, box.reciprocal)
     mesh_size = int(np.sum(np.where(partners, 2, 1)))
     expected = np.where(partners, 2.0, 1.0) / float(mesh_size)
@@ -482,10 +950,74 @@ class BlochExchangeApplication:
     pair_solves: int
     poisson_seconds: float
     seconds: float
+    #: ``(targets with a group, targets, largest leakage, largest change of a density matrix)`` of the little groups
+    #: of this application (``PARSEC_HYBRID_LITTLE_GROUPS``), ``None`` without a plan.
+    little_groups: tuple | None = None
 
     @property
     def has_electrons(self) -> bool:
         return any(len(columns) for columns in self.occupied)
+
+
+def _partial(partial: list, target: int, results: list) -> np.ndarray:
+    """The part ``Y = Vt U`` of ``target`` that its little group averages (made on first use, the shape of ``W``)."""
+
+    if partial[target] is None:
+        partial[target] = np.zeros_like(results[target])
+    return partial[target]
+
+
+def _little_group_application(orbital_set, potentials, wanted, occupied, relations, budget=None):
+    """The :class:`parsec_python.V_xc.bloch_little_groups.LittleGroupApplication` of one host application, or
+    ``None`` (no plan or ``PARSEC_HYBRID_LITTLE_GROUPS=off``)."""
+
+    stars = orbital_set.stars
+    lazy = None if stars is None else getattr(stars, "little_groups", None)
+    if lazy is None:
+        return None
+    from .bloch_little_groups import (
+        LittleGroupApplication,
+        little_group_gate,
+        little_groups_setting,
+        prepare_application,
+        resolved_plan,
+    )
+
+    if little_groups_setting() == "off":
+        return None
+    box = potentials.box
+    points = None if budget is None else int(np.prod(potentials.fft_shape))
+    # (decided before the plan is made: a build that cannot take the groups never makes it)
+    may, note = little_group_gate(budget, points, wanted, occupied, orbital_set.mesh_sources())
+    if not may:
+        return LittleGroupApplication([None] * len(orbital_set.orbitals), None, note=note)
+    plan = resolved_plan(lazy)
+    if plan is None:
+        return None
+
+    def relation(first, second, element) -> bool:
+        rotation = tuple(int(value) for value in np.rint(plan.rotations[element]).astype(np.int64).ravel())
+        key = ("little group", _wave_vector_key(first), _wave_vector_key(second), rotation)
+        if key not in relations:
+            relations[key] = image_pair_relation_holds(
+                potentials.solve, image_pair_test_density(box.size), first, second, plan.gathers[element], True
+            )
+        return relations[key]
+
+    return prepare_application(
+        lambda block: np,
+        plan,
+        orbital_set.orbitals,
+        orbital_set.occupations,
+        wanted,
+        occupied,
+        orbital_set.mesh_sources(),
+        orbital_set.k_points,
+        relation,
+        lambda block: plan.gathers,
+        budget=budget,
+        points=points,
+    )
 
 
 def apply_bloch_exchange(
@@ -495,8 +1027,10 @@ def apply_bloch_exchange(
     columns: str = "all",
     known: BlochExchangeApplication | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
-    occupation_threshold: float = OCCUPATION_THRESHOLD,
+    occupation_threshold: float | None = None,
     pair_symmetry: bool = True,
+    image_pairs: bool | None = None,
+    little_group_budget=None,
 ) -> BlochExchangeApplication:
     """``W_t = V_x U_t`` for every k-point ``t`` of ``orbital_set`` (see the module).
 
@@ -514,10 +1048,24 @@ def apply_bloch_exchange(
     Nyquist planes of the kernel averaged).  With the source ``(r, m)`` at
     ``-k_r`` (``conj(u)``) and the source ``(t, n)`` at ``-k_t`` the density
     ``u_rm u_tn`` and ``q = k_t + k_r`` are the same: the potential is ``w``.
-    ``False`` solves every pair (the reference of the check).
+    ``False`` solves every pair (the reference of the check).  ``image_pairs``
+    (``None``: :func:`image_pairs_setting`) extends this to the image sources
+    of a wedge whose mirror source is in the list (:attr:`MeshStars.mirrors`):
+    the mirror pair gets ``P_(g^-1)`` of the term the identity's partner would
+    get, where :func:`image_pair_relation_holds`.  A wedge with the little groups of its targets
+    (``MeshStars.little_groups``, ``PARSEC_HYBRID_LITTLE_GROUPS=auto``) solves the pairs of each target with one
+    source of every orbit of its group, weighted by the orbit's points, and averages them over the group
+    (:mod:`parsec_python.V_xc.bloch_little_groups`); a mirror is solved once only where both of its blocks are kept.
+    ``occupation_threshold``
+    (``None``: :func:`~parsec_python.V_xc.exact_exchange.exchange_occupation_threshold`)
+    is the occupation a source must exceed.  ``little_group_budget`` ``(tolerance, |E_x|)`` (the engine's: the Fock
+    loop's tolerance of the unscaled exchange energy and the last build's ``|E_x|``) sets how closed the orbitals must
+    be (:func:`parsec_python.V_xc.bloch_little_groups.prepare_application`).
     """
 
     started = perf_counter()
+    if occupation_threshold is None:
+        occupation_threshold = exchange_occupation_threshold()
     batch_size = int(batch_size)
     if batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
@@ -545,13 +1093,31 @@ def apply_bloch_exchange(
         target_lists.append([column for column in wanted if column not in done])
     target_sets = [set(items) for items in target_lists]
     occupied_sets = [set(items) for items in occupied_columns]
-    # The points of the full mesh with occupied states: (rep, sign), +k_r with u, -k_r (a partner) with conj(u).
+    # The points of the full mesh with occupied states: (rep, sign, operation, k'), +k_r with u, -k_r (a partner)
+    # with conj(u); on a wedge (orbital_set.stars) also the images of the representatives under the operations of
+    # the grid (their rows permuted, conjugated where the sign is negative).
     sources = []
-    for r in range(count):
+    for source_index, (r, operation, conjugate, k_source) in enumerate(orbital_set.mesh_sources()):
         if occupied_columns[r]:
-            sources.append((r, 1))
-            if orbital_set.partners[r]:
-                sources.append((r, -1))
+            sources.append((r, -1 if conjugate else 1, int(operation), np.asarray(k_source, dtype=np.float64), source_index))
+    listed = orbital_set.mesh_sources()
+    # the mirrors of the image sources (MeshStars.mirrors) whose pair potentials keep the operation
+    if image_pairs is None:
+        image_pairs = image_pairs_setting()
+    mirrors = (
+        dict(orbital_set.stars.mirrors) if (pair_symmetry and image_pairs and orbital_set.stars is not None) else {}
+    )
+    relations = _relation_cache(potentials)
+    # the little groups of the targets (PARSEC_HYBRID_LITTLE_GROUPS): the weights of the sources of each column and
+    # whether its pairs go to the part the group averages (partial[t]); None: every source, as before
+    groups = _little_group_application(
+        orbital_set, potentials, target_lists, occupied_columns, relations, little_group_budget
+    )
+    little_groups = None if groups is None else groups.record
+    if groups is not None and not groups.active:
+        groups = None
+    partial = [None] * count
+    identity_sources = {(item[0], bool(item[2])): index for index, item in enumerate(listed) if int(item[1]) < 0}
     covered: set = set()
     pair_solves = 0
     poisson_seconds = 0.0
@@ -562,30 +1128,67 @@ def apply_bloch_exchange(
             continue
         block = orbital_set.orbitals[t]
         k_point = np.asarray(orbital_set.k_points[t], dtype=np.float64)
-        for r, sign in sources:
+        for r, sign, operation, k_source, source_index in sources:
             columns_r = list(occupied_columns[r])
             source_block = orbital_set.orbitals[r][:, columns_r]
-            if sign < 0:
+            if orbital_set.stars is not None:
+                source_block = orbital_set.stars.rotated(source_block, operation, sign < 0)
+            elif sign < 0:
                 source_block = np.conj(source_block)
             source_occupations = orbital_set.occupations[r][columns_r]
-            q = k_point - sign * np.asarray(orbital_set.k_points[r], dtype=np.float64)
-            # (target column n, source position j, mirrored pair or None)
+            q = k_point - k_source
+            # the mirror source of an image source (its pairs' partners turned by its operation), or None
+            mirror_source = mirrors.get((t, source_index)) if operation >= 0 else None
+            if mirror_source is not None:
+                _rep, mirror_operation, _conjugate, mirror_label = listed[mirror_source]
+                gather = orbital_set.stars.gathers[int(mirror_operation)]
+                q_mirror = np.asarray(orbital_set.k_points[r], dtype=np.float64) - np.asarray(mirror_label)
+                key = (_wave_vector_key(q), _wave_vector_key(q_mirror), int(mirror_operation), sign < 0)
+                if key not in relations:
+                    relations[key] = image_pair_relation_holds(
+                        potentials.solve, image_pair_test_density(box.size), q, q_mirror, gather, sign < 0
+                    )
+                if not relations[key]:
+                    mirror_source = None
+            # (target column n, source position j, mirrored pair or None, weight, averaged)
             pairs = []
             for n in targets:
+                weight, averaged = (1.0, False) if groups is None else groups.weight(
+                    t, source_index, n, n in occupied_sets[t]
+                )
+                if weight == 0.0:
+                    continue
                 for j, m in enumerate(columns_r):
-                    if (t, n, r, sign, m) in covered:
+                    if (t, n, r, sign, operation, m) in covered:
                         continue
                     mirror = None
                     if (
                         pair_symmetry
+                        and operation < 0
                         and n in occupied_sets[t]
                         and m in target_sets[r]
                         and not (r == t and m == n)
                         and (sign > 0 or orbital_set.partners[t])
                     ):
-                        mirror = (r, m, t, sign, n)
-                        covered.add(mirror)
-                    pairs.append((n, j, mirror))
+                        mirror = (r, m, t, sign, -1, n)
+                        mirror_index = identity_sources.get((t, sign < 0))
+                    elif (
+                        mirror_source is not None
+                        and n in occupied_sets[t]
+                        and m in target_sets[r]
+                        and not (r == t and m == n and mirror_source == source_index)
+                    ):
+                        mirror = (r, m, t, sign, int(listed[mirror_source][1]), n)
+                        mirror_index = mirror_source
+                    if mirror is not None:
+                        # (the mirror's own block: its weight, and none where its source is left out there)
+                        mirror_weight = (1.0, False) if groups is None else groups.weight(r, mirror_index, m, True)
+                        if mirror_weight[0] == 0.0:
+                            mirror = None
+                        else:
+                            covered.add(mirror)
+                            mirror = mirror + mirror_weight
+                    pairs.append((n, j, mirror, weight, averaged))
             for begin in range(0, len(pairs), batch_size):
                 batch = pairs[begin : begin + batch_size]
                 first = np.fromiter((pair[0] for pair in batch), dtype=np.int64, count=len(batch))
@@ -597,18 +1200,47 @@ def apply_bloch_exchange(
                 poisson_seconds += perf_counter() - solve_started
                 contributions = source_block[:, second] * solved
                 contributions *= (-scale * source_occupations[second])[None, :]
-                for index, (n, _, mirror) in enumerate(batch):
-                    results[t][:, n] += contributions[:, index]
+                for index, (n, _, mirror, weight, averaged) in enumerate(batch):
+                    into = results[t] if not averaged else _partial(partial, t, results)
+                    if weight == 1.0:
+                        into[:, n] += contributions[:, index]
+                    else:
+                        into[:, n] += weight * contributions[:, index]
                     if mirror is None:
                         continue
-                    # W_r[:, m] -= (1/N) f_tn s_tn w', s_tn = u_tn (w' = conj(w)) or conj(u_tn) (w' = w)
-                    _, m, _, _, _ = mirror
+                    # W_r[:, m] -= (1/N) f_tn s_tn w', s_tn = u_tn (w' = conj(w)) or conj(u_tn) (w' = w); the mirror
+                    # of an image source turns the term by the operation of its mirror source (P_(g^-1))
+                    m = mirror[1]
                     if sign > 0:
                         term = block[:, n] * np.conj(solved[:, index])
                     else:
                         term = np.conj(block[:, n]) * solved[:, index]
-                    results[r][:, m] -= (scale * orbital_set.occupations[t][n]) * term
+                    if mirror[4] >= 0:
+                        term = term[orbital_set.stars.gathers[mirror[4]]]
+                    factor = scale * orbital_set.occupations[t][n]
+                    if mirror[6] != 1.0:
+                        factor = factor * mirror[6]
+                    (results[r] if not mirror[7] else _partial(partial, r, results))[:, m] -= factor * term
                 pair_solves += len(batch)
+    if groups is not None:
+        from .bloch_little_groups import symmetrized
+
+        # W = (1/|H|) sum_h P_h Y D(h)^H of the columns each group averages, added to the sources summed one by one
+        for t, item in enumerate(groups.targets):
+            if item is None or partial[t] is None:
+                continue
+            wanted = set(target_lists[t])
+            sets = [list(item.closed)]
+            if item.occupied_weights is not None:
+                sets.append([column for column in occupied_columns[t] if column in wanted])
+            for columns_t in sets:
+                columns_t = [int(column) for column in columns_t if int(column) in wanted]
+                if not columns_t:
+                    continue
+                results[t][:, columns_t] += symmetrized(
+                    np, partial[t][:, columns_t], orbital_set.orbitals[t], columns_t, item.operations,
+                    groups.plan.gathers,
+                )
     applied = results
     done_columns = [tuple(sorted(done | set(targets))) for done, targets in zip(done_sets, target_lists)]
     complete = all(set(occupied) <= set(done) for occupied, done in zip(occupied_columns, done_columns))
@@ -631,6 +1263,7 @@ def apply_bloch_exchange(
         pair_solves=pair_solves + (0 if known is None else known.pair_solves),
         poisson_seconds=poisson_seconds + (0.0 if known is None else known.poisson_seconds),
         seconds=perf_counter() - started + (0.0 if known is None else known.seconds),
+        little_groups=little_groups,
     )
 
 
@@ -672,8 +1305,39 @@ class BlochCompressedExchange:
         return factor * np.einsum("ij,ij->j", overlaps.conj(), overlaps).real
 
 
+#: Where the Cholesky factorization of the exchange matrix ``M = -U^H V_x U`` of a k-point fails, its eigenvalues
+#: below this share of the largest are its null space (:func:`ace_range_projectors`), and an eigenvalue below
+#: ``-ACE_NEGATIVE_SHARE`` times the largest refuses it (not semidefinite beyond round-off).
+ACE_RANGE_CUTOFF = 1.0e-10
+ACE_NEGATIVE_SHARE = 1.0e-8
+
+
+def ace_range_projectors(xp, overlap, applied):
+    """``xi = W V_r L_r^-1/2`` of the eigenpairs ``(L_r, V_r)`` of the Hermitian ``overlap`` (``M``) above
+    :data:`ACE_RANGE_CUTOFF` of the largest, so that ``xi xi^H = W M^+ W^H``; ``None`` where ``M`` has an eigenvalue
+    below ``-ACE_NEGATIVE_SHARE`` of the largest, or none above zero.
+
+    The ACE of a semidefinite ``M`` that is singular (a Cholesky factorization fails): for a pair kernel that is
+    positive semidefinite, ``V_x <= 0``, so ``u^H M u = -<U u|V_x|U u> = 0`` gives ``V_x U u = W u = 0``, and
+    ``-W M^+ W^H`` is the exchange on the span of ``U`` as ``-W M^-1 W^H`` is where ``M`` is definite.  It happens where
+    no occupied state of the mesh has a pair density with a block that the kernel does not take out (an H atom in a
+    cell on a 2x2x2 mesh with only its Gamma level filled in one channel: the extrapolated kernel keeps no element at
+    ``q = 0`` but the singular one, and ``M`` of the Gamma block has rank one)."""
+
+    values, vectors = xp.linalg.eigh(overlap)
+    host = np.asarray(values.get() if hasattr(values, "get") else values, dtype=np.float64)
+    top = float(host[-1]) if host.size else 0.0
+    if not top > 0.0 or float(host[0]) < -ACE_NEGATIVE_SHARE * top:
+        return None
+    kept = np.flatnonzero(host > ACE_RANGE_CUTOFF * top)
+    index = xp.asarray(kept)
+    scaled = vectors[:, index] / xp.sqrt(xp.asarray(host[kept]))[None, :]
+    return applied @ scaled
+
+
 def compress_bloch_exchange(orbitals: np.ndarray, applied: np.ndarray, *, fraction: float = 1.0) -> BlochCompressedExchange:
-    """``V_ACE`` of one k-point from ``W = V_x U`` (every column applied)."""
+    """``V_ACE`` of one k-point from ``W = V_x U`` (every column applied); where ``M`` is singular, that of its range
+    (:func:`ace_range_projectors`)."""
 
     orbitals = np.asarray(orbitals, dtype=np.complex128)
     applied = np.asarray(applied, dtype=np.complex128)
@@ -686,10 +1350,13 @@ def compress_bloch_exchange(orbitals: np.ndarray, applied: np.ndarray, *, fracti
     try:
         lower = np.linalg.cholesky(overlap)
     except np.linalg.LinAlgError as error:
-        raise np.linalg.LinAlgError(
-            "the exchange matrix M = -U^H V_x U of a k-point is not positive definite; ACE needs orbitals "
-            "that overlap the occupied ones"
-        ) from error
+        projectors = ace_range_projectors(np, overlap, applied)
+        if projectors is None:
+            raise np.linalg.LinAlgError(
+                "the exchange matrix M = -U^H V_x U of a k-point is not positive semidefinite; ACE needs orbitals "
+                "that overlap the occupied ones"
+            ) from error
+        return BlochCompressedExchange(np.ascontiguousarray(projectors), float(fraction), asymmetry)
     # xi = W L^-H  <=>  xi^H = L^-1 W^H.
     projectors = solve_triangular(lower, applied.conj().T, lower=True).conj().T
     return BlochCompressedExchange(np.ascontiguousarray(projectors), float(fraction), asymmetry)
@@ -699,10 +1366,11 @@ def bloch_band_energy(operators: Sequence, orbital_set: BlochOrbitalSet) -> floa
     """``E_x(P, P0) = (s/2) sum_t w_t sum_n f_nt <u_nt|V_ACE_t|u_nt>`` (Ry, unscaled) of ``orbital_set``."""
 
     total = 0.0
+    threshold = exchange_occupation_threshold()
     for t, (operator, block, values) in enumerate(zip(operators, orbital_set.orbitals, orbital_set.occupations)):
         if operator is None:
             continue
-        occupied = np.flatnonzero(values > OCCUPATION_THRESHOLD)
+        occupied = np.flatnonzero(values > threshold)
         if not occupied.size:
             continue
         expectation = operator.expectation_values(block[:, occupied], scaled=False)
@@ -716,6 +1384,8 @@ __all__ = [
     "BlochOrbitalSet",
     "DEFAULT_BATCH_SIZE",
     "GridBox",
+    "IMAGE_PAIRS_ENV",
+    "MeshStars",
     "PeriodicPairPoisson",
     "PeriodicPairPotentials",
     "apply_bloch_exchange",
@@ -723,7 +1393,11 @@ __all__ = [
     "bloch_orbital_set",
     "compress_bloch_exchange",
     "fft_workers",
+    "image_pair_relation_holds",
+    "image_pair_test_density",
+    "image_pairs_setting",
     "kernel_coefficients",
+    "mesh_stars",
     "periodic_exchange_kernel",
     "periodic_pair_solver",
     "time_reversal_partners",

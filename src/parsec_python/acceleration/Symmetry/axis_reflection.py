@@ -86,6 +86,59 @@ def unequal_step_grid(grid) -> bool:
     return bool(np.all(np.abs(lattice - np.diag(np.diag(lattice))) <= 1.0e-10) and np.all(np.diag(lattice) > 0.0))
 
 
+_SLAB_WIRE_SWITCH = "PARSEC_SLAB_WIRE_SECTORS"
+
+
+def slab_wire_sectors_setting() -> str:
+    """``PARSEC_SLAB_WIRE_SECTORS``: ``auto`` (the default since 2026-11-23) gives a wire or slab
+    (``Boundary_Conditions: wire`` or ``slab`` on the Fortran-derived routines) whose periodic vectors lie along the
+    Cartesian axes the sectors of its point group about the origin (:func:`confined_grid`): the signed permutations
+    that map its atoms modulo the periodic lattice and its grid (the cylinder or slab of points) onto themselves, the
+    mirror ``z -> -z`` of a slab among them, where the driver's route and size floor take it
+    (``driver._wire_slab_sector_refusal``); ``off`` keeps every wire or slab at the Gamma point on the full grid, as
+    before."""
+
+    value = os.environ.get(_SLAB_WIRE_SWITCH, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{_SLAB_WIRE_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def confined_grid(grid) -> bool:
+    """Whether ``grid`` is the grid of a wire or slab (:class:`parsec_python.Grid.confined.ConfinedPeriodicGrid`)."""
+
+    return bool(getattr(grid, "is_confined_periodic", False))
+
+
+def confined_axis_grid(grid) -> bool:
+    """Whether ``grid`` is the grid of a wire or slab whose periodic vectors lie along the Cartesian axes (``a1 = (a, 0,
+    0)``, a slab's ``a2 = (0, b, 0)``): its grid axes are the Cartesian axes, one step per axis
+    (``spacings``), so the Cartesian signed permutations act on its integer points as they act on the positions."""
+
+    if not confined_grid(grid):
+        return False
+    lattice = np.asarray(grid.cell.lattice_vectors, dtype=np.float64)
+    return bool(np.all(np.abs(lattice - np.diag(np.diag(lattice))) <= 1.0e-10) and np.all(np.diag(lattice) > 0.0))
+
+
+#: the period of a confined axis of a wire or slab in the matching of atom images: no image wraps along it
+_CONFINED_PERIOD_FACTOR = 64.0
+
+
+def _confined_period(grid) -> np.ndarray:
+    """The matching period of the axes of a wire or slab: the cell sides along the periodic axes, and along a confined
+    axis a length far beyond the domain (``_CONFINED_PERIOD_FACTOR`` times its radius plus the reach of the atoms),
+    within which an image and its atom are never brought together by a wrap.  The atoms of a wire or slab lie inside
+    its cylinder or slab (``isolat``), so their differences along a confined axis are below twice the radius."""
+
+    lattice = np.asarray(grid.cell.lattice_vectors, dtype=np.float64)
+    periodicity = int(grid.periodicity)
+    radius = float(grid.confinement_radius)
+    period = np.diag(lattice).astype(np.float64, copy=True)
+    period[periodicity:] = _CONFINED_PERIOD_FACTOR * (radius + 1.0)
+    return np.ascontiguousarray(period)
+
+
 def _lattice_period(grid) -> np.ndarray | None:
     """The side lengths of the cell of a periodic grid, or ``None`` for a cluster grid.
 
@@ -95,10 +148,23 @@ def _lattice_period(grid) -> np.ndarray | None:
     full grid.  A cell of that shape whose grid steps differ between the axes (:func:`unequal_step_grid`) is taken
     under ``PARSEC_PERIODIC_UNEQUAL_STEPS=auto``: :func:`_integer_signed_permutation_parameters` exchanges only axes
     of the same count and side, so every operation it admits maps the grid onto itself.
+
+    A wire or slab whose periodic vectors lie along the axes (:func:`confined_axis_grid`) is taken under
+    ``PARSEC_SLAB_WIRE_SECTORS=auto``: its sides along the periodic axes and, along a confined one, a length no
+    image of an atom wraps by (:func:`_confined_period`); its integer points do not wrap along a confined axis, where
+    an image outside the cylinder or slab refuses the operation (``rows_for_integer_coordinates``).
     """
 
     if not (hasattr(grid, "cell") and hasattr(grid, "points_per_axis")):
         return None
+    if confined_grid(grid):
+        if not confined_axis_grid(grid):
+            raise ValueError(
+                "point-group sectors of a wire or slab need its periodic vectors along the Cartesian axes"
+            )
+        if slab_wire_sectors_setting() != "auto":
+            raise ValueError("point-group sectors of a wire or slab are off (PARSEC_SLAB_WIRE_SECTORS=off)")
+        return _confined_period(grid)
     if tuple(getattr(grid, "boundary_modes", ())) != ("wrap", "wrap", "wrap"):
         raise ValueError("point-group sectors of a periodic grid need a bulk cell (periodic along three axes)")
     lattice = np.asarray(grid.cell.lattice_vectors, dtype=np.float64)
@@ -133,8 +199,20 @@ def _folded(points: np.ndarray, period: np.ndarray) -> np.ndarray:
 _MATCHING_TREES: "OrderedDict[tuple, object]" = OrderedDict()
 _MATCHING_TREES_LOCK = Lock()
 _MATCHING_TREE_CAPACITY = 8
-# queries of the matching trees on every core (the answers do not depend on it)
+# Queries of the matching trees of at least _PARALLEL_QUERY_POINTS points run on every core, smaller ones on the
+# calling thread (the answers do not depend on it).  scipy starts os.cpu_count() threads for every query with
+# workers=-1 (128 on a Perlmutter GPU node): a detection asks thousands of small queries.  On an A100 node
+# (2026-11-19, diamond 6^3 / 10^3 / 16^3 / 22^3) the CellGroup took 1.78 / 1.88 / 2.13 / 2.50 s on every core and
+# 0.37 / 0.52 / 0.98 / 1.36 s with this threshold, check_sector_atoms 0.40 / 0.43 / 0.68 / 1.27 s and
+# 0.055 / 0.27 / 0.68 / 1.21 s; 4,096 was slower at 10^3, 32,768 and above at 16^3.
 _QUERY_WORKERS = -1
+_PARALLEL_QUERY_POINTS = 1 << 14
+
+
+def _query_workers(points: int) -> int:
+    """The ``workers`` of a k-d tree query of ``points`` points (see ``_PARALLEL_QUERY_POINTS``)."""
+
+    return _QUERY_WORKERS if int(points) >= _PARALLEL_QUERY_POINTS else 1
 
 
 def _matching_tree(candidates: np.ndarray, period: np.ndarray | None):
@@ -184,7 +262,9 @@ def _threshold_neighbours(
 
     radius = tolerance * (1.0 + 1.0e-9) + 1.0e-12
     queries = transformed if period is None else _folded(transformed, period)
-    proposals = _matching_tree(candidates, period).query_ball_point(queries, radius, workers=_QUERY_WORKERS)
+    proposals = _matching_tree(candidates, period).query_ball_point(
+        queries, radius, workers=_query_workers(queries.shape[0])
+    )
     adjacency = []
     for row, proposed in enumerate(proposals):
         columns = np.sort(np.asarray(proposed, dtype=np.int64))
@@ -217,7 +297,7 @@ def _single_partner_matching(
     queries = transformed if period is None else _folded(transformed, period)
     # A neighbour that does not exist inside the radius has infinite distance.
     proposed, nearest = _matching_tree(candidates, period).query(
-        queries, k=2, distance_upper_bound=radius, workers=_QUERY_WORKERS
+        queries, k=2, distance_upper_bound=radius, workers=_query_workers(queries.shape[0])
     )
     if np.any(np.isfinite(proposed[:, 1])):
         return None
@@ -374,6 +454,10 @@ class _RowOrderTable:
     def _examine(self) -> None:
         self._examined = True
         grid = self._grid
+        if confined_grid(grid):
+            # A wire or slab wraps its periodic axes, which a window of the table does not: the gather through
+            # rows_for_integer_coordinates maps its rows.
+            return
         lookup = np.asarray(grid.lookup)
         if lookup.ndim != 3 or len(grid.integer_coordinates) == 0:
             return
@@ -500,6 +584,11 @@ def _integer_signed_permutation_parameters(
         np.sum(absolute, axis=1) == 1
     ):
         return None
+    admissible = getattr(grid, "index_frame_operations", None)
+    if admissible is not None and matrix.tobytes() not in admissible:
+        # the grid of an oblique frame (oblique_frame.IndexFrame): only the signed permutations of its axes that are
+        # isometries of the cell and keep its finite-difference operators
+        return None
     sources = np.argmax(absolute, axis=1)
     factors = matrix[np.arange(3), sources].astype(np.int64, copy=False)
     counts = getattr(grid, "points_per_axis", None)
@@ -513,6 +602,12 @@ def _integer_signed_permutation_parameters(
             sides[sources], sides, rtol=1.0e-12, atol=0.0
         ):
             return None
+        if confined_grid(grid):
+            # A wire or slab: an axis goes onto one of its own kind (periodic or confined) and of the same step.
+            periodic = np.arange(3) < int(grid.periodicity)
+            spacings = np.asarray(grid.spacings, dtype=np.float64)
+            if np.any(periodic[sources] != periodic) or not np.array_equal(spacings[sources], spacings):
+                return None
     shift = np.asarray(grid.settings.shift, dtype=np.float64)
     floating_offset = shift @ matrix.T - shift
     offset = np.rint(floating_offset).astype(np.int64)
@@ -522,6 +617,44 @@ def _integer_signed_permutation_parameters(
     ):
         return None
     return sources, factors, offset
+
+
+def _general_frame_operations(grid) -> tuple:
+    """The integer operations of the frame of an oblique cell that are no signed permutation and that its detection
+    takes (``PARSEC_OBLIQUE_FULL_GROUP``, :func:`.oblique_frame.general_index_operations`), or ``()``."""
+
+    return tuple(getattr(grid, "index_frame_general_operations", None) or ())
+
+
+def _integer_operation_parameters(
+    grid: RealSpaceGrid,
+    operation: np.ndarray,
+    lattice_tolerance: float,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray] | None:
+    """:func:`_integer_signed_permutation_parameters`, or ``(None, None, offset)`` for an operation of
+    :func:`_general_frame_operations` of ``grid`` (``R(n + s) - s = R n + (R s - s)``, the last term whole steps)."""
+
+    found = _integer_signed_permutation_parameters(grid, operation, lattice_tolerance)
+    if found is not None:
+        return found
+    general = _general_frame_operations(grid)
+    if not general:
+        return None
+    matrix = np.asarray(operation, dtype=np.int8)
+    if matrix.shape != (3, 3) or not any(np.array_equal(matrix, other) for other in general):
+        return None
+    shift = np.asarray(grid.settings.shift, dtype=np.float64)
+    floating_offset = shift @ matrix.T.astype(np.float64) - shift
+    offset = np.rint(floating_offset).astype(np.int64)
+    if np.max(np.abs(floating_offset - offset), initial=0.0) > lattice_tolerance:
+        return None
+    return None, None, offset
+
+
+def _candidate_operations(grid) -> tuple[np.ndarray, ...]:
+    """The 48 signed permutations, then the operations of :func:`_general_frame_operations` of ``grid``."""
+
+    return _signed_permutation_operations() + _general_frame_operations(grid)
 
 
 def _atoms_are_invariant_operation(
@@ -582,11 +715,28 @@ def _grid_row_mapping_operation(
     that the cell repeats (:func:`_half_cell_translations`).
     """
 
-    parameters = _integer_signed_permutation_parameters(
+    parameters = _integer_operation_parameters(
         grid, operation, lattice_tolerance
     )
     if parameters is None:
         return None
+    if parameters[0] is None:
+        # an integer operation of the frame of an oblique cell that is no signed permutation
+        # (PARSEC_OBLIQUE_FULL_GROUP): R n + offset (+ t), wrapped into the box
+        offset = parameters[2]
+        if translation is not None:
+            offset = offset + np.asarray(translation, dtype=np.int64)
+        if selected_rows is None and _periodic_row_major(grid):
+            from parsec_python.Grid.space_group import affine_grid_images
+
+            return affine_grid_images(
+                np.asarray(operation, dtype=np.int64), offset, grid.points_per_axis, np.int64
+            )
+        points = np.asarray(grid.integer_coordinates, dtype=np.int64)
+        if selected_rows is not None:
+            points = points[selected_rows]
+        rows = grid.rows_for_integer_coordinates(points @ np.asarray(operation, dtype=np.int64).T + offset)
+        return None if np.any(rows < 0) else rows
     if translation is not None and np.any(np.asarray(translation) != 0):
         if _lattice_period(grid) is None:
             return None
@@ -647,6 +797,31 @@ def _periodic_row_major(grid) -> bool:
         and int(lookup.reshape(-1)[-1]) == size - 1
         and int(lookup.reshape(-1)[min(size - 1, int(counts[2]))]) == min(size - 1, int(counts[2]))
     )
+
+
+def _translation_grid(grid) -> bool:
+    """Whether the detection looks for operations with translations on ``grid``: a periodic cell whose rows are its
+    points in row-major order (:func:`_periodic_row_major`), or a wire or slab of axis-aligned periodic vectors under
+    ``PARSEC_SLAB_WIRE_SECTORS=auto`` (translations along its periodic axes only: :func:`_cell_steps`)."""
+
+    if _periodic_row_major(grid):
+        return True
+    return confined_axis_grid(grid) and slab_wire_sectors_setting() == "auto"
+
+
+def _cell_steps(grid) -> np.ndarray:
+    """The length of one grid step along each axis of a periodic grid (bohr): the side over the count of a bulk cell
+    (bit for bit the expression of before).  A wire or slab: its steps along the periodic axes and, along a confined
+    one, the length of :func:`_confined_period`, so that a translation along it is never a whole number of steps but
+    zero (the searches of :func:`_translations_mapping` and :func:`_centre_offset` drop the others)."""
+
+    counts = np.asarray(grid.points_per_axis, dtype=np.int64)
+    if not confined_grid(grid):
+        return np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts
+    steps = np.asarray(grid.spacings, dtype=np.float64).copy()
+    periodicity = int(grid.periodicity)
+    steps[periodicity:] = _confined_period(grid)[periodicity:]
+    return steps
 
 
 def _signed_permutation_operations() -> tuple[np.ndarray, ...]:
@@ -1048,6 +1223,150 @@ def orbital_group_policy() -> str:
     return value
 
 
+_ORBITAL_IRREPS_SWITCH = "PARSEC_ORBITAL_IRREPS"
+
+
+def orbital_irreps_setting() -> str:
+    """``PARSEC_ORBITAL_IRREPS``: ``auto`` (the default since 2026-11-28), ``off`` (the default before), ``once`` or
+    ``split``.
+
+    The weighted sectors of a subgroup ``H`` of the point group ``G`` (:class:`PointGroupReduction`) find a level of
+    an irreducible representation ``Gamma`` of ``G`` in every sector that ``Gamma`` restricted to ``H`` holds: the
+    E levels of Td in both A1 and B1 of D2d, a sixth of the states solved twice.  ``once`` solves every ``Gamma``
+    in one sector (:func:`.orbital_groups.irrep_units`): a sector that keeps some of the representations it holds
+    becomes units of one weight each, whose bases the projector onto their representations keeps after every
+    Chebyshev filter (:meth:`.representations.ReflectionRepresentationDecomposition.projection_tables`); ``split``
+    also splits a sector that holds two representations of one weight (the 3-dimensional ones of a diamond
+    supercell's 192 operations), which halves its Rayleigh-Ritz work.  The rows of every unit are those of its
+    sector, or, for a unit that is a sector of a larger subgroup, those of that subgroup
+    (:func:`orbital_irrep_rows_setting`, ``partner`` by default; ``sector``).  ``off`` keeps the sectors of before,
+    bit for bit; so do ``once`` and ``split`` where the units are the sectors.  Td: five units of ``M/24, M/24, M/12,
+    M/8, M/8`` states instead of four of ``M/8`` (rows times states 1.2, Rayleigh-Ritz 1.5 times less work); the
+    largest unit, and with it the peak memory of a sector, is the same.  The units shorten first runs on A100 only
+    where one GPU holds the sectors of a large cluster, and lengthen them on small clusters, on several GPUs or ranks
+    and, under ``split``, on the cubes of one node (the switch table of ``acceleration/README.md``): ``auto`` takes
+    ``once`` there alone (:func:`resolved_orbital_irreps`, ``driver._orbital_irreps_mode``) and ``off`` elsewhere.
+    """
+
+    value = os.environ.get(_ORBITAL_IRREPS_SWITCH, ORBITAL_IRREPS_DEFAULT).strip().lower() or ORBITAL_IRREPS_DEFAULT
+    if value not in ("auto", "off", "once", "split"):
+        raise ValueError(f"{_ORBITAL_IRREPS_SWITCH} must be auto, off, once or split, not {value!r}")
+    return value
+
+
+#: The value of ``PARSEC_ORBITAL_IRREPS`` where none is named (:func:`orbital_irreps_setting`; since 2026-11-28, ``off``
+#: before).
+ORBITAL_IRREPS_DEFAULT = "auto"
+#: Under ``PARSEC_ORBITAL_IRREPS=auto`` the units of ``once`` from this many grid points times states of a cluster on
+#: one GPU (:func:`resolved_orbital_irreps`, 1.2e10).  One A100, fresh processes with empty kernel caches, CHEBFF first
+#: solves, SCF seconds ``off`` -> ``once`` (2026-11-28): faster on every cluster measured from 1.6e10 on (Ag665 at
+#: 1.6e10 21 %, the nanodiamonds of 2,161 to 4,273 atoms 6 to 13 %, the largest out of memory under ``off``,
+#: Si1213H412 and Si1653H508 18 and 15 %), mixed below (Ag557 at h = 0.33 bohr, 1.06e10, 7 % slower in 24 SCF steps
+#: instead of 21; the nanodiamond of 1,625 atoms at 1.09e10 6 % faster; Si459H204 at 4.1e9 13 and 18 % slower in 19
+#: SCF steps instead of 10); no cluster was measured between 1.09e10 and 1.6e10.
+ORBITAL_IRREPS_MINIMUM_ENTRIES = 12_000_000_000
+def resolved_orbital_irreps(
+    setting: str | None = None, *, devices: int | None = None, ranks: int = 1, basis: int | None = None
+) -> str:
+    """The units ``PARSEC_ORBITAL_IRREPS`` asks for in a process of ``devices`` GPUs among ``ranks`` MPI ranks, for a
+    basis of ``basis`` grid points times states.
+
+    ``off``, ``once`` and ``split`` as they are.  ``auto`` is ``once`` where one process solves every sector on one
+    GPU (``devices == 1``, one rank) and the basis reaches :data:`ORBITAL_IRREPS_MINIMUM_ENTRIES`, and ``off``
+    elsewhere: with several GPUs or ranks
+    every device holds one sector or a share of one and the units do not shorten the largest; below the floor the units' own filters, projections and Rayleigh-Ritz steps cost more than
+    the fewer rows times states save; ``None`` for ``devices`` or ``basis`` (not known) is ``off``.  The driver
+    passes ``off`` for the inputs the units do not serve under ``auto`` (``driver._orbital_irreps_mode``).
+    """
+
+    value = orbital_irreps_setting() if setting is None else str(setting)
+    if value != "auto":
+        return value
+    if devices != 1 or int(ranks) > 1 or basis is None:
+        return "off"
+    return "once" if int(basis) >= ORBITAL_IRREPS_MINIMUM_ENTRIES else "off"
+
+
+_SECTOR_OVERHEAD_SWITCH = "PARSEC_SECTOR_OVERHEAD"
+#: The work of a solved sector that does not shrink with it, in grid points times states (``PARSEC_SECTOR_OVERHEAD``,
+#: :func:`sector_overhead_entries`).
+SECTOR_OVERHEAD_ENTRIES = 1 << 21
+
+
+def sector_overhead_entries() -> int:
+    """``PARSEC_SECTOR_OVERHEAD``: the fixed cost of one solved sector of a periodic cell in the choice of its
+    weighted plan, in grid points times states (``auto``, the default: :data:`SECTOR_OVERHEAD_ENTRIES`; ``off``: none,
+    the choice of before; an integer >= 0: that many).
+
+    Every solved sector costs an SCF iteration of one A100 about 10 ms that its size does not change (its filter
+    launches, Rayleigh-Ritz step and synchronizations; 7-16 ms per sector measured on the 8-atom cells of Si, Al,
+    MgO, NaCl, TiO2 and the 64-atom MgO and SrTiO3 cells), against about 5 ns per grid point and state of a sector's
+    filter: a sector costs as much as ``2^21`` entries.  :func:`.orbital_groups.orbital_group_plan` then takes the
+    plan of the least ``rows x states + sectors x entries`` instead of the least rows x states, which on a small
+    cell solves fewer, larger sectors (the 8-atom cubes: 2 to 4 instead of 5 to 16).  The comparison with the
+    abelian group (:func:`detect_point_group_reduction`) is that of before, and the full group ``G`` is the same, so
+    the fields, forces and moves keep their average over ``G``.  Under ``auto`` the driver applies the cost only to
+    a cell whose whole basis is at most that of one sector's fixed cost (``driver._periodic_sector_cost``); an
+    integer applies to every unpolarized cell.  A spin-polarized run keeps the plan of before under every value: its
+    guard does not see the multiplets whose partners the plans of fewer sectors hold in one sector of weight 1.
+    """
+
+    raw = sector_overhead_setting()
+    if raw == "auto":
+        return SECTOR_OVERHEAD_ENTRIES
+    if raw == "off":
+        return 0
+    return int(raw)
+
+
+def sector_overhead_setting() -> str:
+    """The value of ``PARSEC_SECTOR_OVERHEAD`` as given: ``auto``, ``off`` or a number of entries (a string of
+    digits); another value is refused (:func:`sector_overhead_entries`)."""
+
+    raw = os.environ.get(_SECTOR_OVERHEAD_SWITCH, "auto").strip().lower() or "auto"
+    if raw in ("auto", "off"):
+        return raw
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise ValueError(f"{_SECTOR_OVERHEAD_SWITCH} must be auto, off or a number of entries >= 0, not {raw!r}")
+    return str(value)
+
+
+_ORBITAL_IRREP_ROWS_SWITCH = "PARSEC_ORBITAL_IRREP_ROWS"
+#: The default of ``PARSEC_ORBITAL_IRREP_ROWS`` (:func:`orbital_irrep_rows_setting`).
+ORBITAL_IRREP_ROWS_DEFAULT = "partner"
+
+
+def orbital_irrep_rows_setting() -> str:
+    """``PARSEC_ORBITAL_IRREP_ROWS``: ``partner`` (the default) or ``sector``; read only with ``PARSEC_ORBITAL_IRREPS``.
+
+    A projected unit of :func:`orbital_irreps_setting` whose states are a whole one-dimensional sector ``mu`` of a
+    larger subgroup ``K`` of ``G`` (:attr:`.orbital_groups.IrrepUnit.subgroup_cosets`: A1 and A2 of Td are the
+    sectors of Td itself, a 3-dimensional representation of the 192 operations of a diamond supercell one of a
+    subgroup of 64) holds one partner row of each of its representations.  ``partner`` solves such a unit on the
+    orbits of ``K`` (:meth:`.representations.ReflectionRepresentationDecomposition.partner_rows`), ``[K:H]`` times
+    fewer rows with its own stencil and projectors and no projector after the filters; its density is summed on the
+    orbits of ``K`` and averaged over ``G`` with the others, which gives the other partners.  ``sector`` keeps the
+    rows of its sector of ``H`` with the projector, bit for bit as before 2026-11-21.  Units that are no such sector
+    (the E of Td) keep the rows of their sector under both.
+
+    ``partner`` is the default since 2026-11-22: its rows are prepared from the coset images (no projector tables,
+    sparse matrix or graph components, on a worker per unit), and whole first runs on A100 were faster than on the
+    rows of the sectors in every case measured (nanodiamonds on one GPU, four GPUs, two and four nodes, eight ranks of
+    one GPU; diamond, Si and MgO cubes with CHEBFF and CHEBDAV), see the switch table of ``acceleration/README.md``;
+    ``sector`` restores the rows of before.
+    """
+
+    value = os.environ.get(_ORBITAL_IRREP_ROWS_SWITCH, ORBITAL_IRREP_ROWS_DEFAULT).strip().lower()
+    value = value or ORBITAL_IRREP_ROWS_DEFAULT
+    if value not in ("partner", "sector"):
+        raise ValueError(f"{_ORBITAL_IRREP_ROWS_SWITCH} must be partner or sector, not {value!r}")
+    return value
+
+
 _ORBITAL_GROUP_MAX_COST_SWITCH = "PARSEC_ORBITAL_GROUP_MAX_COST"
 #: The default of ``PARSEC_ORBITAL_GROUP_MAX_COST`` (see :func:`orbital_group_max_cost`).
 ORBITAL_GROUP_MAX_COST = 0.75
@@ -1108,7 +1427,8 @@ class PointGroupReduction(SignedPermutationReduction):
 
     ``f_G(w) = (1 / [G:H]) sum_c f[coset_images[c, w]]``.
 
-    The scalar fields (density, potentials) keep one value per orbit of ``H`` as before.  ``generator_bits``
+    The scalar fields (density, potentials) keep one value per orbit of ``G``
+    (:mod:`.field_orbits`, ``PARSEC_SECTOR_FIELD_GROUP=full``), or of ``H`` with ``subgroup``.  ``generator_bits``
     is empty: ``H`` need not be abelian or of order two per element.
     """
 
@@ -1130,6 +1450,42 @@ class PointGroupReduction(SignedPermutationReduction):
     # give the same nonlocal operator in every sector (:func:`compress_projectors_for_sectors`).
     atom_representatives: np.ndarray = None
     atom_orbit_sizes: np.ndarray = None
+    # Per solved sector, the real irreducible representations of ``G`` (indices) it holds whose partners several
+    # solved states share (:attr:`.orbital_groups.OrbitalGroupPlan.partner_irreps`: the e of Td over two sectors
+    # of D2d); ``None``: not known.  Fixed occupations must fill those partners alike (the weighted density is
+    # averaged over ``G``), which ``Occupations.partner_occupations`` checks.
+    sector_partner_irreps: tuple = None
+    # Per solved sector, the representations of ``G`` it holds at multiplicity two or more, whose partners can be
+    # degenerate states of this one sector (:attr:`.orbital_groups.OrbitalGroupPlan.repeated_irreps`; the spin guard,
+    # ``SCF/spin_sectors.partner_levels``); ``None``: not known.
+    sector_repeated_irreps: tuple = None
+    # Per solved sector (row of ``sector_characters``), whether every representation of ``G`` it holds has partners
+    # in two or more sectors of the abelian group of the atoms, the group a calculation that leaves these sectors
+    # takes (:func:`.orbital_groups.abelian_split_sectors`; the spin guard, ``SCF/spin_sectors.abelian_partner_labels``);
+    # ``None``: not known here (a cell with translations, whose abelian sectors take them: the source below; a cell
+    # whose operations take no translation has the flags where its abelian route keeps the group about the origin).
+    sector_abelian_split: np.ndarray = None
+    # Where ``sector_abelian_split`` is ``None`` for a cell whose abelian route takes its commuting involutions with
+    # their translations (:func:`periodic_abelian_reduction`): what computes the flags against that group when the
+    # spin guard asks for them (:class:`CellAbelianSplit`, ``PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS``); ``None``
+    # otherwise.
+    sector_abelian_split_source: object = field(default=None, compare=False, repr=False)
+    # The units of the irreducible representations of ``G`` (``PARSEC_ORBITAL_IRREPS``, :func:`.orbital_groups.irrep_units`):
+    # ``sector_characters`` then holds one row per unit (a character of ``H`` may recur), ``sector_weights`` the
+    # unit's weight; ``sector_projected[s]`` whether unit ``s`` keeps only some representations of its character,
+    # ``sector_projections[s, c]`` the coefficient of the right coset representative ``c`` of the projector onto them
+    # (``sum_c b_c T_c``, zero where not projected) and ``sector_shares[s]`` its expected share of the states.  ``None``:
+    # the sectors of before.
+    sector_projected: np.ndarray = None
+    sector_projections: np.ndarray = None
+    sector_shares: np.ndarray = None
+    # Per unit, the positions of the right cosets (into ``coset_images``) that make a larger subgroup ``K`` whose
+    # one-dimensional sector the projected unit is (:attr:`.orbital_groups.IrrepUnit.subgroup_cosets`), or ``None``;
+    # ``None`` for the sectors of before.  Read under ``PARSEC_ORBITAL_IRREP_ROWS=partner``.
+    sector_partner_cosets: tuple = None
+    # ``coset_rows[c, w]``: the grid row of ``c r_w`` (``coset_images[c, w]`` its orbit), kept where units of
+    # ``PARSEC_ORBITAL_IRREPS`` have projectors (their tables, traces and partner rows read it); ``None`` otherwise.
+    coset_rows: np.ndarray = field(default=None, compare=False, repr=False)
 
     def operation_translation(self, index: int) -> np.ndarray | None:
         """The translation of ``operations[index]`` (grid steps), ``None`` without translations."""
@@ -1184,7 +1540,7 @@ class PointGroupReduction(SignedPermutationReduction):
                 candidates.append(position)
         return candidates
 
-    def partner_states(self, vectors: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    def partner_states(self, vectors: np.ndarray, weights: np.ndarray, levels: np.ndarray | None = None) -> np.ndarray:
         """Full-grid states with the partners of every weighted one: ``sum(weights)`` columns.
 
         ``vectors`` (full grid x states) are solved sector states; a state of weight ``w > 1`` stands for
@@ -1193,6 +1549,12 @@ class PointGroupReduction(SignedPermutationReduction):
         operation of ``H``).  The images are orthonormalized after the state itself, which stays the first
         partner, in the order of the operations, until ``w`` independent ones are found; the row map of an
         operation is built once.  A state of weight 1 is copied.
+
+        ``levels`` (one per state): several solved states of one multiplet of ``G`` (a representation that a sector
+        holds more than once, or one whose partners two sectors hold) have their images in the same space, so the
+        images of a weighted state are also orthogonalized against the other states within
+        :data:`PARTNER_LEVEL_TOLERANCE` Ry of its level and the partners formed for them.  Without ``levels`` each
+        state is completed alone, as before, which can repeat a partner of such a multiplet.
         """
 
         vectors = np.asarray(vectors, dtype=np.float64)
@@ -1201,6 +1563,10 @@ class PointGroupReduction(SignedPermutationReduction):
             raise ValueError("one weight per state is needed")
         if np.all(weights == 1):
             return vectors.copy()
+        if np.all(weights <= 1):
+            # a state of weight 0 lists no partner (a share of a level at the end of the window that the states
+            # before it list, SCF.single_point._state_repeats)
+            return vectors[:, weights == 1].copy()
         if self.grid is None or self.full_operations is None:
             raise RuntimeError("the partner states need the grid and the operations of the full group")
         identity = np.eye(3, dtype=np.int8)
@@ -1237,13 +1603,32 @@ class PointGroupReduction(SignedPermutationReduction):
             return cache[index]
 
         out = np.empty((vectors.shape[0], int(weights.sum())), dtype=np.float64)
+        # (a state of weight 0 lists no partner, PARSEC_WEIGHTED_STATE_COUNT: it is no neighbour to orthogonalize
+        # against either)
+        neighbours = [
+            tuple(other for other in found if weights[other] > 0)
+            for found in _degenerate_neighbours(levels, weights.size)
+        ]
+        formed: dict[int, list[np.ndarray]] = {}
         column = 0
         for index, weight in enumerate(weights):
+            if weight == 0:
+                continue
             state = vectors[:, index]
             out[:, column] = state
             if weight == 1:
                 column += 1
                 continue
+            # the other states near its level (their own vectors, and the partners formed for the earlier ones),
+            # against which its images are orthogonalized too
+            others: list[np.ndarray] = []
+            for other in neighbours[index]:
+                for vector in (vectors[:, other], *formed.get(other, ())):
+                    for basis in others:
+                        vector = vector - np.dot(basis, vector) * basis
+                    norm = np.linalg.norm(vector)
+                    if norm > 1.0e-6 * max(np.linalg.norm(vectors[:, other]), 1.0e-300):
+                        others.append(vector / norm)
             for tried in ((everything,) if candidates is None else (candidates, everything)):
                 kept = [state / np.linalg.norm(state)]
                 for operation in tried:
@@ -1251,6 +1636,8 @@ class PointGroupReduction(SignedPermutationReduction):
                         break
                     image = np.empty_like(state)
                     image[row_map(operation)] = state
+                    for basis in others:
+                        image -= np.dot(basis, image) * basis
                     for basis in kept:
                         image -= np.dot(basis, image) * basis
                     norm = np.linalg.norm(image)
@@ -1263,6 +1650,8 @@ class PointGroupReduction(SignedPermutationReduction):
             scale = np.linalg.norm(state)
             for offset, basis in enumerate(kept[1:], start=1):
                 out[:, column + offset] = basis * scale
+            if neighbours[index]:
+                formed[index] = kept[1:]
             column += int(weight)
         return out
 
@@ -1295,12 +1684,14 @@ def _point_group_operations(
     period = _lattice_period(grid)
     identity = np.eye(3, dtype=np.int8)
     found = [identity]
-    for operation in _signed_permutation_operations():
+    # (the frame of an oblique cell under PARSEC_OBLIQUE_FULL_GROUP: its integer operations that are no signed
+    # permutation after these, _candidate_operations)
+    for operation in _candidate_operations(grid):
         if np.array_equal(operation, identity):
             continue
         if not _atoms_are_invariant_operation(species, operation, atom_tolerance, period):
             continue
-        if _integer_signed_permutation_parameters(grid, operation, lattice_tolerance) is None:
+        if _integer_operation_parameters(grid, operation, lattice_tolerance) is None:
             continue
         found.append(operation)
     return found
@@ -1341,6 +1732,29 @@ LOOSE_ATOM_TOLERANCE = 1.0e-3
 _PARTNER_STATE_COSETS_SWITCH = "PARSEC_PARTNER_STATE_COSETS"
 
 
+#: Solved states whose levels lie within this many Ry of a weighted one may hold partners of its multiplet
+#: (:meth:`PointGroupReduction.partner_states`).
+PARTNER_LEVEL_TOLERANCE = 1.0e-4
+
+
+def _degenerate_neighbours(levels, count: int) -> list[tuple[int, ...]]:
+    """Per state, the other states within :data:`PARTNER_LEVEL_TOLERANCE` Ry of its level (none without levels)."""
+
+    if levels is None:
+        return [() for _ in range(count)]
+    values = np.asarray(levels, dtype=np.float64).reshape(-1)
+    if values.size != count:
+        raise ValueError("one level per state is needed")
+    order = np.argsort(values, kind="stable")
+    ordered = values[order]
+    found = []
+    for index in range(count):
+        low = int(np.searchsorted(ordered, values[index] - PARTNER_LEVEL_TOLERANCE, side="left"))
+        high = int(np.searchsorted(ordered, values[index] + PARTNER_LEVEL_TOLERANCE, side="right"))
+        found.append(tuple(sorted(int(other) for other in order[low:high] if int(other) != index)))
+    return found
+
+
 def partner_state_cosets_setting() -> str:
     """``PARSEC_PARTNER_STATE_COSETS``: ``auto`` (default) forms the partners of the weighted states of a
     :class:`PointGroupReduction` (:meth:`PointGroupReduction.partner_states`, the full-grid orbitals of a result)
@@ -1369,12 +1783,31 @@ def periodic_centre_setting() -> str:
     return _auto_or_off(_CENTRE_SWITCH)
 
 
+_DEFECT_CENTRE_SWITCH = "PARSEC_PERIODIC_DEFECT_CENTRE"
+
+
+def periodic_defect_centre_setting() -> str:
+    """``PARSEC_PERIODIC_DEFECT_CENTRE``: ``auto`` (default, since 2026-11-19) completes the group of a periodic cell
+    whose translation searches give up (more than 32 candidates pass their sampled atoms, ``_FRACTIONAL_BUDGET``: a
+    defect off the origin of a cell of 3 x 3 x 3 diamond cubes or more, such as a vacancy at ``(a, a, a)``, which kept
+    the 6 operations of C3v of its 24) from the atoms of its rarest environment (:func:`_rarest_environment`): every
+    operation carries one of them onto an atom of that environment, so its translation is among the at most 32
+    differences, which are matched in full (:func:`_seeded_translations`); and, where the cell has pure translations
+    besides the half-cell ones, its operations about the centre of that environment are matched in full as well
+    (an empty site such as the vacancy among them, ``PARSEC_PERIODIC_SYMMETRY_CENTRE=auto``).  ``off`` keeps the
+    searches of before, bit for bit.  A search that does not give up, and a crystal without a rare environment (a
+    perfect supercell), find the same operations in the same order either way."""
+
+    return _auto_or_off(_DEFECT_CENTRE_SWITCH)
+
+
 def periodic_abelian_translation_setting() -> str:
     """``PARSEC_PERIODIC_ABELIAN_TRANSLATIONS``: ``auto`` (default) gives the orbitals of a periodic cell that keep an
-    abelian group (``occup.in``, ``Fix_Number_Eigenvalues``, ``PARSEC_ORBITAL_GROUP=abelian``, a plan of weighted
-    sectors that gains too little) the largest group of commuting involutions ``r -> R r + t`` of the cell, with its
-    translations (:func:`periodic_abelian_reduction`); ``off`` keeps the commuting signed permutations about the
-    origin, bit for bit as before."""
+    abelian group (spin, a hybrid, ``occup.in`` on several MPI ranks or under ``PARSEC_ORBITAL_GROUP_OCCUPATIONS=off``,
+    ``Fix_Number_Eigenvalues`` under ``PARSEC_ORBITAL_GROUP_FIXED_COUNT=off``, ``PARSEC_ORBITAL_GROUP=abelian``, a plan
+    of weighted sectors that gains too little) the largest group of commuting involutions ``r -> R r + t`` of the
+    cell, with its translations (:func:`periodic_abelian_reduction`); ``off`` keeps the commuting signed permutations
+    about the origin, bit for bit as before."""
 
     return _auto_or_off(_ABELIAN_TRANSLATIONS_SWITCH)
 
@@ -1385,8 +1818,14 @@ def symmetry_atom_tolerance() -> float:
 
     The positions are not symmetrized: a larger tolerance accepts the operations of a structure symmetric only to
     within it, and the sectors then solve the Hamiltonian averaged over the group (its orbit averages of the local
-    potential, the projectors of one atom per orbit), which differs from that of the input by about the distance the
-    atoms are off.  Forces and moves in the sectors check the atoms to 1e-6 bohr and refuse a structure off by more.
+    potential), which differs from that of the input by about the distance the atoms are off.  Weighted sectors average
+    the local fields over the full group, not only over the subgroup they solve
+    (``PARSEC_SECTOR_INPUT_GROUP_AVERAGE``, ``PARSEC_SECTOR_FIELD_GROUP``).  The projectors of one atom per orbit copy
+    the offset of the representative to its whole orbit, an error far larger than that distance suggests (fcc Ag108
+    with one atom 5e-4 bohr off: 1.24e-3 Ry from its full grid, against about 8e-5 with the projectors of every atom),
+    so a structure that keeps the group only to more than 1e-6 bohr takes the projectors of every atom
+    (:func:`sector_orbits_exact`, ``PARSEC_SECTOR_ORBITS_EXACT``).  Forces and moves in the sectors check the atoms to
+    1e-6 bohr and refuse a structure off by more.
     """
 
     raw = os.environ.get(_ATOM_TOLERANCE_SWITCH, "").strip()
@@ -1414,13 +1853,15 @@ def _half_cell_translations(
 
     zero = np.zeros(3, dtype=np.int64)
     period = _lattice_period(grid)
-    if period is None or not _periodic_row_major(grid) or periodic_translation_setting() == "off":
+    if period is None or not _translation_grid(grid) or periodic_translation_setting() == "off":
         return [zero]
     counts = np.asarray(grid.points_per_axis, dtype=np.int64)
+    # (a wire or slab: its periodic axes alone)
+    periodic = np.arange(3) < int(grid.periodicity) if confined_grid(grid) else np.ones(3, dtype=bool)
     found = [zero]
     for bits in product((0, 1), repeat=3):
         bits = np.asarray(bits, dtype=np.int64)
-        if not np.any(bits) or np.any((bits == 1) & (counts % 2 == 1)):
+        if not np.any(bits) or np.any((bits == 1) & (counts % 2 == 1)) or np.any((bits == 1) & ~periodic):
             continue
         steps = bits * (counts // 2)
         shift = bits * period / 2.0
@@ -1455,7 +1896,7 @@ def _plausible(species: dict, trees: dict, operation, translation, tolerance: fl
         if translation is not None:
             sample = sample + np.asarray(translation, dtype=np.float64)
         queries = sample if period is None else _folded(sample, period)
-        distances, _ = tree.query(queries, k=1, distance_upper_bound=radius, workers=_QUERY_WORKERS)
+        distances, _ = tree.query(queries, k=1, distance_upper_bound=radius, workers=_query_workers(queries.shape[0]))
         if not np.all(np.isfinite(distances)):
             return False
     return True
@@ -1470,7 +1911,7 @@ _UNDECIDED = "undecided"
 
 
 def _translations_mapping(species: dict, trees: dict, operation, period, steps, counts, tolerance,
-                          excluded=(), first: bool = True):
+                          excluded=(), first: bool = True, seed: "_DefectSeed | None" = None):
     """The translations ``t`` (whole grid steps, ascending) with which ``r -> R r + t`` maps the atoms onto
     themselves, apart from ``excluded``.
 
@@ -1479,9 +1920,19 @@ def _translations_mapping(species: dict, trees: dict, operation, period, steps, 
     every species onto atoms of it (one k-d tree query of all candidates per atom), and the survivors are
     matched in full (:func:`_atoms_are_invariant_operation`); with ``first`` (the default) the search stops at the
     first one, which is all the callers need (whether one exists, and one of a coset).  More than
-    ``_FRACTIONAL_BUDGET`` candidates after the sampled atoms return ``_UNDECIDED``.
+    ``_FRACTIONAL_BUDGET`` candidates after the sampled atoms return ``_UNDECIDED``, unless ``seed``
+    (``PARSEC_PERIODIC_DEFECT_CENTRE=auto``) decides them: a pure translation whose smallest candidate maps every atom
+    is that one (a crystal of many cells), else the candidates from the atoms of the rarest environment of the cell
+    (:func:`_seeded_translations`, where it has at most ``_FRACTIONAL_BUDGET`` atoms: a defect) hold the answer, and so
+    they do for every search after the environment is known.
     """
 
+    if seed is not None and seed.known:
+        environment = seed.environment()
+        if environment is not None:
+            return _seeded_translations(
+                species, trees, operation, period, steps, counts, tolerance, environment, excluded, first, seed
+            )
     matrix = np.asarray(operation, dtype=np.float64)
     symbol = min(species, key=lambda name: (len(species[name]), name))
     positions = species[symbol]
@@ -1498,30 +1949,58 @@ def _translations_mapping(species: dict, trees: dict, operation, period, steps, 
         drop = {tuple(int(v) for v in np.mod(np.asarray(step, dtype=np.int64), counts)) for step in excluded}
         whole = np.array([row for row in whole if tuple(int(v) for v in row) not in drop], dtype=np.int64).reshape(-1, 3)
     radius = 2.0 * (tolerance * (1.0 + 1.0e-9) + 1.0e-12)
+    whole = _sampled_translations(species, trees, matrix, period, steps, whole, radius, symbol)
+    if whole.size == 0:
+        return []
+    if whole.shape[0] > _FRACTIONAL_BUDGET:
+        if seed is None:
+            return _UNDECIDED
+        if first and np.array_equal(matrix, np.eye(3)) and _atoms_are_invariant_operation(
+            species, operation, tolerance, period, whole[0] * steps
+        ):
+            # a pure translation, the smallest one (a crystal of many cells: no environment needed)
+            return [whole[0]]
+        environment = seed.environment()
+        if environment is None:
+            return _UNDECIDED
+        return _seeded_translations(
+            species, trees, operation, period, steps, counts, tolerance, environment, excluded, first, seed
+        )
+    return _matched_translations(species, operation, period, steps, whole, tolerance, first)
+
+
+def _sampled_translations(species: dict, trees: dict, matrix, period, steps, whole, radius: float, skip=None):
+    """The rows of ``whole`` (translations in grid steps) with which ``r -> R r + t`` carries a few atoms spread over
+    the list of every species near an atom of it (one k-d tree query of all candidates per atom; the first atom of the
+    species ``skip`` made the candidates and is not sampled; a species of that one atom alone has none to sample)."""
+
     for name, atoms_of in species.items():
         if whole.size == 0:
-            return []
+            return whole
         tree = trees.get(name)
         if tree is None:
             tree = trees[name] = _matching_tree(atoms_of, period)
-        # atoms spread over the list (the first one of the smallest species made the candidates; a species of that
-        # one atom alone has none to sample)
-        first = 1 if name == symbol else 0
+        start = 1 if name == skip else 0
         picks = (
-            np.unique(np.linspace(first, len(atoms_of) - 1, _FRACTIONAL_SAMPLES).astype(int))
-            if len(atoms_of) > first
+            np.unique(np.linspace(start, len(atoms_of) - 1, _FRACTIONAL_SAMPLES).astype(int))
+            if len(atoms_of) > start
             else np.zeros(0, dtype=int)
         )
         for atom in atoms_of[picks]:
             images = atom @ matrix.T + whole * steps
             distances, _ = tree.query(
-                _folded(images, period), k=1, distance_upper_bound=radius, workers=_QUERY_WORKERS
+                _folded(images, period), k=1, distance_upper_bound=radius, workers=_query_workers(images.shape[0])
             )
             whole = whole[np.isfinite(distances)]
             if whole.size == 0:
-                return []
-    if whole.shape[0] > _FRACTIONAL_BUDGET:
-        return _UNDECIDED
+                return whole
+    return whole
+
+
+def _matched_translations(species, operation, period, steps, whole, tolerance, first: bool) -> list:
+    """The rows of ``whole`` (ascending) that map every atom in full (:func:`_atoms_are_invariant_operation`); with
+    ``first`` the first one alone."""
+
     valid = []
     for row in whole:
         if _atoms_are_invariant_operation(species, operation, tolerance, period, row * steps):
@@ -1531,10 +2010,242 @@ def _translations_mapping(species: dict, trees: dict, operation, period, steps, 
     return valid
 
 
-def _fractional_translation(species, trees, operation, period, steps, counts, tolerance):
+# Neighbours of every species in the environment of an atom (_atom_environments), and the most atoms of the rarest
+# environment that seed a translation search (_rarest_environment; the budget of the search itself).
+_ENVIRONMENT_NEIGHBOURS = 12
+_ENVIRONMENT_BUDGET = _FRACTIONAL_BUDGET
+# The rarest environments of the last few cells: (key, RareEnvironment or None), and the defect of the last
+# _space_group_operations that took operations from one (defect_centre_note).
+_RARE_ENVIRONMENTS: "OrderedDict[tuple, object]" = OrderedDict()
+_RARE_ENVIRONMENTS_LOCK = Lock()
+_RARE_ENVIRONMENT_CAPACITY = 4
+_RECENT_DEFECT: tuple | None = None
+
+
+def _atom_environments(species: dict, period: np.ndarray, trees: dict) -> dict[str, np.ndarray]:
+    """``{species: array (atoms, columns)}``: the sorted distances (bohr) from every atom to its
+    ``_ENVIRONMENT_NEIGHBOURS`` nearest atoms of every species (itself left out), modulo the lattice, the species in
+    sorted order.  ``trees`` holds a periodic k-d tree of every species (:func:`_matching_tree`)."""
+
+    names = sorted(species)
+    environments = {}
+    for name in names:
+        columns = []
+        for other in names:
+            # the atom itself is its own nearest neighbour of its species: one more, and dropped
+            own = 1 if other == name else 0
+            count = min(_ENVIRONMENT_NEIGHBOURS + own, species[other].shape[0])
+            if count - own <= 0:
+                continue
+            distances, _ = trees[other].query(_folded(species[name], period), k=count)
+            distances = np.sort(np.asarray(distances, dtype=np.float64).reshape(species[name].shape[0], count), axis=1)
+            columns.append(distances[:, own:])
+        environments[name] = np.hstack(columns) if columns else np.zeros((species[name].shape[0], 0))
+    return environments
+
+
+def _alike_counts(rows: np.ndarray, window: float, budget: int) -> np.ndarray:
+    """For every row of ``rows`` (the environment of an atom), the number of rows within about ``window`` of it
+    (Chebyshev distance, itself among them): at least the number within ``window``, at most the number within
+    ``1.5 window``, and above ``budget`` wherever it is not at most ``budget``.
+
+    The rows are rounded to cells of a quarter of ``window`` and counted per cell, with one k-d tree query of the
+    ``budget + 1`` nearest cells within ``window`` plus a cell: noise in the positions well below the tolerance keeps
+    the atoms of one class of a crystal in a few cells, so neither a crystal of many cells (one class of tens of
+    thousands of atoms) nor such noise costs a query among every atom alike."""
+
+    from scipy.spatial import cKDTree
+
+    count = rows.shape[0]
+    if count == 0:
+        return np.zeros(0, dtype=np.int64)
+    if rows.shape[1] == 0:
+        return np.full(count, count, dtype=np.int64)
+    quantum = window / 4.0
+    keys = np.rint(rows / quantum).astype(np.int64)
+    cells, inverse, weights = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    inverse = np.asarray(inverse).reshape(-1)
+    nearest = min(int(budget) + 1, cells.shape[0])
+    distances, indices = cKDTree(cells * quantum).query(
+        cells * quantum, k=nearest, p=np.inf, distance_upper_bound=(window + quantum) * (1.0 + 1.0e-9)
+    )
+    distances = np.asarray(distances).reshape(cells.shape[0], nearest)
+    indices = np.asarray(indices).reshape(cells.shape[0], nearest)
+    found = np.isfinite(distances)
+    # (budget + 1 cells found hold more than budget atoms; fewer are every cell within the radius)
+    per_cell = np.where(found, weights[np.where(found, indices, 0)], 0).sum(axis=1)
+    return per_cell[inverse].astype(np.int64)
+
+
+def _rarest_class(environments: dict[str, np.ndarray], tolerance: float | None = None) -> tuple[str, int, np.ndarray]:
+    """``(species, x0, gap)``: ``gap`` the largest difference of the environment of every atom of the species of
+    ``x0`` from that of ``x0`` (bohr).
+
+    With ``tolerance`` (the defect search, :func:`_rarest_environment`) ``x0`` is an atom with the fewest atoms of its
+    species whose environments lie within four tolerances of its own (:func:`_alike_counts`; the first species among
+    the fewest, and among the atoms of it with the fewest the first of the smallest environment rounded to 1e-4 bohr),
+    so noise in the positions below the tolerance, which splits the rounded classes of a crystal into classes of one
+    atom, does not hide a defect; where the rounded classes are those of the tolerance it is the atom chosen without
+    ``tolerance``.  Without it (the guard of the spin sectors, :func:`..SCF.spin_sectors._environment_operations`),
+    the first atom of the smallest class of environments rounded to 1e-4 bohr (the first species among the
+    smallest), as before."""
+
+    best = None
+    for name in sorted(environments):
+        rows = environments[name]
+        rounded = np.rint(rows / 1.0e-4).astype(np.int64)
+        if tolerance is None:
+            _, first, sizes = np.unique(rounded, axis=0, return_index=True, return_counts=True)
+            smallest = int(np.argmin(sizes))
+            size, origin = int(sizes[smallest]), int(first[smallest])
+        else:
+            counts = _alike_counts(rows, 4.0 * tolerance + 1.0e-9, _ENVIRONMENT_BUDGET)
+            size = int(counts.min())
+            tied = np.flatnonzero(counts == size)
+            # the smallest rounded environment among them (columns compared in order), its first atom (stable sort)
+            order = np.lexsort(rounded[tied].T[::-1]) if rounded.shape[1] else np.zeros(1, dtype=np.int64)
+            origin = int(tied[int(order[0])])
+        if best is None or size < best[0]:
+            best = (size, name, origin)
+    _, name, origin = best
+    reference = environments[name][origin]
+    return name, origin, np.max(np.abs(environments[name] - reference[None, :]), axis=1, initial=0.0)
+
+
+@dataclass(frozen=True)
+class RareEnvironment:
+    """The atoms of the rarest environment of a periodic cell (:func:`_rarest_environment`), indices into the atoms of
+    their species in :func:`_positions_by_species`."""
+
+    species: str
+    #: ``x0``, the atom whose environment the others are compared with
+    origin: int
+    #: the atoms whose environments agree with that of ``x0`` within four atom tolerances: every operation within
+    #: the tolerance carries ``x0`` onto one of them (a distance changes by at most two tolerances)
+    alike: np.ndarray
+    #: the atoms within eight: every such operation carries each of ``alike`` onto one of them
+    near: np.ndarray
+    #: the largest distance of the environment of ``x0`` (bohr)
+    reach: float
+
+    def centre(self, species: dict, period: np.ndarray) -> np.ndarray:
+        """The centroid (bohr, folded into the cell) of the atoms of ``alike`` within twice ``reach`` of ``x0``,
+        their nearest images: the site of a point defect, such as a vacancy among its neighbours."""
+
+        positions = species[self.species]
+        x0 = positions[self.origin]
+        offsets = _minimum_image(positions[self.alike] - x0, period)
+        local = offsets[np.linalg.norm(offsets, axis=1) <= 2.0 * self.reach + 1.0e-9]
+        return _folded((x0 + local.mean(axis=0))[None, :], period)[0]
+
+
+def _environment_key(species: dict, period: np.ndarray, tolerance: float) -> tuple:
+    digest = hashlib.blake2b(digest_size=16)
+    for name in sorted(species):
+        digest.update(name.encode())
+        digest.update(np.ascontiguousarray(species[name], dtype=np.float64).tobytes())
+    return digest.digest(), tuple(float(value) for value in np.asarray(period).reshape(-1)), float(tolerance)
+
+
+def _rarest_environment(species: dict, period: np.ndarray, tolerance: float) -> RareEnvironment | None:
+    """The atoms of the rarest environment of a bulk orthorhombic cell (:class:`RareEnvironment`), ``None`` where they
+    are more than ``_ENVIRONMENT_BUDGET`` (a crystal of many cells, every atom of which has many alike).
+
+    The environment of an atom is the sorted distances to its ``_ENVIRONMENT_NEIGHBOURS`` nearest atoms of every
+    species, modulo the lattice (:func:`_atom_environments`); ``x0`` is an atom with the fewest alike within four atom
+    tolerances (:func:`_rarest_class` with the tolerance, which noise in the positions below it does not mislead; a
+    vacancy of diamond: one of its four neighbours).  The answer of the last few cells
+    is kept (the detection asks for it from :class:`..SCF.kpoint_sectors.CellGroup` and
+    :func:`detect_point_group_reduction` alike).
+    """
+
+    key = _environment_key(species, period, tolerance)
+    with _RARE_ENVIRONMENTS_LOCK:
+        if key in _RARE_ENVIRONMENTS:
+            _RARE_ENVIRONMENTS.move_to_end(key)
+            return _RARE_ENVIRONMENTS[key]
+    trees = {name: _matching_tree(species[name], period) for name in species}
+    environments = _atom_environments(species, period, trees)
+    name, origin, gap = _rarest_class(environments, tolerance)
+    alike = np.flatnonzero(gap <= 4.0 * tolerance + 1.0e-9)
+    found = None
+    if alike.size <= _ENVIRONMENT_BUDGET:
+        found = RareEnvironment(
+            species=name,
+            origin=origin,
+            alike=alike,
+            near=np.flatnonzero(gap <= 8.0 * tolerance + 2.0e-9),
+            reach=float(np.max(environments[name][origin], initial=0.0)),
+        )
+    with _RARE_ENVIRONMENTS_LOCK:
+        _RARE_ENVIRONMENTS[key] = found
+        while len(_RARE_ENVIRONMENTS) > _RARE_ENVIRONMENT_CAPACITY:
+            _RARE_ENVIRONMENTS.popitem(last=False)
+    return found
+
+
+class _DefectSeed:
+    """The rarest environment of the cell of one :func:`_space_group_operations` (``PARSEC_PERIODIC_DEFECT_CENTRE``),
+    found when a translation search first needs it; ``hits`` counts the translations it gave."""
+
+    def __init__(self, species: dict, period: np.ndarray, tolerance: float) -> None:
+        self.species = species
+        self.period = period
+        self.tolerance = float(tolerance)
+        self.known = False
+        self.hits = 0
+        self._environment = None
+
+    def environment(self) -> RareEnvironment | None:
+        if not self.known:
+            self._environment = _rarest_environment(self.species, self.period, self.tolerance)
+            self.known = True
+        return self._environment
+
+
+def _seeded_translations(species, trees, operation, period, steps, counts, tolerance, environment, excluded=(),
+                         first: bool = True, seed: _DefectSeed | None = None) -> list:
+    """The translations of :func:`_translations_mapping`, with candidates from the atoms of the rarest environment.
+
+    A valid ``t`` carries ``x0`` onto an atom of ``environment.alike`` (:class:`RareEnvironment`), so the candidates
+    ``x_j - R x0`` (at most ``_ENVIRONMENT_BUDGET``) hold every one: the answer is that of a search that matched every
+    candidate of :func:`_translations_mapping` in full (the smallest valid ``t`` first).  The candidates that are whole
+    grid steps are kept, then those that carry every atom of ``alike`` near an atom of ``environment.near`` and the
+    sampled atoms of every species near atoms of it, and the survivors are matched in full.
+    """
+
+    from scipy.spatial import cKDTree
+
+    matrix = np.asarray(operation, dtype=np.float64)
+    positions = species[environment.species]
+    members = positions[environment.alike]
+    candidates = members - positions[environment.origin] @ matrix.T
+    candidates = candidates - period * np.floor(candidates / period)
+    in_steps = candidates / steps
+    rounded = np.rint(in_steps)
+    limit = 1.0e-6 if tolerance <= 1.0e-7 else np.maximum(1.0e-6, 2.5 * tolerance / np.asarray(steps, dtype=np.float64))
+    keep = np.all(np.abs(in_steps - rounded) <= limit, axis=1)
+    whole = np.unique(np.mod(rounded[keep].astype(np.int64), counts), axis=0).reshape(-1, 3)
+    if excluded:
+        drop = {tuple(int(v) for v in np.mod(np.asarray(step, dtype=np.int64), counts)) for step in excluded}
+        whole = np.array([row for row in whole if tuple(int(v) for v in row) not in drop], dtype=np.int64).reshape(-1, 3)
+    radius = 2.0 * (tolerance * (1.0 + 1.0e-9) + 1.0e-12)
+    if whole.size:
+        near = cKDTree(_folded(positions[environment.near], period), boxsize=period)
+        images = (members @ matrix.T)[None, :, :] + (whole * steps)[:, None, :]
+        distances, _ = near.query(_folded(images.reshape(-1, 3), period), k=1, distance_upper_bound=radius)
+        whole = whole[np.all(np.isfinite(distances).reshape(whole.shape[0], -1), axis=1)]
+    whole = _sampled_translations(species, trees, matrix, period, steps, whole, radius)
+    valid = _matched_translations(species, operation, period, steps, whole, tolerance, first)
+    if valid and seed is not None and not np.array_equal(matrix, np.eye(3)):
+        seed.hits += 1
+    return valid
+
+
+def _fractional_translation(species, trees, operation, period, steps, counts, tolerance, seed=None):
     """One translation (grid steps) that makes ``r -> R r + t`` a symmetry of the atoms, or ``None``."""
 
-    found = _translations_mapping(species, trees, operation, period, steps, counts, tolerance)
+    found = _translations_mapping(species, trees, operation, period, steps, counts, tolerance, seed=seed)
     return found[0] if found and found is not _UNDECIDED else None
 
 
@@ -1564,7 +2275,9 @@ def _centre_candidates(species: dict, trees: dict, period: np.ndarray) -> np.nda
     """Cartesian candidates for the symmetric site of a supercell: atoms and bond midpoints, folded into the cell.
 
     The site of the largest point group of a crystal is an atom, a bond midpoint or an empty site of the smaller
-    cell it repeats; any image of it under a pure translation gives a group as large.  Tried: up to
+    cell it repeats; any image of it under a pure translation gives a group as large (the centre of a defect that the
+    pure translations repeat, such as a vacancy, is tried in :func:`_space_group_operations` as well, matched in
+    full: :meth:`RareEnvironment.centre`, ``PARSEC_PERIODIC_DEFECT_CENTRE``).  Tried: up to
     ``_CENTRE_ATOMS`` atoms of every species (the smallest species first: a defect or a dopant is the natural centre
     of its supercell), and the midpoints of the first atom of the smallest species with its ``_CENTRE_NEIGHBOURS``
     nearest neighbours of every species.
@@ -1651,6 +2364,12 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
     (``fractional``, below), so its operations are those about the origin and the half-cell points.  Where its
     symmetric site lies elsewhere (:func:`_symmetry_centre`, ``PARSEC_PERIODIC_SYMMETRY_CENTRE``) they are taken
     about that site ``x0`` instead: ``t = (I - R) x0`` plus a half-cell step, whole grid steps.
+
+    A translation search that gives up (more than ``_FRACTIONAL_BUDGET`` candidates after its sampled atoms: a defect
+    off the origin of a large cell) is decided from the atoms of the rarest environment of the cell under
+    ``PARSEC_PERIODIC_DEFECT_CENTRE=auto`` (:func:`_translations_mapping`), and a crystal with pure translations
+    beyond ``T`` whose rarest environment is known then takes its operations about the centre of that environment
+    where they are more (:meth:`RareEnvironment.centre`, an empty site among the candidates).
     """
 
     species = _positions_by_species(atoms)
@@ -1658,13 +2377,19 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
     trees: dict = {}
     translations = _half_cell_translations(grid, species, atom_tolerance, trees)
     counts = np.asarray(grid.points_per_axis, dtype=np.int64)
-    steps = np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts if len(translations) > 1 else None
+    steps = _cell_steps(grid) if len(translations) > 1 else None
     identity = np.eye(3, dtype=np.int8)
     matrices = [identity]
     shifts = [translations[0]]
     for translation in translations[1:]:
         matrices.append(identity)
         shifts.append(translation)
+    # The rarest environment decides the searches that give up (PARSEC_PERIODIC_DEFECT_CENTRE; off: undecided).
+    seed = (
+        _DefectSeed(species, period, atom_tolerance)
+        if period is not None and periodic_defect_centre_setting() == "auto"
+        else None
+    )
     # Operations with a fraction of the cell as translation (non-symmorphic) close into a group with the
     # half-cell translations only where these are all the pure translations of the crystal modulo the cell; a
     # crystal with more (a supercell of n > 1 cubes of diamond) would need all of them, of complex characters.
@@ -1674,18 +2399,18 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
         and period is not None
         # no pure translation besides the half-cell ones (undecided counts as some)
         and _translations_mapping(
-            species, trees, identity, period, np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts,
-            counts, atom_tolerance, excluded=translations,
+            species, trees, identity, period, _cell_steps(grid),
+            counts, atom_tolerance, excluded=translations, seed=seed,
         ) == []
     )
     if fractional and steps is None:
-        steps = np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts
+        steps = _cell_steps(grid)
     half_steps = [translations[0]] if len(translations) == 1 else _all_half_cell_steps(counts)
     admissible = [
         operation
-        for operation in _signed_permutation_operations()
+        for operation in _candidate_operations(grid)
         if not np.array_equal(operation, identity)
-        and _integer_signed_permutation_parameters(grid, operation, lattice_tolerance) is not None
+        and _integer_operation_parameters(grid, operation, lattice_tolerance) is not None
     ]
 
     def about(centre_steps, operation_steps):
@@ -1710,13 +2435,33 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
                     found = candidate
                     break
             if found is None and fractional:
-                found = _fractional_translation(species, trees, operation, period, operation_steps, counts, atom_tolerance)
+                found = _fractional_translation(
+                    species, trees, operation, period, operation_steps, counts, atom_tolerance, seed
+                )
             if found is None:
                 continue
             for translation in translations:
                 found_matrices.append(operation)
                 found_shifts.append((found + translation) % counts)
         return found_matrices, found_shifts
+
+    def taken(result, centre=None):
+        """``result``, with the defect it owes operations to kept for :func:`defect_centre_note`."""
+
+        global _RECENT_DEFECT
+
+        if period is None:
+            return result
+        key = _environment_key(species, period, atom_tolerance) + (tuple(int(v) for v in counts),)
+        record = None
+        if seed is not None and (seed.hits or centre is not None):
+            environment = seed.environment()
+            point = environment.centre(species, period) if centre is None else centre
+            record = (key, environment.species, int(environment.alike.size), np.asarray(point, dtype=np.float64).copy())
+        with _RARE_ENVIRONMENTS_LOCK:
+            if record is not None or (_RECENT_DEFECT is not None and _RECENT_DEFECT[0] == key):
+                _RECENT_DEFECT = record
+        return result
 
     # (I - R) x0 is a translation of its own: PARSEC_PERIODIC_TRANSLATIONS=half (the half-cell translations alone)
     # and off (the point group about the origin alone) keep their groups.
@@ -1726,7 +2471,8 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
         and periodic_translation_setting() == "auto"
         and periodic_centre_setting() == "auto"
     ):
-        lattice_steps = np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts
+        lattice_steps = _cell_steps(grid)
+        chosen = None
         searched = _symmetry_centre(species, trees, admissible, half_steps, counts, lattice_steps, atom_tolerance, period)
         if searched is not None:
             centre, origin_score = searched
@@ -1735,10 +2481,51 @@ def _space_group_operations(grid, atoms, atom_tolerance, lattice_tolerance, *, f
             # origin is kept where it does as well (its sampled count bounds its own)
             kept = (len(result[0]) - len(translations)) // len(translations)
             if kept > origin_score:
-                return result
-            origin = about(None, steps)
-            return origin if len(origin[0]) >= len(result[0]) else result
-    return about(None, steps)
+                chosen = result
+            else:
+                origin = about(None, steps)
+                chosen = origin if len(origin[0]) >= len(result[0]) else result
+        # A rare environment that decided the search of the pure translations (a defect that they repeat): its
+        # centre, matched in full, where it keeps more operations (the sampled score of an empty site ties with the
+        # origin's, whose sampled atoms do not see the defect).
+        environment = seed.environment() if seed is not None and seed.known else None
+        if environment is not None:
+            if chosen is None:
+                chosen = about(None, steps)
+            point = environment.centre(species, period)
+            defect = about(point / lattice_steps, lattice_steps)
+            if len(defect[0]) > len(chosen[0]):
+                return taken(defect, point)
+        if chosen is not None:
+            return taken(chosen)
+    return taken(about(None, steps))
+
+
+def defect_centre_note(grid, atoms, *, atom_tolerance: float = DEFAULT_ATOM_TOLERANCE, frame=None) -> str | None:
+    """A line for the report where the last group detected for these atoms owes operations to the atoms of their
+    rarest environment (``PARSEC_PERIODIC_DEFECT_CENTRE``, :func:`_space_group_operations`), ``None`` where not.
+    ``frame`` (:class:`.oblique_frame.IndexFrame`): ``grid`` and ``atoms`` are those of the frame of the grid indices
+    of an oblique cell; the site of the line is turned Cartesian (bohr)."""
+
+    try:
+        period = _lattice_period(grid)
+    except ValueError:
+        return None
+    if period is None or not atoms or periodic_defect_centre_setting() != "auto":
+        return None
+    species = _positions_by_species(atoms)
+    key = _environment_key(species, period, atom_tolerance) + (tuple(int(v) for v in grid.points_per_axis),)
+    with _RARE_ENVIRONMENTS_LOCK:
+        recent = _RECENT_DEFECT
+    if recent is None or recent[0] != key:
+        return None
+    _, name, count, point = recent
+    if frame is not None:
+        point = np.asarray(frame.steps, dtype=np.float64) @ np.asarray(point, dtype=np.float64)
+    return (
+        f"operations about a defect found from its rarest atom environment ({count} {name} atoms about "
+        f"({point[0]:.4f}, {point[1]:.4f}, {point[2]:.4f}) bohr; PARSEC_PERIODIC_DEFECT_CENTRE)"
+    )
 
 
 def _affine_matrix(operation: np.ndarray, translation: np.ndarray) -> np.ndarray:
@@ -1779,10 +2566,59 @@ def sector_projector_orbits_setting() -> str:
     return value
 
 
-def atom_image_table(atoms, operations, translations, grid, tolerance: float):
+_ORBITS_EXACT_SWITCH = "PARSEC_SECTOR_ORBITS_EXACT"
+
+#: Distance (bohr) within which the atoms must keep the operations of the sectors for the sectors to take the
+#: projectors of one atom per orbit (that of the forces and moves in the sectors, and of the LDA+U columns,
+#: ``Hamiltonian/hubbard_device.LDAU_EXACT_ORBIT_TOLERANCE``).
+EXACT_ORBIT_TOLERANCE = 1.0e-6
+
+
+def sector_orbits_exact_setting() -> str:
+    """``PARSEC_SECTOR_ORBITS_EXACT``: ``auto`` (default) gives the sectors the projectors of one atom per orbit only
+    for a structure that keeps their operations within :data:`EXACT_ORBIT_TOLERANCE` (:func:`sector_orbits_exact`);
+    ``off`` takes the orbits at the tolerance of the detection (``PARSEC_SYMMETRY_ATOM_TOLERANCE``), bit for bit as
+    before.  The two differ only for a tolerance above 1e-6 bohr and atoms off the group by more than that."""
+
+    value = os.environ.get(_ORBITS_EXACT_SWITCH, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{_ORBITS_EXACT_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def sector_orbits_exact(reduction, atoms, grid) -> bool:
+    """Whether the sectors of ``reduction`` may take the projectors of one atom per orbit of ``atoms``.
+
+    The columns of a representative stand for its whole orbit only where the operations of the sectors carry the atoms
+    onto each other; a structure accepted within a loose ``PARSEC_SYMMETRY_ATOM_TOLERANCE`` would give every atom of an
+    orbit the offset of its representative.  ``False`` where an operation misses an atom by more than
+    :data:`EXACT_ORBIT_TOLERANCE`.  ``True`` under ``PARSEC_SECTOR_ORBITS_EXACT=off``, for a reduction that knows no
+    orbits, and at once at a detection tolerance of at most that distance (no atom is then checked).
+    """
+
+    if sector_orbits_exact_setting() == "off":
+        return True
+    if reduction is None or getattr(reduction, "atom_representatives", None) is None or not atoms:
+        return True
+    if float(symmetry_atom_tolerance()) <= EXACT_ORBIT_TOLERANCE:
+        return True
+    translations = getattr(reduction, "translations", None)
+    images = atom_image_table(
+        tuple(atoms),
+        abelian_sector_operations(reduction),
+        None if translations is None else np.asarray(translations, dtype=np.int64).reshape(-1, 3),
+        grid,
+        EXACT_ORBIT_TOLERANCE,
+        within_tolerance=True,
+    )
+    return images is not None
+
+
+def atom_image_table(atoms, operations, translations, grid, tolerance: float, *, within_tolerance: bool = False):
     """``images[g, a]``: the atom that operation ``g`` (``r -> R r + t``, ``t`` in grid steps along the axes of a
     periodic cell, images modulo its lattice) carries atom ``a`` onto, or ``None`` where an image matches no atom of
-    its species within ``tolerance``."""
+    its species.  The search accepts up to twice ``tolerance`` (an image and its atom may each be off by it);
+    ``within_tolerance`` compares the distance with ``tolerance`` itself."""
 
     if not atoms:
         return None
@@ -1792,8 +2628,8 @@ def atom_image_table(atoms, operations, translations, grid, tolerance: float):
     steps = None
     if translations is not None:
         counts = np.asarray(grid.points_per_axis, dtype=np.float64)
-        steps = np.diag(np.asarray(grid.cell.lattice_vectors, dtype=np.float64)) / counts
-    radius = 2.0 * (tolerance * (1.0 + 1.0e-9) + 1.0e-12)
+        steps = _cell_steps(grid)
+    radius = (1.0 if within_tolerance else 2.0) * (tolerance * (1.0 + 1.0e-9) + 1.0e-12)
     images = np.empty((len(operations), positions.shape[0]), dtype=np.int64)
     for symbol in np.unique(symbols):
         members = np.flatnonzero(symbols == symbol)
@@ -1804,7 +2640,9 @@ def atom_image_table(atoms, operations, translations, grid, tolerance: float):
             if translations is not None:
                 image = image + np.asarray(translations[g], dtype=np.float64) * steps
             queries = image if period is None else _folded(image, period)
-            distances, nearest = tree.query(queries, k=1, distance_upper_bound=radius, workers=_QUERY_WORKERS)
+            distances, nearest = tree.query(
+                queries, k=1, distance_upper_bound=radius, workers=_query_workers(queries.shape[0])
+            )
             if not np.all(np.isfinite(distances)):
                 return None
             images[g, members] = members[nearest]
@@ -2120,6 +2958,108 @@ def sector_gradient_atoms(reduction):
     return np.flatnonzero(representatives == np.arange(representatives.size))
 
 
+def _abelian_split_flags(table, plan, operations, abelian, *, units: bool = False) -> np.ndarray | None:
+    """:func:`.orbital_groups.abelian_split_sectors` of ``plan`` for the operations of ``abelian`` (its signed
+    permutations, or the diagonal signs of an axis-reflection group) among ``operations`` (those of ``table``), as a
+    read-only boolean array; ``None`` where an operation of ``abelian`` is not among them."""
+
+    from .orbital_groups import _key, abelian_split_sectors
+
+    matrices = getattr(abelian, "operations", None)
+    if matrices is None:
+        matrices = [np.diag(np.asarray(signs, dtype=np.int64)) for signs in np.asarray(abelian.signs)]
+    index = {_key(np.asarray(operation, dtype=np.int64)): number for number, operation in enumerate(operations)}
+    members = [index.get(_key(np.asarray(matrix, dtype=np.int64))) for matrix in matrices]
+    if any(member is None for member in members):
+        return None
+    flags = np.asarray(abelian_split_sectors(table, plan, members, units=units), dtype=bool)
+    flags.setflags(write=False)
+    return flags
+
+
+class CellAbelianSplit:
+    """The flags of :func:`.orbital_groups.abelian_split_sectors` of a cell against the abelian group its route of
+    the abelian sectors takes (``PointGroupReduction.sector_abelian_split_source``), formed when the spin guard asks.
+
+    ``table`` is the multiplication table of the operations of the cell with their translations (or of those about
+    the origin that take none) in the order of :func:`_space_group_operations`, which
+    :class:`..SCF.kpoint_sectors.CellGroup` repeats for :func:`periodic_abelian_reduction`, so that
+    :func:`..SCF.kpoint_sectors.largest_commuting_involutions` of it finds the same group; ``origin_members`` the
+    positions of the operations of the abelian group about the origin among them (with no translation), which that
+    route keeps where the group of commuting involutions is no larger (``None``: not among them); ``abelian_order``
+    its order.  A call returns the read-only flags, or ``None`` where the group cannot be named.
+    """
+
+    def __init__(self, table, plan, *, units: bool, origin_members, abelian_order: int) -> None:
+        self.table = np.asarray(table, dtype=np.int64)
+        self.plan = plan
+        self.units = bool(units)
+        self.origin_members = None if origin_members is None else tuple(int(m) for m in origin_members)
+        self.abelian_order = int(abelian_order)
+        self._flags = None
+
+    def members(self):
+        """The positions of the elements of the abelian group of the route among the operations, or ``None``."""
+
+        from ..SCF.kpoint_sectors import largest_commuting_involutions
+
+        if periodic_abelian_translation_setting() != "off":
+            elements, _ = largest_commuting_involutions(self.table, range(self.table.shape[0]))
+            if len(elements) > self.abelian_order:
+                return tuple(int(element) for element in elements)
+        return self.origin_members
+
+    def __call__(self) -> np.ndarray | None:
+        if self._flags is None:
+            from .orbital_groups import abelian_split_sectors
+
+            members = self.members()
+            if members is None:
+                return None
+            flags = np.asarray(abelian_split_sectors(self.table, self.plan, members, units=self.units), dtype=bool)
+            flags.setflags(write=False)
+            self._flags = flags
+        return self._flags
+
+
+def _origin_members(operations, shifts, abelian, modulus=None) -> tuple[int, ...] | None:
+    """The positions in ``operations`` (with ``shifts``, grid steps modulo ``modulus``, or none) of the operations of
+    ``abelian`` about the origin (a zero translation), or ``None`` where one is not among them."""
+
+    from .orbital_groups import _key
+
+    matrices = getattr(abelian, "operations", None)
+    if matrices is None:
+        matrices = [np.diag(np.asarray(signs, dtype=np.int64)) for signs in np.asarray(abelian.signs)]
+    index = {}
+    for number, operation in enumerate(operations):
+        if shifts is not None:
+            shift = np.asarray(shifts[number], dtype=np.int64)
+            if modulus is not None:
+                shift = np.mod(shift, np.asarray(modulus, dtype=np.int64))
+            if np.any(shift != 0):
+                continue
+        index.setdefault(_key(np.asarray(operation, dtype=np.int64)), number)
+    members = [index.get(_key(np.asarray(matrix, dtype=np.int64))) for matrix in matrices]
+    if any(member is None for member in members):
+        return None
+    return tuple(int(member) for member in members)
+
+
+def _abelian_is_largest_involution_group(table, operations, abelian) -> bool:
+    """Whether no group of commuting involutions among ``operations`` (the operations of a cell about the origin,
+    the identity first; ``table`` their multiplication table) is larger than ``abelian``: then
+    :func:`periodic_abelian_reduction` keeps ``abelian`` for the cell (its :class:`..SCF.kpoint_sectors.CellGroup`
+    holds the same operations, :func:`_space_group_operations`)."""
+
+    from ..SCF.kpoint_sectors import largest_commuting_involutions
+
+    if not len(operations) or not np.array_equal(np.asarray(operations[0]), np.eye(3)):
+        return False
+    elements, _ = largest_commuting_involutions(np.asarray(table), range(len(operations)))
+    return len(elements) <= abelian.group_order
+
+
 def detect_point_group_reduction(
     grid: RealSpaceGrid,
     atoms: Sequence[Atom],
@@ -2127,6 +3067,10 @@ def detect_point_group_reduction(
     *,
     atom_tolerance: float = 1.0e-7,
     lattice_tolerance: float = 1.0e-10,
+    sector_cost: float = 0.0,
+    irreps: str | None = None,
+    supercell: bool = False,
+    supercell_cost: float = 0.0,
 ) -> AxisReflectionReduction:
     """``abelian`` (the reduction of before), or a :class:`PointGroupReduction` where that solves less.
 
@@ -2135,10 +3079,79 @@ def detect_point_group_reduction(
     its sectors.  ``abelian`` is returned unchanged where ``G`` is no group (an atom tolerance that accepts
     two operations and refuses their product), where the plan solves more than :func:`orbital_group_max_cost` of
     what ``abelian`` does (``1/|abelian|`` of the rows times states), or under ``PARSEC_ORBITAL_GROUP=abelian``.
+
+    ``sector_cost``: the fixed cost of one solved sector in units of the grid points times states of the calculation
+    (``PARSEC_SECTOR_OVERHEAD``, :func:`sector_overhead_entries`, which the driver divides by those of a periodic
+    cell in one process): the plan is that of the least rows x states plus ``sector_cost`` per solved sector, and it
+    is compared with the abelian group with the cost of its sectors added on both sides.  ``0`` (the default) is the
+    choice of before.
+
+    The grid of the frame of an oblique cell with operations that are no signed permutation
+    (``PARSEC_OBLIQUE_FULL_GROUP=auto``, :func:`_general_frame_operations`) is detected twice: with the signed
+    permutations alone (:func:`.oblique_frame.signed_frame_grid`, the reduction of before) and with those operations
+    too; the second is taken where it holds one of them and its sectors cost less, the rows times states of the
+    chosen sectors plus ``sector_cost`` per solved sector (those of ``abelian`` where the first keeps it), the first
+    otherwise.
+
+    ``irreps``: the units of ``PARSEC_ORBITAL_IRREPS`` resolved for the calculation (:func:`resolved_orbital_irreps`;
+    the driver passes it); ``None`` reads the switch, whose ``auto`` is then ``off`` (no layout known).
+
+    ``supercell`` (the driver's :func:`.supercell_group.supercell_group_wanted`): a bulk cell with pure translations of
+    order four besides the half-cell ones (a 2 x 2 x 2 cell of diamond, rock salt or an fcc metal) takes them and the
+    operations they close into its full group where its plan solves less (:mod:`.supercell_group`,
+    ``PARSEC_PERIODIC_SUPERCELL_GROUP``), with ``supercell_cost`` per solved sector in that comparison
+    (:func:`.supercell_group.supercell_sector_cost`); ``False`` (the default) keeps the group of before.
     """
 
+    keywords = dict(atom_tolerance=atom_tolerance, lattice_tolerance=lattice_tolerance, sector_cost=sector_cost,
+                    irreps=resolved_orbital_irreps(irreps), supercell=bool(supercell),
+                    supercell_cost=float(supercell_cost))
+    if not _general_frame_operations(grid):
+        return _detect_point_group_reduction(grid, atoms, abelian, **keywords)[0]
+    from .oblique_frame import signed_frame_grid
+
+    baseline, baseline_cost = _detect_point_group_reduction(signed_frame_grid(grid), atoms, abelian, **keywords)
+    extended, extended_cost = _detect_point_group_reduction(grid, atoms, abelian, **keywords)
+    if extended_cost is None or not holds_general_operations(extended):
+        return baseline
+    if baseline_cost is None:
+        order = float(abelian.group_order)
+        baseline_cost = 1.0 / order + max(float(sector_cost), 0.0) * order
+    return extended if extended_cost < baseline_cost - 1.0e-12 else baseline
+
+
+def holds_general_operations(reduction) -> bool:
+    """Whether the full group of ``reduction`` holds an operation that is no signed permutation (an oblique cell's
+    frame under ``PARSEC_OBLIQUE_FULL_GROUP=auto``)."""
+
+    operations = getattr(reduction, "full_operations", None)
+    if operations is None:
+        operations = getattr(reduction, "operations", None)
+    if operations is None:
+        return False
+    absolute = np.abs(np.asarray(operations, dtype=np.int64).reshape(-1, 3, 3))
+    signed = np.all(absolute.sum(axis=1) == 1, axis=1) & np.all(absolute.sum(axis=2) == 1, axis=1)
+    return not bool(np.all(signed))
+
+
+def _detect_point_group_reduction(
+    grid: RealSpaceGrid,
+    atoms: Sequence[Atom],
+    abelian: AxisReflectionReduction,
+    *,
+    atom_tolerance: float = 1.0e-7,
+    lattice_tolerance: float = 1.0e-10,
+    sector_cost: float = 0.0,
+    irreps: str = "off",
+    supercell: bool = False,
+    supercell_cost: float = 0.0,
+) -> tuple[AxisReflectionReduction, float | None]:
+    """:func:`detect_point_group_reduction` on ``grid`` as it is, with the cost of the sectors taken (the rows times
+    states of the chosen plan plus ``sector_cost`` per solved sector; ``None`` where ``abelian`` is returned);
+    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``; ``supercell``: see :func:`detect_point_group_reduction`."""
+
     if orbital_group_policy() == "abelian" or not atoms:
-        return abelian
+        return abelian, None
     from .orbital_groups import multiplication_table, orbital_group_plan
 
     table = _RowOrderTable(grid) if _fast_maps_requested() else None
@@ -2147,9 +3160,11 @@ def detect_point_group_reduction(
     # r -> R r + t; PARSEC_PERIODIC_TRANSLATIONS=off keeps the point group about the origin alone, half the
     # half-cell translations alone).  Without any translation the operations are those of the point group.
     candidates = shifts = modulus = None
+    # a cell whose operations take no translation (a defect at the origin of a symmorphic cell)
+    cell_about_origin = False
     if (
         _lattice_period(grid) is not None
-        and _periodic_row_major(grid)
+        and _translation_grid(grid)
         and periodic_translation_setting() != "off"
     ):
         for fractional in (True, False):
@@ -2158,6 +3173,7 @@ def detect_point_group_reduction(
             )
             if not any(np.any(np.asarray(shift) != 0) for shift in found_shifts):
                 candidates = found
+                cell_about_origin = True
                 break
             counts = np.asarray(grid.points_per_axis, dtype=np.int64)
             try:
@@ -2179,11 +3195,11 @@ def detect_point_group_reduction(
         return None if shifts is None else shifts[index]
 
     if len(elements) <= abelian.group_order:
-        return abelian
+        return abelian, None
     try:
-        multiplication_table(elements, modulus=modulus)
+        group_table = multiplication_table(elements, modulus=modulus)
     except ValueError:
-        return abelian
+        return abelian, None
     # the pure translations, in every candidate subgroup (orbital_group_plan, ``required``)
     required = (
         ()
@@ -2192,7 +3208,21 @@ def detect_point_group_reduction(
             index for index, operation in enumerate(candidates) if np.array_equal(operation, np.eye(3))
         )
     )
-    plan = orbital_group_plan(elements, modulus=modulus, required=required)
+    sector_cost = float(sector_cost)
+    plan = orbital_group_plan(elements, modulus=modulus, required=required,
+                              units=None if irreps == "off" else irreps,
+                              **({} if sector_cost <= 0.0 else {"sector_cost": sector_cost}))
+    if supercell and shifts is not None:
+        # a supercell's pure translations of order four and the operations they close (PARSEC_PERIODIC_SUPERCELL_GROUP)
+        from .supercell_group import extended_plan
+
+        larger = extended_plan(
+            grid, atoms, candidates, shifts, plan, atom_tolerance=atom_tolerance,
+            lattice_tolerance=lattice_tolerance, units=None if irreps == "off" else irreps, sector_cost=sector_cost,
+            comparison_cost=supercell_cost,
+        )
+        if larger is not None:
+            candidates, shifts, group_table, plan = larger
     # Taken where it solves at most PARSEC_ORBITAL_GROUP_MAX_COST of what the abelian group does (Td, Oh, T, Th: a
     # half to a quarter; D4h, D2d, D4, C4v: three quarters, the partner sectors of their E levels merged); a smaller
     # gain keeps the group of before.  ``abelian`` is the group about the origin; a cell refused here takes its
@@ -2201,9 +3231,12 @@ def detect_point_group_reduction(
     # iteration follows the sectors per device times their rows x states, the same per sector on both routes (Si
     # 4x4x4 on one node: 0.57 s per iteration with 10 weighted sectors, 1.71 s with 32 abelian ones; Si 3x3x2, 3/4 of
     # the rows x states: 0.82 of the time), so the plan is the faster route also where it saves less than this
-    # threshold asks of the cell's abelian group (tests/test_plan_cost.py).
-    if not plan.cost <= orbital_group_max_cost() / abelian.group_order + 1.0e-12:
-        return abelian
+    # threshold asks of the cell's abelian group (tests/test_plan_cost.py).  With a fixed cost per sector
+    # (PARSEC_SECTOR_OVERHEAD, sector_cost > 0) the comparison is that of before, with the plan of the least rows x
+    # states (least_cost), so that the cell keeps the route of before (weighted sectors of G, or the abelian group) and
+    # its full group G: the fixed cost chooses which subgroup's sectors solve it.
+    if not plan.least_cost <= orbital_group_max_cost() / abelian.group_order + 1.0e-12:
+        return abelian, None
     subgroup = [candidates[index] for index in plan.subgroup]
     # The smallest image of every row under H, map by map: the maps are not kept together (32 maps of the 46.7 M
     # points of a 20^3 diamond cell are 12 GB); _orbit_labels of that one array is _orbit_labels of all the maps.
@@ -2213,7 +3246,7 @@ def detect_point_group_reduction(
             grid, candidates[index], lattice_tolerance, table=table, translation=shift_of(index)
         )
         if mapping is None:
-            return abelian
+            return abelian, None
         if smallest is None:
             smallest = np.array(mapping, dtype=np.int64, copy=True)
         else:
@@ -2226,15 +3259,76 @@ def detect_point_group_reduction(
     characters = np.array(
         [[character[index] for index in plan.subgroup] for character in plan.characters], dtype=np.int8
     )
+    weights = np.asarray(plan.weights, dtype=np.int64)
+    partner_irreps = tuple(tuple(int(g) for g in held) for held in plan.partner_irreps)
+    repeated_irreps = tuple(tuple(int(g) for g in held) for held in plan.repeated_irreps)
+    unit_fields = {}
+    units = plan.units
+    by_units = units is not None and (
+        len(units) != len(plan.characters) or any(unit.projection is not None for unit in units)
+    )
+    # Per solved sector (unit), whether the sectors of ``abelian`` split every representation it holds: what the spin
+    # guard of the weighted sectors asks of a stop (PARSEC_WEIGHTED_GUARD_SHORTCUT).  Only where ``abelian`` is the
+    # group a calculation that leaves these sectors takes: a cluster, and a cell whose operations take no translation
+    # where periodic_abelian_reduction keeps ``abelian`` (no larger group of commuting involutions among them).  A
+    # cell with translations takes its commuting involutions with their translations: ``None``, and the flags against
+    # that group are formed when the guard asks (``sector_abelian_split_source``,
+    # PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS).
+    abelian_split = None
+    abelian_split_source = None
+    if shifts is None and not (
+        cell_about_origin
+        and periodic_abelian_translation_setting() != "off"
+        and not _abelian_is_largest_involution_group(group_table, candidates, abelian)
+    ):
+        abelian_split = _abelian_split_flags(group_table, plan, candidates, abelian, units=by_units)
+    elif shifts is not None or cell_about_origin:
+        abelian_split_source = CellAbelianSplit(
+            group_table,
+            plan,
+            units=by_units,
+            origin_members=_origin_members(candidates, shifts, abelian, modulus),
+            abelian_order=abelian.group_order,
+        )
+    if by_units:
+        # PARSEC_ORBITAL_IRREPS: one row per unit of the irreducible representations of G; units that are the
+        # sectors of before keep the reduction of before, bit for bit.
+        characters = np.ascontiguousarray(characters[[unit.sector for unit in units]])
+        weights = np.asarray([unit.weight for unit in units], dtype=np.int64)
+        # the partner representations of every unit, as sector_partner_irreps counts the rows
+        partner_irreps = tuple(tuple(int(g) for g in unit.partners) for unit in units)
+        # (``IrrepUnit.partners``: the representations of the unit at multiplicity two or more)
+        repeated_irreps = partner_irreps
+        unit_fields = {
+            "sector_projected": np.asarray([unit.projection is not None for unit in units], dtype=bool),
+            "sector_projections": np.asarray(
+                [unit.projection if unit.projection is not None else (0.0,) * len(plan.cosets) for unit in units],
+                dtype=np.float64,
+            ),
+            "sector_shares": np.asarray([unit.share for unit in units], dtype=np.float64),
+            "sector_partner_cosets": tuple(
+                None if unit.subgroup_cosets is None else tuple(int(c) for c in unit.subgroup_cosets)
+                for unit in units
+            ),
+        }
     coset_images = np.empty((len(plan.cosets), representative_rows.size), dtype=np.int64)
+    # The rows c r_w themselves, kept where units have projectors (PARSEC_ORBITAL_IRREPS): their tables, traces and
+    # partner rows read them instead of mapping the representatives again (the identity's are the representatives).
+    keep_rows = bool(unit_fields) and bool(np.any(unit_fields["sector_projected"]))
+    coset_rows = np.empty((len(plan.cosets), representative_rows.size), dtype=np.int64) if keep_rows else None
     for c, index in enumerate(plan.cosets):
         # The whole map: with those of H it shows that every operation of G maps the active grid onto itself.
         mapping = _grid_row_mapping_operation(
             grid, candidates[index], lattice_tolerance, table=table, translation=shift_of(index)
         )
         if mapping is None:
-            return abelian
-        coset_images[c] = full_to_wedge[mapping[representative_rows]]
+            return abelian, None
+        rows = mapping[representative_rows]
+        coset_images[c] = full_to_wedge[rows]
+        if coset_rows is not None:
+            coset_rows[c] = rows
+    if coset_rows is not None:
+        unit_fields = dict(unit_fields, coset_rows=coset_rows)
     order = len(subgroup)
     translation_fields = (
         {}
@@ -2250,8 +3344,9 @@ def detect_point_group_reduction(
     )
     if orbits is not None:
         translation_fields = dict(translation_fields, atom_representatives=orbits[0], atom_orbit_sizes=orbits[1])
-    return PointGroupReduction(
+    point_group = PointGroupReduction(
         **translation_fields,
+        **unit_fields,
         signs=np.ones((order, 3), dtype=np.int8),
         representative_rows=np.ascontiguousarray(representative_rows, dtype=np.int64),
         full_to_wedge=np.ascontiguousarray(full_to_wedge, dtype=np.int64),
@@ -2260,11 +3355,16 @@ def detect_point_group_reduction(
         generator_bits=np.zeros((order, 0), dtype=np.int8),
         full_operations=np.ascontiguousarray(candidates, dtype=np.int8),
         sector_characters=np.ascontiguousarray(characters),
-        sector_weights=np.asarray(plan.weights, dtype=np.int64),
+        sector_weights=weights,
+        sector_partner_irreps=partner_irreps,
+        sector_repeated_irreps=repeated_irreps,
+        sector_abelian_split=abelian_split,
+        sector_abelian_split_source=abelian_split_source,
         coset_images=np.ascontiguousarray(coset_images),
         coset_operations=np.ascontiguousarray([candidates[index] for index in plan.cosets], dtype=np.int8),
         grid=grid,
     )
+    return point_group, float(plan.cost) + max(sector_cost, 0.0) * len(plan.characters)
 
 
 def periodic_abelian_reduction(
@@ -2278,8 +3378,9 @@ def periodic_abelian_reduction(
     """The largest group of commuting involutions ``r -> R r + t`` of a periodic cell, or ``abelian`` where it is
     no larger.
 
-    The orbitals of a cell that keep an abelian group (``occup.in``, ``Fix_Number_Eigenvalues``,
-    ``PARSEC_ORBITAL_GROUP=abelian``, or a plan of weighted sectors that gains too little) take the commuting signed
+    The orbitals of a cell that keep an abelian group (spin, a hybrid, ``occup.in`` or ``Fix_Number_Eigenvalues``
+    where ``driver._orbital_group_refusal`` refuses them the weighted sectors, ``PARSEC_ORBITAL_GROUP=abelian``, or a
+    plan of weighted sectors that gains too little) take the commuting signed
     permutations about the origin (:meth:`SignedPermutationReduction.detect`).  The operations of the cell with their
     translations (:func:`_space_group_operations`: the half-cell translations of a cell that repeats a smaller one,
     the operations about a centre off the origin) hold a larger one: for a diamond supercell 32 operations (the
@@ -2296,7 +3397,7 @@ def periodic_abelian_reduction(
         or periodic_abelian_translation_setting() == "off"
         or periodic_translation_setting() == "off"
         or _lattice_period(grid) is None
-        or not _periodic_row_major(grid)
+        or not _translation_grid(grid)
     ):
         return abelian
     from ..SCF.kpoint_sectors import CellGroup, largest_commuting_involutions, little_group_reduction
@@ -2319,8 +3420,14 @@ def lost_operations_note(
     atom_tolerance: float = DEFAULT_ATOM_TOLERANCE,
     loose_tolerance: float = LOOSE_ATOM_TOLERANCE,
     lattice_tolerance: float = 1.0e-10,
+    frame=None,
+    reported_tolerances: tuple[float, float] | None = None,
 ) -> str | None:
     """A line for the report where the atom tolerance cost the structure operations, ``None`` where it did not.
+
+    ``frame`` (:class:`.oblique_frame.IndexFrame`): ``grid`` and ``atoms`` are those of the frame of the grid indices
+    of an oblique cell, the tolerances in its units; the distances of the line are then turned Cartesian (bohr) and
+    ``reported_tolerances`` (``atom``, ``loose``, bohr) are the tolerances it names.
 
     The operations of the grid (signed permutations ``R`` that map it onto itself, for a periodic cell with a
     translation of whole grid steps) that carry every atom within ``loose_tolerance`` onto an atom of its species, but
@@ -2370,7 +3477,13 @@ def lost_operations_note(
         for positions in species.values():
             images = positions @ matrix.T + (0.0 if translation is None else translation)
             queries = images if period is None else _folded(images, period)
-            distances, _ = _matching_tree(positions, period).query(queries, k=1, workers=_QUERY_WORKERS)
+            distances, nearest = _matching_tree(positions, period).query(
+                queries, k=1, workers=_query_workers(queries.shape[0])
+            )
+            if frame is not None:
+                # (the frame of the grid indices: the displacement to the nearest atom, turned Cartesian)
+                difference = _minimum_image(images - positions[np.asarray(nearest)], period)
+                distances = np.linalg.norm(difference @ np.asarray(frame.steps, dtype=np.float64).T, axis=1)
             largest = max(largest, float(np.max(distances)))
         return largest
 
@@ -2424,11 +3537,28 @@ def lost_operations_note(
         parts.append(f"{len(lost)} rotation{'s' if len(lost) != 1 else ''} or mirror{'s' if len(lost) != 1 else ''}")
     if lost_half:
         parts.append(f"{len(lost_half)} translation{'s' if len(lost_half) != 1 else ''} by half the cell")
+    from ..Forces.sector_symmetry import MOVE_TOLERANCE
+
+    if worst > MOVE_TOLERANCE:
+        # Forces in the sectors and moves of a structure with a group check the atoms to MOVE_TOLERANCE: a
+        # tolerance that takes these operations serves a single point only
+        # (Forces/sector_symmetry.sector_force_tolerance_refusal refuses the others before their SCF).
+        advice = (
+            f"symmetrize the positions; {_ATOM_TOLERANCE_SWITCH} above {worst:.2g} serves a run without forces only: "
+            f"forces in the sectors, relaxations and molecular dynamics need the atoms on the group to "
+            f"{MOVE_TOLERANCE:g} bohr and are refused before the SCF where it holds them only more loosely; the "
+            "positions are not symmetrized"
+        )
+    else:
+        advice = (
+            f"symmetrize the positions, or set {_ATOM_TOLERANCE_SWITCH} above {worst:.2g}; the positions are not "
+            "symmetrized"
+        )
+    if reported_tolerances is not None:
+        atom_tolerance, loose_tolerance = (float(value) for value in reported_tolerances)
     return (
         f"{' and '.join(parts)} map the atoms within {loose_tolerance:g} bohr but not within the atom tolerance "
-        f"{atom_tolerance:g} bohr: the input is symmetric only to {worst:.2g} bohr and loses them "
-        f"(symmetrize the positions, or set {_ATOM_TOLERANCE_SWITCH} above {worst:.2g}; the positions are not "
-        "symmetrized)"
+        f"{atom_tolerance:g} bohr: the input is symmetric only to {worst:.2g} bohr and loses them ({advice})"
     )
 
 
@@ -2487,17 +3617,22 @@ __all__ = [
     "_fast_maps_requested",
     "_grid_row_mapping_operation",
     "abelian_sector_operations",
+    "EXACT_ORBIT_TOLERANCE",
     "attach_abelian_atom_orbits",
     "compress_projectors_for_sectors",
+    "defect_centre_note",
     "detect_point_group_reduction",
     "orbital_group_max_cost",
     "projector_orbit_counts",
+    "sector_orbits_exact",
+    "sector_orbits_exact_setting",
     "diagonal_subgroup_reduction",
     "lost_operations_note",
     "orbital_group_policy",
     "periodic_abelian_reduction",
     "periodic_abelian_translation_setting",
     "periodic_centre_setting",
+    "periodic_defect_centre_setting",
     "periodic_symmetry_setting",
     "periodic_trivial_origin_setting",
     "symmetry_atom_tolerance",

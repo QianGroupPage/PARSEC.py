@@ -340,7 +340,11 @@ class ControlTests(unittest.TestCase):
             self.assertIn(text, repr(shown))
         scf = SCFSettings()
         self.assertNotIn("convergence_criterion_approach", repr(scf))
-        self.assertEqual(scf.approach_criterion, 100.0 * scf.convergence_criterion)
+        # PARSEC_APPROACH_CRITERION: 100 x vconv by default (off), 10 x vconv under the opt-in auto
+        with patch.dict("os.environ", {"PARSEC_APPROACH_CRITERION": "off"}):
+            self.assertEqual(scf.approach_criterion, 100.0 * scf.convergence_criterion)
+        with patch.dict("os.environ", {"PARSEC_APPROACH_CRITERION": "auto"}):
+            self.assertEqual(scf.approach_criterion, 10.0 * scf.convergence_criterion)
         approach = SCFSettings(convergence_criterion_approach=0.05)
         self.assertIn("convergence_criterion_approach=0.05", repr(approach))
         self.assertEqual(approach.approach_criterion, 0.05)
@@ -621,7 +625,8 @@ class SCFTests(unittest.TestCase):
             result = run_scf(system, eigenproblem_solver=recording_solver)
             return list(degrees), result
 
-        default_degrees, default_result = run(None)
+        with patch.dict("os.environ", {"PARSEC_APPROACH_CRITERION": "off"}):
+            default_degrees, default_result = run(None)
         loose_degrees, loose_result = run(10.0)
         # A loose approach criterion lowers the degree from the sixth
         # iteration on (iter > 4 after the fifth: PARSEC 1.5's rule, the
@@ -637,15 +642,19 @@ class SCFTests(unittest.TestCase):
             earlier_degrees,
             [max(10, 15 - max(0, k - 6)) for k in range(1, len(earlier_degrees) + 1)],
         )
-        # The default 100 * vconv is the former hard-coded criterion.
-        weighted = [step.weighted_residual for step in default_result.history]
-        degree = 15
-        expected = []
-        for iteration, residual in enumerate(weighted, start=1):
-            expected.append(degree)
-            if iteration > 4 and residual < 100 * 1e-6 and degree > 10:
-                degree -= 1
-        self.assertEqual(default_degrees, expected)
+        # The default 100 * vconv (PARSEC_APPROACH_CRITERION=off), the former hard-coded criterion, and the opt-in
+        # 10 * vconv (auto).
+        with patch.dict("os.environ", {"PARSEC_APPROACH_CRITERION": "auto"}):
+            auto_degrees, auto_result = run(None)
+        for factor, degrees_run, result_run in ((100, default_degrees, default_result), (10, auto_degrees, auto_result)):
+            weighted = [step.weighted_residual for step in result_run.history]
+            degree = 15
+            expected = []
+            for iteration, residual in enumerate(weighted, start=1):
+                expected.append(degree)
+                if iteration > 4 and residual < factor * 1e-6 and degree > 10:
+                    degree -= 1
+            self.assertEqual(degrees_run, expected)
 
 
 class KPointTests(unittest.TestCase):

@@ -71,6 +71,7 @@ from scipy.special import erf, erfc, erfcx, k0, k1, polygamma, psi
 
 from ..models import Atom, ChargedSheet, SpeciesPotential
 from ..Pseudopotential import ParsecPseudopotential
+from ..Pseudopotential.local_filter import filtered_local_reach
 
 #: ``sigmafac`` of ``const.f90``: Gaussian width per core radius.
 GAUSSIAN_WIDTH_FACTOR = 0.5
@@ -120,6 +121,20 @@ class ShortRangeLocalPotential:
     grid_charge: float
 
 
+_short_range_provider = None
+
+
+def set_short_range_provider(provider=None) -> None:
+    """Install (or, with ``None``, remove) a faster :func:`short_range_local_potential`.
+
+    ``provider(grid, atoms, potentials, specifications)`` returns the :class:`ShortRangeLocalPotential` of the
+    readable loop, or ``None`` for an input it does not take (the loop then runs).  The performance counterpart
+    lives in ``parsec_python.acceleration.V_ion.confined_setup``.
+    """
+    global _short_range_provider
+    _short_range_provider = provider
+
+
 def short_range_local_potential(
     grid,
     atoms: Sequence[Atom],
@@ -130,8 +145,14 @@ def short_range_local_potential(
 
     The images of every atom are Fortran's ``|m_i| <= nint(6 sigma/|a_i|) + 1``
     (:meth:`parsec_python.Grid.confined.ConfinedPeriodicGrid.compensation_image_translations`).
+    A builder installed with :func:`set_short_range_provider` runs first (importing
+    :mod:`parsec_python.acceleration` installs one that returns this sum bit for bit, its images on threads).
     """
 
+    if _short_range_provider is not None:
+        provided = _short_range_provider(grid, atoms, potentials, specifications)
+        if provided is not None:
+            return provided
     total = np.zeros(grid.size, dtype=np.float64)
     gaussian = np.zeros(grid.size, dtype=np.float64)
     nominal = 0.0
@@ -143,7 +164,8 @@ def short_range_local_potential(
         nominal += charge
         density_factor = charge / sigma**3 / np.sqrt(np.pi) / np.pi
         position = np.asarray(atom.position, dtype=np.float64)
-        for translation in grid.compensation_image_translations(position, sigma):
+        reach = filtered_local_reach(potential, specification.local_angular_momentum)
+        for translation in grid.compensation_image_translations(position, sigma, reach):
             distance = np.linalg.norm(grid.coordinates - (position + translation), axis=1)
             total += potential.local_potential(
                 distance,
@@ -460,6 +482,7 @@ __all__ = [
     "charged_sheet_potential",
     "fortran_core_radius",
     "gaussian_width",
+    "set_short_range_provider",
     "short_range_local_potential",
     "slab_ewald",
     "wire_ion_ion_energy_and_forces",

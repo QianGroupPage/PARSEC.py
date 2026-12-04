@@ -28,6 +28,7 @@ from parsec_python.Eigensolvers.chebdav import (
 )
 
 from ..backends.cupy import device_stage, require_cupy
+from ..backends.device_checks import all_finite
 from .small_dense import symmetric_eigh
 from .chebyshev import chebff_filter, chebyshev_filter
 from .lapack_random import LapackRandom
@@ -189,8 +190,8 @@ def _orthonormalize_appended(
     existing_columns: int,
     appended_columns: int,
     generator: LapackRandom,
-) -> None:
-    """Run PARSEC ``orth_normal`` only on a newly appended device block."""
+):
+    """Run PARSEC ``orth_normal`` only on a newly appended device block; returns its result."""
 
     stop = existing_columns + appended_columns
     use_block = chebdav_block_orth_requested(
@@ -208,14 +209,76 @@ def _orthonormalize_appended(
             stats.initial_block_orth_calls += 1
             if result.algorithm != "block_cgs2_device_mgs2":
                 stats.initial_block_orth_fallbacks += 1
-        return
-    orthonormalize(
+        return result
+    return orthonormalize(
         basis[:, :stop],
         existing_columns=existing_columns,
         existing_are_orthonormal=True,
         rng=generator,
         copy=False,
     )
+
+
+def _filter_in_unit(operator: Any, block: Any):
+    """A CHEBDAV filtered block projected onto the representations of a unit (``PARSEC_ORBITAL_IRREPS``), in place.
+
+    The block itself for a sector solved whole (no ``irrep_projection``: the route of before, untouched).  The
+    random start and the random candidates of a unit hold every representation of its sector, and the filter
+    amplifies the low levels of all of them; the projection after the filter keeps those of the unit, as after
+    every CHEBFF and SUBSPACE filter (:func:`.irrep_projection.project_filtered`).
+    """
+
+    from .irrep_projection import project_filtered
+
+    return project_filtered(operator, block)
+
+
+def _orthonormalize_appended_in_unit(
+    operator: Any,
+    basis: Any,
+    existing_columns: int,
+    appended_columns: int,
+    generator: LapackRandom,
+    result: Any,
+    orthonormalize_again=None,
+) -> None:
+    """Keep an appended and orthonormalized block of a unit in the range of its projector.
+
+    Nothing for a sector solved whole.  For a unit (``irrep_projection``), as
+    :func:`.irrep_projection.orthonormal_in_unit` does for a whole basis: where the orthonormalization drew a random
+    column for a dependent one, or the share of the block outside the range exceeds
+    :data:`.irrep_projection.UNIT_BASIS_TOLERANCE` (one combination of its columns), the block is projected and
+    orthonormalized again against the columns before it (which lie in the range), at most three times, by
+    ``orthonormalize_again()`` (the orthonormalization that gave ``result``; :func:`_orthonormalize_appended`
+    without it).
+    """
+
+    projection = getattr(operator, "irrep_projection", None)
+    if projection is None or appended_columns < 1:
+        return
+    from .irrep_projection import UNIT_BASIS_TOLERANCE, unit_basis_share
+
+    if orthonormalize_again is None:
+        def orthonormalize_again():
+            return _orthonormalize_appended(operator, basis, existing_columns, appended_columns, generator)
+
+    stop = existing_columns + appended_columns
+    drawn = int(getattr(result, "random_replacements", 0) or 0)
+    for _ in range(3):
+        block = basis[:, existing_columns:stop]
+        share = unit_basis_share(projection, block)
+        if share is None or (share <= UNIT_BASIS_TOLERANCE and not drawn):
+            return
+        projection.apply(block, filtered=False)
+        projection.record(repair=True)
+        result = orthonormalize_again()
+        drawn = int(getattr(result, "random_replacements", 0) or 0)
+    share = unit_basis_share(projection, basis[:, existing_columns:stop])
+    if share is not None and (share > UNIT_BASIS_TOLERANCE or drawn):
+        raise RuntimeError(
+            f"the CHEBDAV block of unit {projection.representation} stays outside the range of its projector "
+            f"({share:.2e}; PARSEC_ORBITAL_IRREPS=off solves the sectors of before)"
+        )
 
 
 def _insert_locked_pair(
@@ -335,20 +398,27 @@ def _final_approximate_subspace(
         # operation.  Route that wide suffix through the large-subspace path;
         # the ordinary Davidson loop continues to use its exact six-column
         # PARSEC block orthogonalization above.
-        orthonormalize_complete_appended_subspace(
-            basis[:, :target_columns],
-            existing_columns=locked_count,
-            active_columns=target_columns,
-            rng=generator,
-        )
+        def orthonormalize_cleanup():
+            return orthonormalize_complete_appended_subspace(
+                basis[:, :target_columns],
+                existing_columns=locked_count,
+                active_columns=target_columns,
+                rng=generator,
+            )
     else:
-        _orthonormalize_appended(
-            operator,
-            basis,
-            locked_count,
-            active_count,
-            generator,
-        )
+        def orthonormalize_cleanup():
+            return _orthonormalize_appended(
+                operator,
+                basis,
+                locked_count,
+                active_count,
+                generator,
+            )
+    # (a unit of irreducible representations keeps the suffix in the range of its projector)
+    _orthonormalize_appended_in_unit(
+        operator, basis, locked_count, active_count, generator, orthonormalize_cleanup(),
+        orthonormalize_again=orthonormalize_cleanup,
+    )
     active_values, active_vectors, active_residuals = _rayleigh_ritz_upper(
         operator,
         basis[:, locked_count:target_columns],
@@ -369,6 +439,44 @@ def _final_approximate_subspace(
         # PARSEC counts the filter but omits the cleanup projection H action.
         polynomial_degree * active_count,
     )
+
+
+def _complete_degenerate_levels(operator, eigenvalues, vectors, residual_norms, settings, block_size, upper_bound):
+    """:func:`parsec_python.Eigensolvers.chebdav_completion.complete_degenerate_levels` on the device: the filter of
+    CHEBDAV, the probe's random stream of the reference solver, the projection of a unit of irreducible
+    representations, and the counts of
+    the probed first solves and of the levels they added on the operator's timing record."""
+
+    from parsec_python.Eigensolvers.chebdav_completion import PROBE_SEED, complete_degenerate_levels
+
+    cp, _ = require_cupy()
+    projection = getattr(operator, "irrep_projection", None)
+    with device_stage(operator, "initial_cleanup_seconds"):
+        eigenvalues, vectors, residual_norms, completion = complete_degenerate_levels(
+            lambda block: _apply(operator, block),
+            eigenvalues,
+            vectors,
+            residual_norms,
+            xp=cp,
+            filter_block=lambda block, lower, upper: chebyshev_filter(
+                operator, block, degree=settings.polynomial_degree, lower_bound=lower, upper_bound=upper,
+                reference_eigenvalue=lower,
+            ),
+            # (the numbers of the reference solver, drawn on the host: the device solve and the CPU one probe alike)
+            random_block=lambda rows, columns, index: cp.asarray(
+                np.random.default_rng((PROBE_SEED, index)).uniform(-1.0, 1.0, (rows, columns)), dtype=cp.float64
+            ),
+            block_size=block_size,
+            degree=settings.polynomial_degree,
+            upper_bound=upper_bound,
+            tolerance=settings.convergence_tolerance,
+            project=None if projection is None else (lambda block: projection.apply(block, filtered=False)),
+        )
+    stats = getattr(operator, "timing_stats", None)
+    if completion.probed and stats is not None and hasattr(stats, "chebdav_completion_probes"):
+        stats.chebdav_completion_probes += 1
+        stats.chebdav_completion_levels += int(completion.added)
+    return eigenvalues, vectors, residual_norms, completion
 
 
 def run_chebdav(
@@ -415,6 +523,10 @@ def run_chebdav(
     )
 
     basis_generator = LapackRandom(settings.basis_seed)
+    # PARSEC_CHEBDAV_COMPLETION: random columns where a degenerate group of the block size locks
+    from parsec_python.Eigensolvers.chebdav_completion import InjectionTracker, injection_wanted
+
+    injection = InjectionTracker(block_size) if injection_wanted() else None
     if spectral_bound is None:
         from parsec_python.Eigensolvers.spectral_bounds import bound_request
 
@@ -459,18 +571,19 @@ def run_chebdav(
     )
     initial = cp.asarray(initial_host, dtype=cp.float64, order="F")
     with device_stage(operator, "initial_filter_seconds"):
-        basis[:, :block_size] = chebyshev_filter(
+        basis[:, :block_size] = _filter_in_unit(operator, chebyshev_filter(
             operator,
             initial,
             degree=settings.polynomial_degree,
             lower_bound=lower_bound,
         upper_bound=upper_bound,
         reference_eigenvalue=lower_bound,
-        )
+        ))
     del initial_host, initial
     with device_stage(operator, "initial_orthogonalization_seconds"):
-        _orthonormalize_appended(
-            operator, basis, 0, block_size, basis_generator
+        _orthonormalize_appended_in_unit(
+            operator, basis, 0, block_size, basis_generator,
+            _orthonormalize_appended(operator, basis, 0, block_size, basis_generator),
         )
 
     matrix_vector_products = bound.steps + settings.polynomial_degree * block_size
@@ -617,6 +730,13 @@ def run_chebdav(
 
         newly_locked = locked_count - locked_before
         last_newly_locked = newly_locked
+        inject = bool(
+            injection is not None
+            and newly_locked
+            and injection.due(
+                cp.asnumpy(locked_values[:locked_count]), settings.convergence_tolerance * running_ritz_max
+            )
+        )
         if (locked_count >= wanted_states and not reordered) or (
             locked_count >= wanted_states + 1
         ):
@@ -715,6 +835,12 @@ def run_chebdav(
                 if locked_count
                 else first_nonconverged
             )
+            if inject:
+                # (the block of this step from the random columns of the completion, filtered at the same cut)
+                candidates = cp.asarray(injection.block(dimension, block_size), dtype=cp.float64, order="F")
+                stats = getattr(operator, "timing_stats", None)
+                if stats is not None and hasattr(stats, "chebdav_completion_injections"):
+                    stats.chebdav_completion_injections += 1
 
         second_largest = _ritz_scalar(
             ritz_values,
@@ -730,22 +856,25 @@ def run_chebdav(
         if append_stop > maximum_subspace_dimension:
             break
         with device_stage(operator, "initial_filter_seconds"):
-            basis[:, append_start:append_stop] = chebyshev_filter(
+            basis[:, append_start:append_stop] = _filter_in_unit(operator, chebyshev_filter(
                 operator,
                 candidates,
                 degree=settings.polynomial_degree,
                 lower_bound=lower_bound,
             upper_bound=upper_bound,
             reference_eigenvalue=lower_bound,
-            )
+            ))
         matrix_vector_products += settings.polynomial_degree * block_size
         with device_stage(operator, "initial_orthogonalization_seconds"):
-            _orthonormalize_appended(
-                operator,
-                basis,
-                append_start,
-                block_size,
-                basis_generator,
+            _orthonormalize_appended_in_unit(
+                operator, basis, append_start, block_size, basis_generator,
+                _orthonormalize_appended(
+                    operator,
+                    basis,
+                    append_start,
+                    block_size,
+                    basis_generator,
+                ),
             )
 
         records.append(
@@ -815,16 +944,19 @@ def run_chebdav(
         )
         matrix_vector_products += cleanup_mv
 
+    # PARSEC_CHEBDAV_COMPLETION: members of degenerate levels beyond the random vectors drawn
+    # (parsec_python.Eigensolvers.chebdav_completion); the workspace goes first, as at the return
+    del basis, applied_basis, projected, ritz_projection_workspace
+    eigenvalues, vectors, residual_norms, completion = _complete_degenerate_levels(
+        operator, eigenvalues, vectors, residual_norms, settings, block_size, upper_bound
+    )
+    matrix_vector_products += completion.matrix_vector_products
+
     # One coarse validation preserves an actionable nonfinite-result error
     # without synchronizing every Hamiltonian application in the Davidson
-    # loop.  The reductions are queued together and only the final scalar is
-    # transferred to the host.
-    all_finite = (
-        cp.all(cp.isfinite(eigenvalues))
-        & cp.all(cp.isfinite(vectors))
-        & cp.all(cp.isfinite(residual_norms))
-    )
-    if not bool(all_finite.item()):
+    # loop.  The tests are queued together and only one flag is transferred
+    # to the host (backends/device_checks.py: no CUB reduction to compile).
+    if not all_finite(eigenvalues, vectors, residual_norms):
         raise FloatingPointError("CHEBDAV produced a nonfinite eigensystem")
 
     state = DeviceChebDavState(

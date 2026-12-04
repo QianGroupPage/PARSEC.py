@@ -120,13 +120,14 @@ def device_values(kernel, q, *, out=None):
     """``kernel.values(q)`` (Rydberg) as a CuPy float64 array on the current device.
 
     ``kernel`` is a :class:`parsec_python.Hartree.exchange_kernel.PeriodicExchangeKernel`; ``out`` (optional) a
-    C-contiguous float64 CuPy array of ``kernel.shape`` to fill.  A truncated slab kernel goes through
-    ``kernel.values(q, xp=cupy)``.
+    C-contiguous float64 CuPy array of ``kernel.shape`` to fill.  A truncated slab kernel and the kernel of a
+    generalized k-point grid (``kernel.superlattice``) go through ``kernel.values(q, xp=cupy)``.
     """
 
     import cupy as cp
 
-    if kernel.truncated:
+    if kernel.truncated or getattr(kernel, "superlattice", None) is not None:
+        # (the double grid of a generalized k grid is no product of per-axis tests: the elementwise CuPy path)
         values = kernel.values(q, xp=cp)
         if out is None:
             return values

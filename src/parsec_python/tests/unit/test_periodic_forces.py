@@ -240,7 +240,69 @@ class ComponentDerivativeTests(unittest.TestCase):
 
     def test_an_atom_within_round_off_of_a_grid_point(self) -> None:
         # Found when both sets of routines were compared: the 1/|d| of a round-off distance made |grad beta| 1.8e6 (Si64, 82 Ry/bohr).
-        # Below min(first radial knot, ROUND_OFF_DISTANCE) the distance is clamped: continuous, bounded.
+        # Below min(first radial knot, ROUND_OFF_DISTANCE) the distance is clamped: continuous, bounded.  The rule
+        # of PARSEC_PROJECTOR_CENTER=off (the default before 2026-11-21).
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"PARSEC_PROJECTOR_CENTER": "off"}):
+            self._round_off_rule_off()
+
+    def test_an_atom_within_the_first_knot_of_a_grid_point(self) -> None:
+        # PARSEC_PROJECTOR_CENTER=tip: nonloc.F90's rnorm = max(|d|, rs(2)), also on the atom itself; the gradient of a
+        # round-off distance and of an atom on the point is that of the clamp.  (auto takes the gradient next to an
+        # atom at 3e-3 bohr: tests/unit/test_projector_center_rule.py.)
+        import os
+        from unittest import mock
+
+        cube = PeriodicCell(lattice_vectors=5.6 * np.eye(3))
+        grid = build_periodic_grid(cube, PeriodicGridSettings(fortran_routines=True, spacing=0.7, expansion_order=4))
+        node = grid.coordinates[int(np.argmin(np.linalg.norm(grid.coordinates - 2.8, axis=1)))]
+        first_knot = self.si_potentials["Si"].radii[0]
+
+        def gradients(offset):
+            with mock.patch.dict(os.environ, {"PARSEC_PROJECTOR_CENTER": "tip"}):
+                return build_periodic_projector_gradients(
+                    grid, [Atom("Si", node + offset)], self.si_potentials, self.si, cube.lattice_vectors
+                )
+
+        def largest(result):
+            return max(abs(component).max() for component in result.components)
+
+        exact = gradients(np.zeros(3))
+        bound = largest(gradients(np.array([0.0, first_knot, 0.0])))
+        for name, offset in (
+            ("round-off", np.array([1.8e-15, 0.0, -1.8e-15])),
+            ("round-off, one axis", np.array([0.0, 3.6e-15, 0.0])),
+            ("half the knot", np.array([0.0, 0.5 * first_knot, 0.0])),
+        ):
+            with self.subTest(case=name):
+                result = gradients(offset)
+                self.assertLess(largest(result), 1.001 * bound)
+                if "round-off" in name:
+                    for a, b in zip(result.components, exact.components):
+                        self.assertLess(abs(a - b).max(), 1.0e-9 * bound)
+        # an atom exactly on the grid point: the slope w(rs(2))/rs(2) of its p projector at that point (Fortran's
+        # ylm_real with rr = 0), not zero
+        centre = int(np.argmin(np.linalg.norm(grid.coordinates - node, axis=1)))
+        self.assertGreater(abs(exact.components[0][centre]).max(), 0.0)
+        # just below and just above the knot: the derivative of the projectors themselves (the projector of a flat
+        # table has a kink at the knot: w(rs(2)) |d|/rs(2) inside, w(|d|) outside, so the gradient steps there)
+        def projectors(offset):
+            with mock.patch.dict(os.environ, {"PARSEC_PROJECTOR_CENTER": "tip"}):
+                return build_nonlocal_projectors(
+                    grid, [Atom("Si", node + offset)], self.si_potentials, self.si, cube.lattice_vectors
+                ).projectors.toarray()
+
+        step = 1.0e-4 * first_knot
+        for fraction in (0.999, 1.001):
+            offset = np.array([0.0, fraction * first_knot, 0.0])
+            derivative = (projectors(offset - [0.0, step, 0.0]) - projectors(offset + [0.0, step, 0.0])) / (2.0 * step)
+            with self.subTest(knot_fraction=fraction):
+                gradient = gradients(offset).components[1].toarray()
+                self.assertLess(abs(gradient - derivative).max(), 1.0e-6 * bound)
+
+    def _round_off_rule_off(self) -> None:
         from parsec_python.Forces.periodic import ROUND_OFF_DISTANCE
 
         cube = PeriodicCell(lattice_vectors=5.6 * np.eye(3))
@@ -375,6 +437,66 @@ class SelfConsistentForceTests(unittest.TestCase):
         forces = self.check(_hydrogen_cell(5.0 * np.eye(3), _H2))
         self.assertTrue(np.any(forces.local.core_correction != 0.0))
         self.assertTrue(np.any(forces.nonlocal_pseudopotential != 0.0))
+
+    def test_gamma_zero_average_xc_core_term(self) -> None:
+        # PARSEC's potshift (the default of a 3-D cell): the core term takes the potential with its average added back
+        # (PARSEC_CORE_FORCE_XC=auto), the derivative of the energy; shifted, as before, misses c dQ_c/dR
+        import os
+        from dataclasses import replace
+        from unittest import mock
+
+        problem = _hydrogen_cell(5.0 * np.eye(3), _H2)
+        problem = replace(problem, scf=replace(problem.scf, zero_average_xc_potential=True))
+        forces = self.check(problem)
+        self.assertTrue(np.any(forces.local.core_correction != 0.0))
+        backend = periodic_backend(None)
+        system = prepare_periodic_single_point(problem)
+        result = backend.run_scf(system)
+        from parsec_python.Forces.periodic import core_force_xc_average
+
+        average = core_force_xc_average(system, result)
+        self.assertNotEqual(average, 0.0)
+        with mock.patch.dict(os.environ, {"PARSEC_CORE_FORCE_XC": "shifted"}):
+            self.assertEqual(core_force_xc_average(system, result), 0.0)
+            shifted = backend.compute_forces(system, result, symmetrize=False)
+        auto = backend.compute_forces(system, result, symmetrize=False)
+        # only the core term changes, by the core term of the constant potential `average`
+        np.testing.assert_array_equal(auto.local.ionic, shifted.local.ionic)
+        np.testing.assert_array_equal(auto.nonlocal_pseudopotential, shifted.nonlocal_pseudopotential)
+        self.assertGreater(float(np.max(np.abs(auto.local.core_correction - shifted.local.core_correction))), 0.0)
+        with mock.patch.dict(os.environ, {"PARSEC_CORE_FORCE_XC": "bad"}):
+            with self.assertRaisesRegex(ValueError, "PARSEC_CORE_FORCE_XC"):
+                core_force_xc_average(system, result)
+
+    def test_core_term_average_skips_cells_without_a_core_charge(self) -> None:
+        # the readers give a table without a core charge an array of zeros: no second evaluation of the functional
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from parsec_python.Forces.periodic import core_force_xc_average
+
+        scf = SimpleNamespace(zero_average_xc_potential=True, is_meta_gga=False, spin_polarized=False)
+
+        def stub(core):
+            evaluate = mock.Mock(return_value=SimpleNamespace(potential=np.full(4, -0.5)))
+            system = SimpleNamespace(
+                reference=None,
+                evaluate_xc=evaluate,
+                input=SimpleNamespace(scf=scf, grid=SimpleNamespace(periodicity=3)),
+                pseudopotentials={"C": SimpleNamespace(core_density=core)},
+            )
+            return system, evaluate
+
+        result = SimpleNamespace(density=np.ones(4))
+        system, evaluate = stub(np.zeros(6))
+        self.assertEqual(core_force_xc_average(system, result), 0.0)
+        evaluate.assert_not_called()
+        system, evaluate = stub(None)
+        self.assertEqual(core_force_xc_average(system, result), 0.0)
+        evaluate.assert_not_called()
+        system, evaluate = stub(np.array([0.0, 0.3, 0.1]))
+        self.assertEqual(core_force_xc_average(system, result), -0.5)
+        evaluate.assert_called_once()
 
     def test_gamma_general_cell(self) -> None:
         lattice = [[5.0, 0.0, 0.0], [1.5, 5.0, 0.0], [0.0, 0.0, 5.0]]

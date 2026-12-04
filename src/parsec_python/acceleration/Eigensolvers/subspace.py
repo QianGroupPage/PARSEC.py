@@ -8,12 +8,14 @@ from typing import Any
 
 import numpy as np
 
+from parsec_python.Eigensolvers.filter_plan import later_filter_blocks
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
-from parsec_python.Eigensolvers.subspace import SubspaceSettings, subspace_filter_bounds
+from parsec_python.Eigensolvers.subspace import SubspaceSettings, _adapt_polynomial_degree, subspace_filter_bounds
 
 from ..backends.cupy import device_stage
 from .chebyshev import FilterBlock, subspace_filter, subspace_filter_blocks
 from .handover import RitzHandover, release_coefficients
+from .irrep_projection import orthonormal_in_unit
 from .orthogonalize import orthonormalize_complete_subspace
 from .rayleigh_ritz import (
     DeviceRayleighRitzResult,
@@ -21,6 +23,7 @@ from .rayleigh_ritz import (
     generalized_rayleigh_ritz,
     generalized_ritz_requested,
     rayleigh_ritz,
+    ritz_route_rows,
     streaming_ritz_requested,
 )
 from .spectral_bounds import LanczosBoundResult, lanczos_upper_bound
@@ -108,18 +111,10 @@ def adapt_polynomial_degree(
     lower_bound: float,
     upper_bound: float,
 ) -> int:
-    """Apply PARSEC's spectral-width lower limits to the filter degree."""
+    """Apply PARSEC's spectral-width lower limits to the filter degree (the reference solver's table, which also
+    records the floor for the NOTE of PARSEC_FILTER_DEGREE_STALL)."""
 
-    interval = upper_bound - lower_bound
-    if interval > 1400.0:
-        return max(requested_degree, 15)
-    if interval > 1200.0:
-        return max(requested_degree, 11)
-    if interval > 1000.0:
-        return max(requested_degree, 9)
-    if interval > 850.0:
-        return max(requested_degree, 8)
-    return requested_degree
+    return _adapt_polynomial_degree(requested_degree, lower_bound, upper_bound)
 
 
 def filter_degree(
@@ -218,11 +213,10 @@ def run_subspace_filter(
         else:
             upper_bound = float(lower_bound + max(abs(lower_bound), 1.0))
     degree = filter_degree(settings, state, lower_bound, upper_bound)
-    blocks = subspace_filter_blocks(
-        state.working_states,
-        settings.block_size,
-        degree,
-        settings.degree_delta,
+    # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate).
+    blocks = later_filter_blocks(
+        settings, state.eigenvalues, lower_bound, upper_bound, degree, state.working_states,
+        ritz_columns=state.handover is None, first_pass=state.first_filter,
     )
     # A consumed state may be filtered in place when the following Ritz solve
     # needs no second tall array either (see ``streaming_ritz_requested``).
@@ -242,10 +236,11 @@ def run_subspace_filter(
             block_size=settings.block_size,
             reset_recurrence_per_block=settings.reset_recurrence_per_block,
             out=state.vectors if filter_in_place else None,
+            blocks=blocks,
         )
     use_generalized_ritz = bool(
         not state.generalized_ritz_failed
-        and generalized_ritz_requested(*map(int, filtered.shape))
+        and generalized_ritz_requested(ritz_route_rows(operator, int(filtered.shape[0])), int(filtered.shape[1]))
     )
     generalized_ritz_failed = state.generalized_ritz_failed
     if use_generalized_ritz:
@@ -267,9 +262,11 @@ def run_subspace_filter(
             generalized_ritz_failed = True
             note = "QR fallback"
             with device_stage(operator, "subspace_orthogonalization_seconds"):
-                basis = orthonormalize_complete_subspace(
-                    filtered, rng=generator
-                ).basis
+                # A unit of irreducible representations keeps its basis in
+                # their range (irrep_projection.orthonormal_in_unit).
+                basis = orthonormal_in_unit(
+                    operator, orthonormalize_complete_subspace(filtered, rng=generator), generator
+                )
             with device_stage(operator, "subspace_ritz_seconds"):
                 ritz = rayleigh_ritz(
                     operator,
@@ -279,7 +276,9 @@ def run_subspace_filter(
     else:
         note = "QR route"
         with device_stage(operator, "subspace_orthogonalization_seconds"):
-            basis = orthonormalize_complete_subspace(filtered, rng=generator).basis
+            basis = orthonormal_in_unit(
+                operator, orthonormalize_complete_subspace(filtered, rng=generator), generator
+            )
         with device_stage(operator, "subspace_ritz_seconds"):
             ritz = rayleigh_ritz(
                 operator,

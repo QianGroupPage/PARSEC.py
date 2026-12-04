@@ -144,6 +144,48 @@ def _representative_images(
 
 
 @dataclass(frozen=True)
+class PartnerRows:
+    """The partner rows of a unit that is a sector of a larger subgroup ``K`` (``PARSEC_ORBITAL_IRREP_ROWS=partner``).
+
+    ``cosets``: the positions of the right cosets of ``H`` that make ``K``; ``first[k]``: the first row of the unit's
+    sector of ``H`` in partner row ``k`` (ascending); ``row_of_sector[s]``: the partner row of sector row ``s``
+    (``-1`` where the unit is zero there: an orbit of ``K`` that its character does not admit); ``values[s]``: the
+    coefficient ``e_s`` of the isometry ``E`` (``x_sector = E x_partner``: ``x_sector[s] = values[s] *
+    x_partner[row_of_sector[s]]``), ``+-sqrt(|O_s| / |O_K|)``, positive at ``first``.
+    """
+
+    representation: int
+    cosets: tuple[int, ...]
+    first: np.ndarray
+    row_of_sector: np.ndarray
+    values: np.ndarray
+
+    @property
+    def rows(self) -> int:
+        return int(self.first.size)
+
+    def expand(self, vectors: np.ndarray) -> np.ndarray:
+        """``E x``: partner rows (rows x columns, or one vector) to the coefficients of the sector of ``H``."""
+
+        array = np.asarray(vectors, dtype=np.float64)
+        held = self.row_of_sector >= 0
+        out = np.zeros((self.row_of_sector.size,) + array.shape[1:], dtype=np.float64)
+        scale = self.values[held] if array.ndim == 1 else self.values[held][:, None]
+        out[held] = scale * array[self.row_of_sector[held]]
+        return out
+
+    def restrict(self, vectors: np.ndarray) -> np.ndarray:
+        """``E^T y``: coefficients of the sector of ``H`` to partner rows."""
+
+        array = np.asarray(vectors, dtype=np.float64)
+        held = np.flatnonzero(self.row_of_sector >= 0)
+        out = np.zeros((self.rows,) + array.shape[1:], dtype=np.float64)
+        scale = self.values[held] if array.ndim == 1 else self.values[held][:, None]
+        np.add.at(out, self.row_of_sector[held], scale * array[held])
+        return out
+
+
+@dataclass(frozen=True)
 class ReflectionRepresentationDecomposition:
     """Character table, row phases, and stabilizer-filtered sector maps."""
 
@@ -153,6 +195,15 @@ class ReflectionRepresentationDecomposition:
     orbit_to_sector: np.ndarray
     # Orbit index list of each representation, kept after its first request.
     _sector_orbit_lists: dict[int, np.ndarray] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The projector tables of the units of irreducible representations (projection_tables), kept likewise.
+    _projection_tables: dict[int, tuple] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The partner rows of the units that are sectors of a larger subgroup (partner_rows, partner_decomposition,
+    # solved_size; PARSEC_ORBITAL_IRREP_ROWS), kept likewise.
+    _partner_cache: dict = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
@@ -177,6 +228,472 @@ class ReflectionRepresentationDecomposition:
         if weights is None:
             return np.ones(self.representation_count, dtype=np.int64)
         return np.asarray(weights, dtype=np.int64)
+
+    @property
+    def sector_partner_masks(self) -> tuple[int, ...] | None:
+        """Per sector, a bit mask of the representations of the full group whose partners several solved states share.
+
+        Bit ``g`` is set where the sector holds representation ``g`` of the full point group and that level's
+        partners lie in more than one solved state (:attr:`.axis_reflection.PointGroupReduction.sector_partner_irreps`);
+        ``None`` for the groups of before.  Two degenerate states whose masks share a bit may be partners of one
+        level (``Occupations.partner_occupations``).
+        """
+
+        held = getattr(self.reduction, "sector_partner_irreps", None)
+        if held is None:
+            return None
+        return tuple(sum(1 << int(g) for g in irreps) for irreps in held)
+
+    @property
+    def sector_shares(self) -> np.ndarray | None:
+        """The expected share of the states of every unit of irreducible representations (``PARSEC_ORBITAL_IRREPS``,
+        :func:`.orbital_groups.irrep_units`), ``None`` for the sectors of before (even shares)."""
+
+        shares = getattr(self.reduction, "sector_shares", None)
+        return None if shares is None else np.asarray(shares, dtype=np.float64)
+
+    def sector_projected(self, representation: int) -> bool:
+        """Whether sector ``representation`` is a unit that keeps only some representations of its character."""
+
+        projected = getattr(self.reduction, "sector_projected", None)
+        return bool(projected is not None and projected[int(representation)])
+
+    @property
+    def projected_sectors(self) -> tuple[int, ...]:
+        """The units with a projector (:meth:`sector_projected`)."""
+
+        projected = getattr(self.reduction, "sector_projected", None)
+        return () if projected is None else tuple(int(index) for index in np.flatnonzero(projected))
+
+    def projection_tables(self, representation: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """The projector of a unit onto its irreducible representations of ``G``, on its sector's coefficients.
+
+        ``None`` for a sector solved whole.  Otherwise ``(indices, scales)``, both ``terms x sector_size``: the
+        projection of a sector vector ``x`` is ``(P x)[s] = sum_t scales[t, s] * x[indices[t, s]]``.  For the right
+        coset representatives ``k`` of ``G = union H k`` (the identity first) with ``b_k != 0``
+        (``reduction.sector_projections``), and ``g^-1 = h k``:
+
+        ``P_Gamma f = (levels / |G|) sum_g chi(g) f(g^-1 r)``, so ``(P x)_w = sum_k b_k lambda(h_k) sqrt(|O_w| / |O_w'|)
+        x_w'`` where ``k r_w = h_k r_w'`` (``r_w`` the representative of orbit ``w`` of ``H``; ``lambda(h_k)`` is the
+        phase of the row ``k r_w`` in the sector, zero where that orbit is not in it).  Built once per unit.
+        """
+
+        index = int(representation)
+        if not self.sector_projected(index):
+            return None
+        cached = self._projection_tables.get(index)
+        if cached is not None:
+            return cached
+        reduction = self.reduction
+        grid = getattr(reduction, "grid", None)
+        if grid is None or getattr(reduction, "coset_operations", None) is None:
+            raise RuntimeError("the projector of a unit needs the grid and the cosets of the full group")
+        coefficients = np.asarray(reduction.sector_projections[index], dtype=np.float64)
+        orbits = self.sector_orbit_indices(index)
+        mapping = self.orbit_to_sector[index]
+        multiplicities = reduction.multiplicities.astype(np.float64)
+        size = orbits.size
+        indices: list[np.ndarray] = []
+        scales: list[np.ndarray] = []
+        for coset, coefficient in enumerate(coefficients):
+            if abs(coefficient) < 1.0e-14:
+                continue
+            if coset == 0:
+                # the identity coset (orbital_groups: the identity first)
+                indices.append(np.arange(size, dtype=np.int64))
+                scales.append(np.full(size, coefficient, dtype=np.float64))
+                continue
+            rows = self._coset_rows(coset, orbits)
+            images = reduction.full_to_wedge[rows]
+            columns = mapping[images]
+            phase = self.phases[index, rows].astype(np.float64)
+            admitted = columns >= 0
+            scale = np.where(
+                admitted, coefficient * phase * np.sqrt(multiplicities[orbits] / multiplicities[images]), 0.0
+            )
+            indices.append(np.where(admitted, columns, 0).astype(np.int64))
+            scales.append(scale)
+        tables = (np.ascontiguousarray(np.vstack(indices)), np.ascontiguousarray(np.vstack(scales)))
+        for array in tables:
+            array.setflags(write=False)
+        self._projection_tables[index] = tables
+        return tables
+
+    def project_vectors(self, values: np.ndarray, representation: int) -> np.ndarray:
+        """``P x`` of sector vectors on the host (rows x columns, or one vector): :meth:`projection_tables`."""
+
+        tables = self.projection_tables(representation)
+        array = np.asarray(values, dtype=np.float64)
+        if tables is None:
+            return array.copy()
+        indices, scales = tables
+        if array.ndim == 1:
+            return np.sum(scales * array[indices], axis=0)
+        out = np.zeros_like(array)
+        for row_indices, row_scales in zip(indices, scales):
+            out += row_scales[:, None] * array[row_indices]
+        return out
+
+    def sector_rank(self, representation: int) -> int:
+        """The dimension of the space a sector solves: its rows, or the trace of a unit's projector."""
+
+        index = int(representation)
+        tables = self.projection_tables(index)
+        if tables is None:
+            return self.sector_size(index)
+        indices, scales = tables
+        own = np.arange(indices.shape[1], dtype=np.int64)
+        return int(round(float(np.sum(np.where(indices == own[None, :], scales, 0.0)))))
+
+    def partner_cosets(self, representation: int) -> tuple[int, ...] | None:
+        """The coset positions of the larger subgroup ``K`` on whose orbits unit ``representation`` is solved.
+
+        ``None`` (the rows of its sector of ``H``) unless ``PARSEC_ORBITAL_IRREP_ROWS=partner`` (read at the first
+        question and kept for the decomposition's life) and the unit is a
+        projected one whose states are a whole one-dimensional sector of a subgroup ``K`` of the full group
+        (:attr:`.axis_reflection.PointGroupReduction.sector_partner_cosets`), and unless this decomposition was told
+        to keep the sector rows (:meth:`keep_sector_rows`).
+        """
+
+        index = int(representation)
+        cosets = getattr(self.reduction, "sector_partner_cosets", None)
+        if cosets is None or not self.sector_projected(index) or cosets[index] is None:
+            return None
+        if self._partner_cache.get("kept") is not None:
+            return None
+        setting = self._partner_cache.get("setting")
+        if setting is None:
+            # read once: every later question of the run gets the answer of its preparation
+            from .axis_reflection import orbital_irrep_rows_setting
+
+            setting = self._partner_cache.setdefault("setting", orbital_irrep_rows_setting())
+        if setting != "partner":
+            return None
+        return tuple(int(c) for c in cosets[index])
+
+    def keep_sector_rows(self, reason: str) -> None:
+        """Solve every unit on the rows of its sector of ``H`` from now on (``reason`` is kept for the record)."""
+
+        if self._partner_cache.get("kept") is None:
+            self._partner_cache["kept"] = str(reason)
+
+    @property
+    def sector_rows_kept(self) -> str | None:
+        """Why :meth:`keep_sector_rows` was called, or ``None``."""
+
+        return self._partner_cache.get("kept")
+
+    @property
+    def partner_units(self) -> tuple[int, ...]:
+        """The units solved on the orbits of a larger subgroup (:meth:`partner_cosets`)."""
+
+        return tuple(index for index in range(self.representation_count) if self.partner_cosets(index) is not None)
+
+    def solved_size(self, representation: int) -> int:
+        """The rows on which sector ``representation`` is solved: those of its sector, or for a unit on partner rows
+        (:meth:`partner_cosets`) the admitted orbits of ``K``.
+
+        For a unit on partner rows this is the trace of its projector, computed from the orbits that a coset of
+        ``K`` maps onto themselves (one row map of their representatives per coset; :meth:`partner_rows` builds the
+        rows themselves and gives the same count), so that every MPI rank counts every unit alike without the
+        tables of the units it does not solve.
+        """
+
+        index = int(representation)
+        if self.partner_cosets(index) is None:
+            return self.sector_size(index)
+        # (zero for a unit whose range is empty on this grid, which irrep_units_refusal refuses)
+        return self.projector_trace(index)
+
+    def projector_trace(self, representation: int) -> int:
+        """The trace of the projector of unit ``representation`` (:meth:`projection_tables`), the dimension of the
+        space it solves; its rows for a sector solved whole.
+
+        Computed from the orbits that a coset with a nonzero coefficient maps onto themselves (one row map of their
+        representatives per coset), without the tables, so that every MPI rank counts every unit alike; it equals
+        :meth:`sector_rank`.  Zero where the unit's representations have no function on this grid (a coarse grid of
+        a large group); an error for a trace that is no integer or negative.
+        """
+
+        index = int(representation)
+        if not self.sector_projected(index):
+            return self.sector_size(index)
+        key = ("size", index)
+        cached = self._partner_cache.get(key)
+        if cached is not None:
+            return int(cached)
+        reduction = self.reduction
+        coefficients = np.asarray(reduction.sector_projections[index], dtype=np.float64)
+        orbits = self.sector_orbit_indices(index)
+        trace = float(coefficients[0]) * float(orbits.size)
+        for coset in np.flatnonzero(np.abs(coefficients) > 1.0e-12):
+            coset = int(coset)
+            if coset == 0:
+                continue
+            fixed = np.flatnonzero(np.asarray(reduction.coset_images[coset])[orbits] == orbits)
+            if not fixed.size:
+                continue
+            rows = self._coset_rows(coset, orbits[fixed])
+            trace += float(coefficients[coset]) * float(np.sum(self.phases[index, rows].astype(np.float64)))
+        size = int(round(trace))
+        if abs(trace - size) > 1.0e-6 or size < 0:
+            raise RuntimeError(f"the projector of unit {index} has no integer trace ({trace!r})")
+        self._partner_cache[key] = size
+        return size
+
+    @property
+    def empty_units(self) -> tuple[int, ...]:
+        """The units whose projector has an empty range on this grid (:meth:`projector_trace` zero)."""
+
+        return tuple(index for index in self.projected_sectors if self.projector_trace(index) == 0)
+
+    @property
+    def solved_sizes(self) -> tuple[int, ...]:
+        """:meth:`solved_size` of every sector."""
+
+        return tuple(self.solved_size(index) for index in range(self.representation_count))
+
+    def partner_orbit_classes(self, cosets: tuple[int, ...]) -> np.ndarray:
+        """The orbit of ``K = union_{c in cosets} H c`` of every orbit of ``H``, named by its smallest orbit of ``H``.
+
+        The orbit of ``K`` of a point ``r_w`` is ``union_c H c r_w``: the orbits ``coset_images[c, w]`` of ``H`` over
+        the cosets ``c`` of ``K`` (the identity among them), whose smallest index is the same for each of them.  One
+        minimum over ``[K:H]`` rows of the coset images, without a graph of the orbits; the closure of these names
+        under every coset of ``K`` is checked.  Kept for the decomposition's life.
+        """
+
+        cosets = tuple(int(c) for c in cosets)
+        key = ("classes", cosets)
+        cached = self._partner_cache.get(key)
+        if cached is not None:
+            return cached
+        images = np.asarray(self.reduction.coset_images)
+        if not cosets or cosets[0] != 0:
+            raise RuntimeError("the cosets of a larger subgroup begin with that of the identity")
+        classes = np.array(images[cosets[0]], dtype=np.int64, copy=True)
+        for coset in cosets[1:]:
+            np.minimum(classes, images[coset], out=classes)
+        for coset in cosets[1:]:
+            if not np.array_equal(classes[images[coset]], classes):
+                raise RuntimeError("the cosets of a larger subgroup do not carry its orbits onto themselves")
+        classes.setflags(write=False)
+        self._partner_cache[key] = classes
+        return classes
+
+    def _coset_rows(self, coset: int, orbits: np.ndarray) -> np.ndarray:
+        """The grid rows ``c r_w`` of coset representative ``coset`` applied to the representatives of ``orbits``."""
+
+        reduction = self.reduction
+        kept = getattr(reduction, "coset_rows", None)
+        if kept is not None:
+            # (the rows the detection mapped, PointGroupReduction.coset_rows)
+            return np.asarray(kept[int(coset)])[orbits]
+        translations = getattr(reduction, "coset_translations", None)
+        rows = _grid_row_mapping_operation(
+            reduction.grid, reduction.coset_operations[int(coset)], 1.0e-10,
+            np.asarray(reduction.representative_rows, dtype=np.int64)[orbits],
+            translation=None if translations is None else translations[int(coset)],
+        )
+        if rows is None:
+            raise RuntimeError("a coset representative of the full group no longer maps the grid")
+        return rows
+
+    def partner_rows(self, representation: int) -> "PartnerRows | None":
+        """The partner rows of unit ``representation`` (:meth:`partner_cosets`), or ``None``.
+
+        The projector ``P`` of such a unit is ``E E^T``, ``E`` the isometry from the functions of the sector ``mu`` of
+        ``K`` to the coefficients of the sector of ``H``: an orbit of ``K`` is the union of the orbits of ``H`` that
+        its cosets carry onto each other (:meth:`partner_orbit_classes`), and the normalized function of ``mu`` on it,
+        ``v(k r_0) = mu(k) / sqrt(|O_K|)`` from the representative ``r_0`` of its smallest orbit of ``H``, has the
+        coefficient ``e_s = mu(k_s) sqrt(|O_s| / |O_K|)`` on each of them, ``k_s r_0 = r_s``: positive at that first
+        orbit.  For another orbit ``s`` a coset ``c`` of ``K`` carries ``r_s`` into the first one, ``c r_s = h r_0``,
+        and ``mu(k_s) = mu(c) lambda(h)``: the sign of the coset's coefficient (``b_c = mu(c) / [K:H]``) times the
+        phase of the row ``c r_s`` in the sector of ``H``.  ``mu`` admits the orbit of ``K`` where it admits the
+        first orbit of ``H`` and ``mu(c) lambda(h) = 1`` for every coset with ``c r_0 = h r_0``; else ``e`` is zero
+        there.  One row map of the representatives per orbit of ``H`` that is not first (and of the first ones that
+        a coset maps onto themselves), without the projector's tables; the rows found must be the trace of the
+        projector (:meth:`projector_trace`), and the tests check ``E E^T = P`` entry by entry.
+        """
+
+        index = int(representation)
+        cosets = self.partner_cosets(index)
+        if cosets is None:
+            return None
+        key = ("rows", index)
+        cached = self._partner_cache.get(key)
+        if cached is not None:
+            return cached
+        reduction = self.reduction
+        classes = self.partner_orbit_classes(cosets)
+        images = np.asarray(reduction.coset_images)
+        coefficients = np.asarray(reduction.sector_projections[index], dtype=np.float64)
+        phases = self.phases[index]
+        mapping = self.orbit_to_sector[index]
+        orbits = self.sector_orbit_indices(index)
+        size = int(orbits.size)
+        first_orbit = classes[orbits]
+        # (every orbit of H of an orbit of K that mu admits lies in the sector of H: their stabilizers are conjugate)
+        first_row = mapping[first_orbit]
+        signs = np.zeros(size, dtype=np.int8)
+        leading = np.flatnonzero(first_orbit == orbits)
+        signs[leading] = 1
+        pending = np.flatnonzero((first_orbit != orbits) & (first_row >= 0))
+        for coset in cosets[1:]:
+            if not pending.size:
+                break
+            hit = images[coset][orbits[pending]] == first_orbit[pending]
+            if not np.any(hit):
+                continue
+            found = pending[hit]
+            pending = pending[~hit]
+            rows = self._coset_rows(coset, orbits[found])
+            signs[found] = np.sign(coefficients[coset]).astype(np.int8) * phases[rows]
+        if pending.size:
+            raise RuntimeError(f"no coset of the larger subgroup of unit {index} carries an orbit onto its first one")
+        # mu admits an orbit of K where mu(c) lambda(h) = 1 for every coset with c r_0 = h r_0
+        admitted = np.ones(size, dtype=bool)
+        first_orbits = orbits[leading]
+        for coset in cosets[1:]:
+            fixed = np.flatnonzero(images[coset][first_orbits] == first_orbits)
+            if not fixed.size:
+                continue
+            rows = self._coset_rows(coset, first_orbits[fixed])
+            refused = np.sign(coefficients[coset]) * phases[rows] != 1
+            admitted[leading[fixed[refused]]] = False
+        held = (first_row >= 0) & admitted[np.maximum(first_row, 0)]
+        if np.any(held & (signs == 0)):
+            raise RuntimeError(
+                f"the projector of unit {index} is not that of a sector of a larger subgroup "
+                "(PARSEC_ORBITAL_IRREP_ROWS=sector solves it on the rows of its sector)"
+            )
+        multiplicities = np.asarray(reduction.multiplicities, dtype=np.float64)
+        class_sizes = np.bincount(classes, weights=multiplicities, minlength=int(reduction.wedge_size))
+        values = np.where(
+            held, signs.astype(np.float64) * np.sqrt(multiplicities[orbits] / class_sizes[first_orbit]), 0.0
+        )
+        kept = leading[admitted[leading]]
+        number = np.full(size, -1, dtype=np.int64)
+        number[kept] = np.arange(kept.size, dtype=np.int64)
+        rows = PartnerRows(
+            representation=index,
+            cosets=cosets,
+            first=np.ascontiguousarray(kept),
+            row_of_sector=np.ascontiguousarray(np.where(held, number[np.maximum(first_row, 0)], -1)),
+            values=np.ascontiguousarray(values),
+        )
+        if rows.rows != self.solved_size(index):
+            raise RuntimeError(
+                f"unit {index} has {rows.rows} partner rows, its projector a trace of {self.solved_size(index)}"
+            )
+        for array in (rows.first, rows.row_of_sector, rows.values):
+            array.setflags(write=False)
+        self._partner_cache[key] = rows
+        return rows
+
+    def partner_decomposition(self, representation: int) -> "ReflectionRepresentationDecomposition | None":
+        """The one sector of ``K`` on which unit ``representation`` is solved, as a decomposition of its own.
+
+        Its reduction is the orbit map of ``K`` (:class:`.axis_reflection.AxisReflectionReduction`: the union of
+        the orbits of ``H`` that the cosets of ``K`` carry onto each other, its smallest row the representative,
+        the orbits in ascending order of it), and its one sector the partner rows (:meth:`partner_rows`, in their
+        order), with the phase of every grid row that of the sector of ``H`` times the sign of ``e`` on its orbit
+        of ``H``.  The sector stencil, the projectors and their gradients of the unit are reduced with it as those
+        of any sector (``Symmetry/operator_cache.build_partner_operators``); its expansion of a vector is that of
+        the sector of ``H`` of ``E x`` (checked by the tests).  Grid-sized arrays: built for the units a process
+        solves only.
+        """
+
+        index = int(representation)
+        rows = self.partner_rows(index)
+        if rows is None:
+            return None
+        key = ("decomposition", index)
+        cached = self._partner_cache.get(key)
+        if cached is not None:
+            return cached
+        from .axis_reflection import AxisReflectionReduction
+
+        reduction = self.reduction
+        wedge = int(reduction.wedge_size)
+        # the orbits of K, numbered in the order of their smallest orbit of H (partner_orbit_classes)
+        classes = self.partner_orbit_classes(rows.cosets)
+        smallest = np.flatnonzero(classes == np.arange(wedge, dtype=np.int64))
+        count = int(smallest.size)
+        number = np.full(wedge, -1, dtype=np.int64)
+        number[smallest] = np.arange(count, dtype=np.int64)
+        orbit_class = number[classes]
+        multiplicities = np.bincount(
+            orbit_class, weights=np.asarray(reduction.multiplicities, dtype=np.float64), minlength=count
+        )
+        multiplicities = np.rint(multiplicities).astype(np.int64)
+        representative_rows = np.asarray(reduction.representative_rows, dtype=np.int64)[smallest]
+        orbits = self.sector_orbit_indices(index)
+        held = rows.row_of_sector >= 0
+        orbit_to_sector = np.full(count, -1, dtype=np.int64)
+        orbit_to_sector[orbit_class[orbits[rows.first]]] = np.arange(rows.rows, dtype=np.int64)
+        # Every orbit of H of an admitted orbit of K is a row of the unit's sector, with that partner row.
+        members = np.bincount(orbit_class, minlength=count)
+        if (
+            not np.array_equal(orbit_to_sector[orbit_class[orbits[held]]], rows.row_of_sector[held])
+            or not np.array_equal(
+                np.bincount(rows.row_of_sector[held], minlength=rows.rows), members[orbit_class[orbits[rows.first]]]
+            )
+        ):
+            raise RuntimeError(f"the partner rows of unit {index} are not the orbits of its subgroup")
+        expected = np.sqrt(
+            np.asarray(reduction.multiplicities, dtype=np.float64)[orbits[held]]
+            / multiplicities[orbit_class[orbits[held]]]
+        )
+        if np.max(np.abs(np.abs(rows.values[held]) - expected), initial=0.0) > 1.0e-12:
+            raise RuntimeError(f"the partner rows of unit {index} do not have the weights of their orbits")
+        signs = np.zeros(wedge, dtype=np.int8)
+        signs[orbits[held]] = np.where(rows.values[held] > 0.0, 1, -1).astype(np.int8)
+        full_to_wedge = np.asarray(reduction.full_to_wedge)
+        phases = (np.asarray(self.phases[index], dtype=np.int8) * signs[full_to_wedge]).astype(np.int8)
+        subgroup = AxisReflectionReduction(
+            signs=np.ones((1, 3), dtype=np.int8),
+            representative_rows=np.ascontiguousarray(representative_rows),
+            full_to_wedge=np.ascontiguousarray(orbit_class[full_to_wedge]),
+            multiplicities=np.ascontiguousarray(multiplicities),
+        )
+        decomposition = ReflectionRepresentationDecomposition(
+            reduction=subgroup,
+            characters=np.ones((1, 1), dtype=np.int8),
+            phases=np.ascontiguousarray(phases[None, :]),
+            orbit_to_sector=np.ascontiguousarray(orbit_to_sector[None, :]),
+        )
+        admitted_rows = representative_rows[orbit_to_sector >= 0]
+        if not np.all(phases[admitted_rows] == 1):
+            raise RuntimeError(f"the partner rows of unit {index} have no positive phase at their representatives")
+        self._partner_cache[key] = decomposition
+        return decomposition
+
+    def partner_expansion(self, representation: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """``(orbits, rows, values)`` of a unit on partner rows, ``None`` for any other sector: the orbit of ``H``
+        of every coefficient of its sector that the unit fills, the partner row that gives it and the value per
+        grid point there (``e_s / sqrt(|O_s|)``), so that the orbit values of a partner vector ``x`` are
+        ``wedge[orbits] = values * x[rows]`` (the orbitals' export, ``CuPySymmetryOrbitals.to_full_host``)."""
+
+        rows = self.partner_rows(representation)
+        if rows is None:
+            return None
+        key = ("expansion", int(representation))
+        cached = self._partner_cache.get(key)
+        if cached is not None:
+            return cached
+        orbits = self.sector_orbit_indices(representation)
+        held = np.flatnonzero(rows.row_of_sector >= 0)
+        expansion = (
+            np.ascontiguousarray(orbits[held]),
+            np.ascontiguousarray(rows.row_of_sector[held]),
+            np.ascontiguousarray(
+                rows.values[held] / np.sqrt(np.asarray(self.reduction.multiplicities, dtype=np.float64)[orbits[held]])
+            ),
+        )
+        for array in expansion:
+            array.setflags(write=False)
+        self._partner_cache[key] = expansion
+        return expansion
 
     @property
     def wedge_size(self) -> int:
@@ -272,8 +789,15 @@ class ReflectionRepresentationDecomposition:
         rows = order if not isinstance(reduction, PointGroupReduction) else characters.shape[0]
         if characters.shape != (rows, order):
             raise RuntimeError("failed to construct the reflection character table")
-        gram = characters.astype(np.int64) @ characters.astype(np.int64).T
-        if not np.array_equal(gram, order * np.eye(rows, dtype=np.int64)):
+        # The units of the irreducible representations of the full group (PARSEC_ORBITAL_IRREPS) may share a
+        # character of the subgroup: its distinct rows are the ones that must be orthogonal.
+        distinct = (
+            np.unique(characters, axis=0)
+            if getattr(reduction, "sector_projected", None) is not None
+            else characters
+        )
+        gram = distinct.astype(np.int64) @ distinct.astype(np.int64).T
+        if not np.array_equal(gram, order * np.eye(distinct.shape[0], dtype=np.int64)):
             raise RuntimeError("reflection characters are not orthogonal")
 
         representatives = reduction.representative_rows
@@ -724,4 +1248,4 @@ class ReflectionRepresentationDecomposition:
         )
 
 
-__all__ = ["ReflectionRepresentationDecomposition", "operator_build_workers"]
+__all__ = ["PartnerRows", "ReflectionRepresentationDecomposition", "operator_build_workers"]

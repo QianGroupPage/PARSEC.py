@@ -29,6 +29,10 @@ iteration, ``(V, vtau)`` mixed together, the double counting
 
 ``tau`` is formed where a k-point worker keeps the orbitals: on the host, or
 on its device (:mod:`parsec_python.acceleration.Hamiltonian.bloch_meta_gga_device`).
+A k-point split into the sectors of its little group
+(``PARSEC_KPOINT_SECTOR_META_GGA``, the default) takes the orbital terms and
+``tau`` reduced to its sectors
+(:mod:`parsec_python.acceleration.Hamiltonian.sector_bloch_meta_gga`).
 """
 
 from __future__ import annotations
@@ -134,18 +138,23 @@ def symmetrized_gradient(gradient, density_symmetry, lattice_vectors):
 
     if density_symmetry is None:
         return gradient
+    from ..Grid.point_group import gathered_images
+
     values = np.asarray(gradient, dtype=np.float64)
     lattice = np.asarray(lattice_vectors, dtype=np.float64)
     inverse = np.linalg.inv(lattice)
     total = np.zeros_like(values)
-    for matrix, images in zip(np.asarray(density_symmetry.matrices, dtype=np.float64), density_symmetry.images):
+    matrices = np.asarray(density_symmetry.matrices, dtype=np.float64)
+    for operation, matrix in enumerate(matrices):
         cartesian = inverse @ matrix.T @ lattice
         if not np.allclose(cartesian @ cartesian.T, np.eye(3), atol=1.0e-8):
             raise NotImplementedError(
                 "an operation of the symmetrized density is not a Cartesian rotation of this cell; the orbital "
                 "density gradient of a meta-GGA cannot be symmetrized with it"
             )
-        total += cartesian @ values[:, images]
+        # (the field at the images of the operation: a row of the table, or formed from the affine map of a
+        # PeriodicGridSymmetry that holds none)
+        total += cartesian @ gathered_images(values, density_symmetry, operation)
     return total / float(len(density_symmetry.images))
 
 

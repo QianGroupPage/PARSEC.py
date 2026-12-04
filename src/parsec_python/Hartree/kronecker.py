@@ -145,7 +145,16 @@ Coulomb solve are the truncation of the eigenbasis (relative
 ``rank_tolerance``) and the aliasing of the smeared multipoles, which the
 cap keeps below the finite-difference error; the finite-difference error of
 the erf part is that of the Coulomb solve filtered by
-``exp(-k**2/(4 w**2))``, negligible.
+``exp(-k**2/(4 w**2))``, negligible.  The setup of the tails (the harmonics
+and products of every box point, slice by slice) and of the face
+corrections (the exterior planes of a face) runs on up to
+:data:`PLAN_THREADS_LIMIT` threads, half the CPUs of the process; every
+point and plane takes the operations of one thread and the convolutions
+the columns of before, so the plan has the bits of one thread (A100 node,
+2026-11-28, multipole order 9: the 184^3 box of benzene at 0.16 bohr
+24.8 -> 14.9 s, 134^3 9.2 -> 6.1 s; the first HSE06 exchange build of
+benzene, which waits for the plan built beside the semilocal start,
+18.3 -> 5.5 s, of H2, CO and CH4 5.1 -> 1.1, 5.7 -> 1.6 and 8.9 -> 2.6 s).
 
 ``screening="spectral"`` is the plain alternative, kept for comparison: it
 applies ``8 pi f(lambda)`` to the density on a box enlarged by ``padding``
@@ -220,6 +229,30 @@ SMEARING_TOLERANCE = 1.0e-17
 DEFAULT_BATCH_MEMORY = 1 << 30
 # Cap of the smearing exponent of the split screening: beta h**2 <= this.
 DEFAULT_SMEARING_LIMIT = 0.25
+# The setup of the exterior tails and of the face corrections runs on at most this many threads (half the CPUs of the
+# process): the elementwise work of each point and each exterior plane is the same on any thread, so the plan has the
+# bits of one thread.
+PLAN_THREADS_LIMIT = 8
+# Box points below this make one slice of the setup (threads would cost more than they save).
+_PLAN_SLICE_MINIMUM = 1 << 16
+
+
+def plan_threads(points: int) -> int:
+    """Threads of the setup of a box of ``points`` points: half the CPUs of the process, at most
+    :data:`PLAN_THREADS_LIMIT`, one per :data:`_PLAN_SLICE_MINIMUM` points at least."""
+
+    import os
+
+    affinity = getattr(os, "sched_getaffinity", None)
+    available = len(affinity(0)) if callable(affinity) else (os.cpu_count() or 1)
+    return max(1, min(PLAN_THREADS_LIMIT, available // 2, int(points) // _PLAN_SLICE_MINIMUM))
+
+
+def _slices(points: int, count: int) -> list[slice]:
+    """``count`` contiguous slices of ``range(points)`` of nearly equal length."""
+
+    edges = np.linspace(0, int(points), int(count) + 1).astype(np.int64)
+    return [slice(int(start), int(stop)) for start, stop in zip(edges[:-1], edges[1:]) if stop > start]
 
 
 def _automatic_padding(lower, upper, shift, spacing, source_squared, smearing_distance):
@@ -1199,14 +1232,24 @@ class KroneckerPoisson:
             axis_values = self.axes[axis]
             for side in (-1, 1):
                 inner = min(width, shape[axis])
-                exterior = []
-                for step in range(1, width + 1):
+
+                def exterior_plane(step: int, side: int = side, axis: int = axis, plane=plane, axis_values=axis_values):
                     points = plane.copy()
                     if side > 0:
                         points[:, axis] = axis_values[-1] + step * self.spacing
                     else:
                         points[:, axis] = axis_values[0] - step * self.spacing
-                    exterior.append(self._exterior_basis(points, kernel))
+                    return self._exterior_basis(points, kernel)
+
+                # the exterior planes of the face, one per thread where the planes are large (the same values)
+                threads = min(width, plan_threads(plane.shape[0] * width))
+                if threads > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="parsec-kron-face") as pool:
+                        exterior = list(pool.map(exterior_plane, range(1, width + 1)))
+                else:
+                    exterior = [exterior_plane(step) for step in range(1, width + 1)]
                 blocks = []
                 rows = []
                 for depth in range(inner):
@@ -1271,35 +1314,84 @@ class KroneckerPoisson:
         radius = np.linalg.norm(points, axis=1)
         smeared = _smeared_radial(radius, order, self.length_scale, beta)
         smoothed = _smeared_radial(radius[self.box_index], order, self.length_scale, gamma)
+        del radius
         count = (order + 1) ** 2
-        tails = np.empty((self.size, count), dtype=np.float64)
+        # one row per scaled moment (the transposed layout of before: the same values, written along rows)
+        tails = np.empty((count, self.size), dtype=np.float64)
         chunk = max(1, int(self.batch_memory // (3 * 8 * self.box_size)))
-        pending: list[tuple[int, np.ndarray]] = []
+        # the box values g * I~ of the columns pending for one Gaussian convolution, in the order of the harmonics; a
+        # convolution takes ``chunk`` of them, as before (two parts of one harmonic may straddle it: one row more)
+        stack = np.empty((chunk + 1, self.box_size), dtype=np.float64)
+        pending: list[int] = []
 
         def flush() -> None:
             if not pending:
                 return
-            columns = [column for column, _ in pending]
-            stack = np.stack([values for _, values in pending]).reshape(len(pending), nx, ny, nz)
-            reduced = _separable(stack, *box_contract)
-            convolved = _separable(reduced, *expand).reshape(len(pending), self.box_size)
-            tails[:, columns] -= convolved[:, self.box_index].T
+            rows = len(pending)
+            block = stack[:rows].reshape(rows, nx, ny, nz)
+            reduced = _separable(block, *box_contract)
+            convolved = _separable(reduced, *expand).reshape(rows, self.box_size)
+            tails[pending] -= convolved[:, self.box_index]
             pending.clear()
 
+        # The harmonics and the products of every column are elementwise: each thread takes a slice of the box points
+        # (its own recurrence of the harmonics) and the active points that lie in it, with the operations of one
+        # thread on every point (the same bits).
+        threads = plan_threads(self.box_size)
+        slices = _slices(self.box_size, threads)
+        generators = [_positive_m_harmonic_rows(points[part], order) for part in slices]
+        positions = np.asarray(self.box_index, dtype=np.int64)
+        active = [np.flatnonzero((positions >= part.start) & (positions < part.stop)) for part in slices]
+        local = [positions[selected] - part.start for selected, part in zip(active, slices)]
         root_two = math.sqrt(2.0)
-        for l, m, harmonic, _ in _positive_m_harmonic_rows(points, order):
+
+        def step(index: int, rows: tuple[int, ...]) -> tuple[int, int]:
+            """The next harmonic of slice ``index``: its parts into the stack rows ``rows`` and their tails."""
+
+            l, m, harmonic, _ = next(generators[index])
+            part = slices[index]
             parts = [(m, harmonic.real if m == 0 else root_two * harmonic.real)]
             if m:
                 parts.append((-m, root_two * harmonic.imag))
-            for magnetic, angular in parts:
+            for (magnetic, angular), row in zip(parts, rows):
                 column = harmonic_index(l, magnetic)
                 factor = self._prefactors[column]
-                tails[:, column] = factor * angular[self.box_index] * smoothed[l]
-                pending.append((column, factor * angular * smeared[l]))
-                if len(pending) >= chunk:
-                    flush()
-        flush()
-        return tuple(contract), tuple(expand), np.ascontiguousarray(tails.T)
+                tails[column, active[index]] = factor * angular[local[index]] * smoothed[l][active[index]]
+                target = stack[row, part]
+                np.multiply(factor, angular, out=target)
+                np.multiply(target, smeared[l][part], out=target)
+            return l, m
+
+        pool = None
+        if len(slices) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            pool = ThreadPoolExecutor(max_workers=len(slices), thread_name_prefix="parsec-kron-tail")
+        try:
+            # the harmonics in the order of the recurrence (m outer, l inner), as the generator yields them
+            for m in range(order + 1):
+                for l in range(m, order + 1):
+                    first = len(pending)
+                    rows = (first,) if m == 0 else (first, first + 1)
+                    if pool is None:
+                        found = [step(0, rows)]
+                    else:
+                        found = list(pool.map(step, range(len(slices)), [rows] * len(slices)))
+                    if any(item != (l, m) for item in found):
+                        raise RuntimeError("the slices of the box left the order of the harmonics")
+                    for offset, magnetic in enumerate((m,) if m == 0 else (m, -m)):
+                        row = first + offset
+                        if row != len(pending):
+                            # a convolution took the part before: this one starts the next (an exact copy)
+                            stack[len(pending)] = stack[row]
+                        pending.append(harmonic_index(l, magnetic))
+                        if len(pending) >= chunk:
+                            flush()
+            flush()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+        return tuple(contract), tuple(expand), tails
 
     # ------------------------------------------------------------------ solve
 

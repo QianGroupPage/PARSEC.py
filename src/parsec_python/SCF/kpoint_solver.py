@@ -25,12 +25,39 @@ other in ``acceleration/tests/test_kpoint_parallel.py``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
 import numpy as np
 
 from ..Eigensolvers import EigvalSettings, solve_eigval
+
+#: The MPI k-point pool whose ranks are making the Hamiltonian of one of its tasks together (:func:`pool_building`).
+_BUILDING_POOL: ContextVar = ContextVar("parsec_kpoint_pool_building", default=None)
+
+
+@contextmanager
+def pool_building(pool: Any):
+    """Name ``pool`` as the pool whose ranks make the Hamiltonian of a task together, every rank of it the same task
+    at the same point (the solve of :class:`parsec_python.acceleration.SCF.kpoint_pools.MPIPoolKPointSolver`), for the
+    drivers that build the Bloch projectors of a k-point there with the atoms dealt over its ranks
+    (:func:`building_pool`)."""
+
+    token = _BUILDING_POOL.set(pool)
+    try:
+        yield pool
+    finally:
+        _BUILDING_POOL.reset(token)
+
+
+def building_pool() -> Any:
+    """The pool of :func:`pool_building` that is making a Hamiltonian now, or ``None`` (one process, a solver of rows, a
+    call that the ranks of a pool do not make together).  Its ``pool_any(flag)`` and ``projector_builder`` /
+    ``spin_orbit_projector_builder`` are collective over the pool."""
+
+    return _BUILDING_POOL.get()
 
 
 @dataclass
@@ -60,6 +87,17 @@ class KPointJob:
     # the atoms of the cell, the Cartesian k-points and whether the density is the only part of ``accumulate``
     # (set by the scalar k-point SCF); None: no such splitting.
     geometry: Any = None
+    # The bytes that the SCF step holds on a device beside the subspaces of the tasks, by device (the sum of the
+    # multicollinear frame of a non-collinear loop on the device of its XC), for the memory rules of the device
+    # solvers; None: nothing counted.
+    resident_device_bytes: dict | None = None
+    # Whether the tasks are two-component spinors of the whole grid (twice the grid points of ``problem_size`` as
+    # rows: the spin-orbit and non-collinear drivers), for the solvers of an MPI run.
+    spinor: bool = False
+    # Whether ``accumulate`` takes ``columns=`` (the indices of the columns of ``vectors`` among the states of the
+    # task), so that the ranks of the MPI k-point pools can each sum their columns of a part that is not a function
+    # of the occupations of those columns alone (the Kramers partners of the spinor sectors).
+    accumulate_by_columns: bool = False
 
 
 def task_states(job: "KPointJob", task: int) -> int:
@@ -161,9 +199,10 @@ class SerialKPointSolver:
         """Start the tasks from the Ritz states ``states`` (by task) of an earlier loop."""
         self.states.update(states)
 
-    def vectors(self, task: int) -> np.ndarray:
-        """The final eigenvectors of one task."""
-        return self._vectors[task]
+    def vectors(self, task: int, columns: int | None = None) -> np.ndarray:
+        """The final eigenvectors of one task (its first ``columns`` ones where given)."""
+        vectors = self._vectors[task]
+        return vectors if columns is None else vectors[:, : int(columns)]
 
     def close(self) -> None:
         pass
@@ -297,16 +336,68 @@ def parallel_backend_report() -> list[str]:
     return list(_describe())
 
 
+def parallel_backend_installed() -> bool:
+    """Whether a parallel backend (the accelerated k-point solvers and task mapper) is installed."""
+    return _parallel_mapper is not None
+
+
 def parallel_backend_uses_device() -> bool:
     """Whether the installed parallel backend would solve the k-points on a device."""
     return _uses_device is not None and bool(_uses_device())
 
 
 def make_kpoint_solver(job: KPointJob, *, problem_size: int | None = None, **options):
-    """The installed parallel solver for ``job``, else the serial one."""
+    """The installed parallel solver for ``job``, else the serial one.
+
+    A solver that names the cell group of its k-point sectors (``kpoint_symmetry_detection``, the accelerated
+    solvers) has that line written at once where a run prints them (:func:`start_kpoint_setup_notes`)."""
     if _parallel_solver is None:
         return SerialKPointSolver(job)
-    return _parallel_solver(job, problem_size=problem_size, **options)
+    solver = _parallel_solver(job, problem_size=problem_size, **options)
+    _announce_setup(solver)
+    return solver
+
+
+_SETUP_NOTES: list = []
+"""``[write, written texts]`` of the runs that print the notes of their k-point solvers as they are made, innermost
+last (:func:`start_kpoint_setup_notes`)."""
+
+
+def start_kpoint_setup_notes(write: Callable[[str], None]) -> object:
+    """From now on, until :func:`stop_kpoint_setup_notes` with the returned token: every k-point solver made by
+    :func:`make_kpoint_solver` that names its symmetry detection writes the line ``kpoint_symmetry_detection = ...``
+    through ``write`` (``parsec.out`` and the standard output of the command line) when it is made, before its first
+    solve, as the ``symmetry_detection`` line of a Gamma run is written at the set-up; each text once per run (the
+    loops of a relaxation or of a Fock loop on the same structure make the same line again).  The final K-point solver
+    detail block repeats it."""
+
+    token = [write, set()]
+    _SETUP_NOTES.append(token)
+    return token
+
+
+def stop_kpoint_setup_notes(token: object) -> None:
+    """End what :func:`start_kpoint_setup_notes` started (a token no longer active is ignored)."""
+
+    for index in range(len(_SETUP_NOTES) - 1, -1, -1):
+        if _SETUP_NOTES[index] is token:
+            del _SETUP_NOTES[index]
+            return
+
+
+def _announce_setup(solver) -> None:
+    """Write the ``kpoint_symmetry_detection`` line of ``solver`` where a run prints them (:data:`_SETUP_NOTES`)."""
+
+    if not _SETUP_NOTES:
+        return
+    text = getattr(solver, "kpoint_symmetry_detection", None)
+    if not isinstance(text, str) or not text:
+        return
+    write, written = _SETUP_NOTES[-1]
+    if text in written:
+        return
+    written.add(text)
+    write(f" kpoint_symmetry_detection = {text}")
 
 
 def map_tasks(
@@ -333,6 +424,7 @@ __all__ = [
     "DEVICE_FIRST_SOLVERS",
     "KPointJob",
     "SerialKPointSolver",
+    "building_pool",
     "device_solver_supports",
     "job_eigval_settings",
     "kept_vectors",
@@ -340,8 +432,11 @@ __all__ = [
     "map_tasks",
     "parallel_backend_report",
     "parallel_backend_uses_device",
+    "pool_building",
     "residual_max",
     "set_parallel_backend",
     "split_pooled",
+    "start_kpoint_setup_notes",
+    "stop_kpoint_setup_notes",
     "whole_orbitals",
 ]

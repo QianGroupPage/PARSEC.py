@@ -20,7 +20,7 @@ from ..backends.cupy import (
     synchronized_call,
 )
 from .chebdav import DeviceChebDavResult, run_chebdav
-from .chebff import DeviceChebFFResult, run_chebff
+from .chebff import DeviceChebFFResult, NoAtomicStart, run_chebff
 from .distributed_state import (
     DistributedBasis,
     run_distributed_chebff,
@@ -28,6 +28,7 @@ from .distributed_state import (
     sector_device_group,
 )
 from .handover import ritz_handover_policy
+from .sector_growth import SavedColumns, host_bytes, host_room, saved_columns, staged_on_every_rank
 from .subspace import (
     DeviceSubspaceResult,
     DeviceSubspaceState,
@@ -156,6 +157,16 @@ class CuPyEigvalSolver:
         handover_capable: bool = False,
     ) -> None:
         _reject_unsupported_settings(settings)
+        # (where the random trial basis is drawn, PARSEC_CUPY_DEVICE_RANDOM, whether filters record graphs,
+        # PARSEC_CUPY_FILTER_GRAPHS, and the placement of the sectors of one process, PARSEC_CUPY_SECTOR_POOL_MIN_GAIN,
+        # read wherever a GPU solver is made: a wrong value stops the run here, before the SCF)
+        from .filter_graph import filter_graphs_setting
+        from .lapack_random import device_random_requested
+        from .process_pool import process_pool_min_gain
+
+        device_random_requested()
+        filter_graphs_setting()
+        process_pool_min_gain()
         self.settings = settings
         self.retain_vectors_on_device = bool(retain_vectors_on_device)
         self.compute_subspace_residuals = bool(compute_subspace_residuals)
@@ -188,6 +199,12 @@ class CuPyEigvalSolver:
                 timing_stats=self.timing_stats,
             )
         self._state: CuPyEigvalDeviceState | None = None
+        # The saved columns that the next first solve starts from (stage_growth_start).
+        self._growth_start: SavedColumns | None = None
+        self._growth_solves = 0
+        # Growths of this solver: from the saved vectors, and from random vectors because the host had no room,
+        # staging failed on this rank, or another rank of a shared basis could not stage.
+        self.growth_record = dict(saved=0, no_room=0, failed=0, other_rank=0)
 
     @classmethod
     def from_reference_hamiltonian(
@@ -217,6 +234,112 @@ class CuPyEigvalSolver:
         """Discard the reusable GPU eigensubspace."""
 
         self._state = None
+        self._growth_start = None
+        self._growth_solves = 0
+        self._keep_first_vectors = False
+
+    def allow_atomic_regrow(self, count: int | None = None) -> bool:
+        """Let the next first solve take the pseudo-atomic start again (``PARSEC_ATOMIC_START``), where the saved
+        state is that of a first solve from the start and no later pass followed it.
+
+        The symmetry solver asks this before a sector grows in the spectral bracket (``_ensure_spectral_bracket``,
+        and ``_run_one_sector`` on the rank that solves it): the growth of a first solve is part of that solve.
+        Without it the grown sector started from random vectors (its start spent, and its vectors, which no later
+        pass refined, not kept), and its levels, far above those of the
+        start, raised the cutoff of the bracket, so that the other sectors grew from random vectors as well: a
+        nanodiamond of 663 atoms whose structure was shifted off the centre of its grid (four abelian sectors, the
+        first of which held 284 of the 1020 pairs instead of the 262 states it was given) began from the first
+        density of random vectors.  The start of the larger count slices the Ritz pairs that the gate staged for the
+        sector (``kept_count`` of the operator's source); where they, or the functions of the sector (``usable``), are
+        fewer than ``count``, the growth starts instead from the vectors of this first solve and new random columns
+        (:meth:`stage_growth_start`, ``PARSEC_CUPY_SECTOR_WARM_GROWTH``): they hold the levels of the start.  Without
+        staged pairs (a start that the gate did not form) it is asked for both, and the saved vectors serve where the
+        rebuilt start does not fill the basis.  Returns whether the start is allowed again.
+        """
+
+        state = self._state
+        if state is None or int(state.solves_completed) != 1 or not getattr(self, "_atomic_first", False):
+            return False
+        source = getattr(self.operator, "atomic_start", None)
+        kept = getattr(source, "kept_count", None)
+        kept = kept() if callable(kept) else None
+        usable = getattr(source, "usable", None)
+        usable = usable() if callable(usable) else None
+        if count is not None:
+            if kept is not None:
+                if int(kept) < int(count):
+                    self._keep_first_vectors = True
+                    return False
+            elif usable is not None and int(usable) < int(count):
+                self._keep_first_vectors = True
+                return False
+            else:
+                self._keep_first_vectors = True
+        try:
+            self.operator.atomic_start_regrow = True
+        except AttributeError:
+            return False
+        self._atomic_start_spent = False
+        return True
+
+    def stage_growth_start(self, requested_states: int, settings: EigvalSettings | None = None) -> bool:
+        """Move the saved vectors to the host for the first solve of a larger count, and drop the saved state.
+
+        For a sector that grows during the SCF (:mod:`sector_growth`): the
+        next :meth:`solve` starts from these columns and new random ones.
+        The device then holds no more than for a first solve from random
+        vectors.  Only for a CHEBFF first solve (``settings``, else those of
+        the solver) and vectors that a later pass refined.  Where the host has
+        no room for them, the copy fails, or another MPI rank that shares the
+        basis could not stage its columns, the sector starts from random
+        vectors as before; the ranks of a shared basis agree on that before
+        any of them solves.  Returns whether the next solve starts from the
+        saved vectors.
+        """
+
+        if settings is not None:
+            self.update_settings(settings)
+        state = self._state
+        self._growth_start = None
+        self._growth_solves = 0
+        self._state = None
+        # (the vectors of a first solve from the pseudo-atomic start, whose functions cannot fill the larger basis:
+        # allow_atomic_regrow)
+        keep_first = bool(getattr(self, "_keep_first_vectors", False))
+        self._keep_first_vectors = False
+        if (
+            state is None
+            or (state.solves_completed < 2 and not keep_first)
+            or self.settings.initial_method != "chebff"
+        ):
+            return False
+        solves = int(state.solves_completed)
+        record = getattr(self, "growth_record", None)
+        if record is None:
+            record = self.growth_record = dict(saved=0, no_room=0, failed=0, other_rank=0)
+        vectors = state.subspace.vectors
+        keep = min(int(vectors.shape[1]), self._working_state_count(int(requested_states)))
+        saved = None
+        with host_room(host_bytes(vectors, keep)) as fits:
+            if not fits:
+                record["no_room"] += 1
+            else:
+                try:
+                    saved = saved_columns(vectors, keep)
+                except Exception:  # noqa: BLE001 - any failure of the copy falls back to random vectors
+                    saved = None
+                    record["failed"] += 1
+        if not staged_on_every_rank(vectors, saved is not None):
+            if saved is not None:
+                record["other_rank"] += 1
+            saved = None
+        del state, vectors
+        if saved is None:
+            return False
+        record["saved"] += 1
+        self._growth_start = saved
+        self._growth_solves = solves
+        return True
 
     def _handover(self) -> str:
         """What the Ritz steps of the next solve are asked to hand over: ``rotation`` or ``triangular``."""
@@ -702,6 +825,7 @@ class CuPyEigvalSolver:
         handover_steps = None
 
         if previous_state is None or reason is not None:
+            start_columns, self._growth_start = getattr(self, "_growth_start", None), None
             if self.settings.initial_method == "chebff":
                 # Several devices serving this one sector may hold its basis
                 # jointly.  Only the CHEBFF first solve creates such a basis,
@@ -714,19 +838,66 @@ class CuPyEigvalSolver:
                 first_solver = run_chebdav
                 first_settings = self.settings.chebdav
             first_options = {"settings": first_settings}
+            if start_columns is not None and first_solver is not run_chebdav:
+                # Only CHEBFF starts from saved columns (stage_growth_start).
+                first_options["start_columns"] = start_columns
+            if first_solver is not run_chebdav:
+                # PARSEC_ATOMIC_START: the pseudo-atomic orbitals of the structure the solver was made for start its
+                # first solve only, and the growth of that solve in the spectral bracket (allow_atomic_regrow; a later
+                # first solve, after a later pass or a reset, starts as before); the operator carries the answer to
+                # this call (the channels of a spin loop share it and solve in turn).
+                try:
+                    self.operator.atomic_start_blocked = bool(getattr(self, "_atomic_start_spent", False))
+                except AttributeError:  # an operator that takes no attributes has no atomic start either
+                    pass
+                self._atomic_start_spent = True
+            del start_columns
             if first_solver is run_distributed_chebff:
                 first_options["group"] = group
             if spectral_bound is not None:
                 first_options["spectral_bound"] = spectral_bound
             if handover != "rotation" and first_solver is not run_chebdav:
                 first_options["handover"] = handover
+            first = None
+            if (
+                first_solver is run_chebdav
+                and "start_columns" not in first_options
+                and getattr(self.operator, "atomic_chebff", False)
+                and not getattr(self, "_atomic_start_spent", False)
+            ):
+                # PARSEC_DEFAULT_FIRST_SOLVE=auto (an input without Eigensolver): CHEBFF from the pseudo-atomic start
+                # in place of CHEBDAV where the start fills this first solve (its gate, PARSEC_ATOMIC_START), with the
+                # FF_MaxIter of PARSEC 1.5; any other first solve is the CHEBDAV below, bit for bit
+                from parsec_python.Input.first_solve_default import ATOMIC_FIRST_SOLVE_CYCLES
+
+                try:
+                    self.operator.atomic_start_blocked = False
+                except AttributeError:
+                    pass
+                self._atomic_start_spent = True
+                atomic_options = {
+                    "settings": replace(self.settings.chebff, filter_cycles=ATOMIC_FIRST_SOLVE_CYCLES),
+                    "atomic_only": True,
+                }
+                if spectral_bound is not None:
+                    atomic_options["spectral_bound"] = spectral_bound
+                if handover != "rotation":
+                    atomic_options["handover"] = handover
+                try:
+                    first, solve_seconds = synchronized_call(
+                        run_chebff, self.operator, working_states, **atomic_options
+                    )
+                    first_solver = run_chebff
+                except NoAtomicStart:
+                    first = None
             try:
-                first, solve_seconds = synchronized_call(
-                    first_solver,
-                    self.operator,
-                    working_states,
-                    **first_options,
-                )
+                if first is None:
+                    first, solve_seconds = synchronized_call(
+                        first_solver,
+                        self.operator,
+                        working_states,
+                        **first_options,
+                    )
             except np.linalg.LinAlgError as error:
                 fallback = os.environ.get(
                     "PARSEC_CUPY_CHEBDAV_FAILURE_FALLBACK", "off"
@@ -758,12 +929,24 @@ class CuPyEigvalSolver:
                     "chebdav orthogonalization failed; explicit chebff "
                     f"fallback: {error}"
                 )
+            try:
+                # (a growth's permission to take the atomic start again holds for this one solve)
+                self.operator.atomic_start_regrow = False
+            except AttributeError:
+                pass
+            self._keep_first_vectors = False
             resolve_device_stages(self.timing_stats)
+            # (whether this first solve started from the pseudo-atomic orbitals: allow_atomic_regrow)
+            self._atomic_first = bool(getattr(first, "atomic_filled", False))
             self._state = self._state_from_first(
                 first,
                 requested_states,
                 self.settings.initial_method,
             )
+            if getattr(self, "_growth_solves", 0):
+                # A basis that continues refined vectors counts as refined: a second growth keeps it too.
+                self._state = replace(self._state, solves_completed=self._growth_solves + 1)
+                self._growth_solves = 0
             solver_path = (
                 "chebff"
                 if first_solver in (run_chebff, run_distributed_chebff)
@@ -783,6 +966,10 @@ class CuPyEigvalSolver:
                     handover_steps = [dict(mode="rotation", condition=None, note=f"{solver_path} first solve",
                                            band=None, product=None)]
         else:
+            # (no growth of the first solve follows a later pass: the staged pairs of the pseudo-atomic start go)
+            release_kept = getattr(getattr(self.operator, "atomic_start", None), "release_kept", None)
+            if callable(release_kept):
+                release_kept()
             subspace_options = {"settings": self.settings.subspace}
             if spectral_bound is not None:
                 subspace_options["spectral_bound"] = spectral_bound
@@ -841,6 +1028,14 @@ class CuPyEigvalSolver:
         self.timing_stats.solve_calls += 1
         assert self._state is not None
         cp, _ = require_cupy()
+        projection = getattr(self.operator, "irrep_projection", None)
+        if projection is not None:
+            # A unit of irreducible representations (PARSEC_ORBITAL_IRREPS): its states must lie in the range of
+            # its projector.  The rounding of a Ritz step on an ill-conditioned block is projected back here; a
+            # column that no projection reached (far beyond rounding) stops the run.
+            from .irrep_projection import check_unit_basis
+
+            check_unit_basis(projection, self._state.subspace.vectors, requested_states)
 
         def download():
             saved = self._state.subspace

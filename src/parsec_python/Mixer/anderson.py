@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..models import MixingSettings
+from .anderson_schedule import anderson_schedule, weighted_norm
 
 #: ``twomach_eps`` of PARSEC 1.5 (``math/const.F90:32``): the electrons below
 #: which ``getsre.f90`` takes a spin channel for empty.
@@ -208,20 +209,34 @@ class AndersonMixer:
             iteration = self._calls + 1
         if iteration < 1:
             raise ValueError("SCF iteration numbers start at one")
-        if (iteration - 1) % self.settings.restart == 0:
+        # PARSEC_ANDERSON_PERIOD / PARSEC_ANDERSON_DEPTH (Mixer/anderson_schedule.py); off: anderson.f90
+        schedule = anderson_schedule()
+        if schedule.clears(iteration, self.settings.restart):
             self._clear_history()
 
         residual = output_potential - input_potential
-        if not self._residuals:
+        previous_inputs = self._inputs[-self.settings.memory :]
+        previous_residuals = self._residuals[-self.settings.memory :]
+        if schedule.adaptive and self._residuals:
+            count = schedule.window(
+                [weighted_norm(previous) for previous in self._residuals],
+                weighted_norm(residual),
+                self.settings.memory,
+            )
+            previous_inputs = self._inputs[len(self._inputs) - count :] if count else []
+            previous_residuals = self._residuals[len(self._residuals) - count :] if count else []
+        if not previous_residuals or not schedule.extrapolates(iteration):
             mixed = input_potential + self.settings.parameter * residual
         else:
-            previous_inputs = self._inputs[-self.settings.memory :]
-            previous_residuals = self._residuals[-self.settings.memory :]
             residual_differences = np.column_stack(
                 [residual - previous for previous in previous_residuals]
             )
             gram = residual_differences.T @ residual_differences
             rhs = residual_differences.T @ residual
+            drop = schedule.conditioned(gram, rhs)
+            if drop:
+                gram, rhs = gram[drop:, drop:], rhs[drop:]
+                previous_inputs, previous_residuals = previous_inputs[drop:], previous_residuals[drop:]
             if self.settings.regularization:
                 scale = max(float(np.trace(gram)) / max(gram.shape[0], 1), 1.0)
                 gram = gram + self.settings.regularization * scale * np.eye(gram.shape[0])
@@ -258,7 +273,7 @@ class AndersonMixer:
 
         self._inputs.append(input_potential.copy())
         self._residuals.append(residual.copy())
-        if len(self._inputs) > self.settings.memory:
+        if len(self._inputs) > schedule.capacity(self.settings.memory):
             self._inputs.pop(0)
             self._residuals.pop(0)
         self._calls = iteration

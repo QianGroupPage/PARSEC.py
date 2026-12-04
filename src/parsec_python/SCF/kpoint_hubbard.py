@@ -84,6 +84,32 @@ def kpoint_backend(system) -> str | None:
     return None
 
 
+def reduced_kpoint_set(problem, group) -> bool:
+    """Whether the k-points of ``problem`` are a set reduced by ``group``, whose stars the occupation matrices complete.
+
+    A ``Monkhorst_Pack_Shift`` mesh (Fortran's ``irrbz``, as before), and a k-point list whose density the run averages
+    over the group (``Symmetrize_Charge_Density``) where the list has unequal weights (a written wedge, the wedge of
+    ``Kpoint_Method: generalized``, the test of ``Forces.periodic.reduced_kpoint_operations``) or is not mapped onto
+    itself by the group (a wedge of equal weights).  Before 2026-11-28 only the mesh was averaged: a weighted list
+    with LDA+U summed the occupation matrices of its own points alone (Cu4 U 4 eV, 1.5e-3 Ry off its mesh).  A whole
+    mesh written as a list, and a list whose density is not averaged, keep their sums.
+    """
+
+    if getattr(problem, "monkhorst_pack_shift", None) is not None:
+        return True
+    points = getattr(problem, "kpoints", None)
+    scf = getattr(problem, "scf", None)
+    if points is None or not getattr(scf, "symmetrize_density", False):
+        return False
+    weights = np.asarray(getattr(problem, "kpoint_weights", None), dtype=float).reshape(-1)
+    if weights.size > 1 and np.any(weights != weights[0]):
+        return True
+    from ..Grid.kpoints import list_preserving_operations
+
+    kept = list_preserving_operations(group, points, weights, problem.periodic_cell.lattice_vectors)
+    return kept.order < group.order
+
+
 @dataclass
 class KPointHubbard:
     """The LDA+U state of one k-point loop.
@@ -113,14 +139,10 @@ class KPointHubbard:
         problem = system.input
         operations = None
         group = getattr(problem, "space_group", None)
-        if (
-            getattr(problem, "monkhorst_pack_shift", None) is not None
-            and group is not None
-            and group.order > 1
-        ):
-            # An irreducible wedge of the space group (irrbz.f90): complete
-            # the stars by the group average of the occupation matrices (the
-            # group of a wire or slab is that of alatt).
+        if group is not None and group.order > 1 and reduced_kpoint_set(problem, group):
+            # An irreducible wedge of the space group (irrbz.f90, or a reduced
+            # list): complete the stars by the group average of the occupation
+            # matrices (the group of a wire or slab is that of alatt).
             operations = hubbard_atom_permutations(
                 system.atoms,
                 projectors.atom_indices,
@@ -182,24 +204,33 @@ class KPointHubbard:
             whole_orbitals(vectors, grid_size, "LDA+U")  # refuses a block of grid rows
         return float(weight) * self._device_occupation(k_index, vectors, occupations, xp)
 
-    def _atom_blocks(self, k_index: int):
-        """``(rows, values)`` of every LDA+U atom at k-point ``k_index``: its support rows and the
-        ``(rows, 5)`` values of its five Bloch projectors there."""
+    def occupation_with(self, projectors: HubbardProjectors, vectors, occupations, weight: float, xp=np) -> np.ndarray:
+        """``w_k N`` of orbitals ``vectors`` on the rows of ``projectors`` (complex, host ``(atoms, 5, 5)``): the
+        states of a sector of a k-point with the projectors reduced to its rows
+        (``acceleration/SCF/kpoint_sectors.py``, ``PARSEC_KPOINT_SECTOR_LDAU``), host or device orbitals as
+        :meth:`occupation` takes them."""
 
-        blocks = self._blocks.get(k_index)
-        if blocks is None:
-            matrix = self.projectors(k_index).projectors.tocsc()
-            blocks = []
-            for atom in range(self.template.atom_count):
-                columns = matrix[:, 5 * atom : 5 * atom + 5].tocsr()
-                rows = np.flatnonzero(np.diff(columns.indptr))
-                blocks.append((rows, np.asarray(columns[rows].toarray(), dtype=np.complex128)))
-            self._blocks[k_index] = blocks
+        if xp is np or isinstance(vectors, np.ndarray):
+            return kpoint_occupation_matrix(projectors, np.asarray(vectors), occupations, weight)
+        return float(weight) * self._device_occupation(None, vectors, occupations, xp, projectors=projectors)
+
+    def _atom_blocks(self, k_index, projectors: HubbardProjectors | None = None):
+        """``(rows, values)`` of every LDA+U atom at k-point ``k_index``: its support rows and the
+        ``(rows, 5)`` values of its five Bloch projectors there (of ``projectors`` where given: the rows of a
+        sector, kept with that object)."""
+
+        key = k_index if projectors is None else ("rows", id(projectors))
+        found = self._blocks.get(key)
+        if found is not None and (projectors is None or found[0] is projectors):
+            return found[1]
+        blocks = _atom_blocks_of(self.projectors(k_index) if projectors is None else projectors, self.template.atom_count)
+        self._blocks[key] = (projectors, blocks)
         return blocks
 
-    def _device_occupation(self, k_index: int, vectors, occupations, xp) -> np.ndarray:
+    def _device_occupation(self, k_index, vectors, occupations, xp, projectors: HubbardProjectors | None = None):
         """``N_k = sum_n f_n <phi|u_n><u_n|phi>`` of device orbitals (index order of
-        :func:`~parsec_python.Hamiltonian.hubbard.occupation_matrices`)."""
+        :func:`~parsec_python.Hamiltonian.hubbard.occupation_matrices`), with the projectors of k-point ``k_index``
+        or ``projectors``."""
 
         occupations = np.asarray(occupations, dtype=np.float64)
         occupied = np.flatnonzero(occupations != 0.0)
@@ -207,20 +238,17 @@ class KPointHubbard:
         if occupied.size == 0:
             return np.zeros((atoms, 5, 5), dtype=np.complex128)
         device = getattr(getattr(vectors, "device", None), "id", None)
-        key = (k_index, device)
-        blocks = self._device_blocks.get(key)
-        if blocks is None:
+        key = (k_index if projectors is None else ("rows", id(projectors)), device)
+        found = self._device_blocks.get(key)
+        if found is not None and (projectors is None or found[0] is projectors):
+            blocks = found[1]
+        else:
             blocks = [
                 (xp.asarray(rows), xp.asarray(values.conj().T))
-                for rows, values in self._atom_blocks(k_index)
+                for rows, values in self._atom_blocks(k_index, projectors)
             ]
-            self._device_blocks[key] = blocks
-        selected = vectors[:, : int(occupied[-1]) + 1]
-        weights = xp.asarray(occupations[: int(occupied[-1]) + 1])
-        dots = xp.stack([adjoint @ selected[rows] for rows, adjoint in blocks])
-        matrices = xp.einsum("amn,akn->akm", dots * weights[None, None, :], dots.conj())
-        host = getattr(matrices, "get", None)
-        return np.asarray(host() if host is not None else matrices, dtype=np.complex128)
+            self._device_blocks[key] = (projectors, blocks)
+        return _occupation_of_blocks(blocks, vectors, occupations, occupied, xp)
 
     def terms(self, summed: Sequence[np.ndarray]) -> HubbardTerms:
         """``D`` and ``E_U`` of the k-summed matrices of every channel, up first."""
@@ -231,4 +259,82 @@ class KPointHubbard:
         return hubbard_terms(self.template, list(matrices))
 
 
-__all__ = ["BlochHubbardHamiltonian", "KPointHubbard", "kpoint_backend"]
+def _atom_blocks_of(projectors: HubbardProjectors, atom_count: int) -> list:
+    """``(rows, values)`` of every LDA+U atom of ``projectors``: its support rows and the ``(rows, 5)`` values of its
+    five projectors there."""
+
+    matrix = projectors.projectors.tocsc()
+    blocks = []
+    for atom in range(int(atom_count)):
+        columns = matrix[:, 5 * atom : 5 * atom + 5].tocsr()
+        rows = np.flatnonzero(np.diff(columns.indptr))
+        blocks.append((rows, np.asarray(columns[rows].toarray(), dtype=np.complex128)))
+    return blocks
+
+
+def _occupation_of_blocks(blocks, vectors, occupations: np.ndarray, occupied: np.ndarray, xp) -> np.ndarray:
+    """``sum_n f_n <phi|u_n><u_n|phi>`` of device orbitals from the device ``(rows, P^H)`` of every atom (``occupied``:
+    the indices of the nonzero occupations, at least one)."""
+
+    selected = vectors[:, : int(occupied[-1]) + 1]
+    weights = xp.asarray(occupations[: int(occupied[-1]) + 1])
+    dots = xp.stack([adjoint @ selected[rows] for rows, adjoint in blocks])
+    matrices = xp.einsum("amn,akn->akm", dots * weights[None, None, :], dots.conj())
+    host = getattr(matrices, "get", None)
+    return np.asarray(host() if host is not None else matrices, dtype=np.complex128)
+
+
+class SectorOccupation:
+    """:meth:`KPointHubbard.occupation_with` without the state of a loop: ``w N`` of the states of a sector from the
+    projectors reduced to its rows (``HubbardProjectors``, whose atoms are those of the loop), the device copies of their
+    atom blocks kept by projectors.  The worker processes of the k-point sectors
+    (``acceleration/SCF/kpoint_processes.py``) form the occupation matrices of their sectors with it: the same
+    operations as the loop's own method, so the same numbers."""
+
+    def __init__(self) -> None:
+        self._blocks: dict[int, tuple] = {}  # id(projectors) -> (projectors, host blocks)
+        self._device_blocks: dict[tuple, tuple] = {}  # (id(projectors), device) -> (projectors, device blocks)
+
+    def __call__(self, projectors: HubbardProjectors, vectors, occupations, weight: float, xp=np) -> np.ndarray:
+        if xp is np or isinstance(vectors, np.ndarray):
+            return kpoint_occupation_matrix(projectors, np.asarray(vectors), occupations, weight)
+        occupations = np.asarray(occupations, dtype=np.float64)
+        occupied = np.flatnonzero(occupations != 0.0)
+        atoms = projectors.atom_count
+        if occupied.size == 0:
+            return float(weight) * np.zeros((atoms, 5, 5), dtype=np.complex128)
+        device = getattr(getattr(vectors, "device", None), "id", None)
+        found = self._device_blocks.get((id(projectors), device))
+        if found is not None and found[0] is projectors:
+            blocks = found[1]
+        else:
+            host = self._blocks.get(id(projectors))
+            if host is None or host[0] is not projectors:
+                host = (projectors, _atom_blocks_of(projectors, atoms))
+                self._blocks[id(projectors)] = host
+            blocks = [(xp.asarray(rows), xp.asarray(values.conj().T)) for rows, values in host[1]]
+            self._device_blocks[(id(projectors), device)] = (projectors, blocks)
+        return float(weight) * _occupation_of_blocks(blocks, vectors, occupations, occupied, xp)
+
+
+class SectorHubbardPart:
+    """The ``hubbard_part`` of the sector geometry of a k-point loop with LDA+U (``PARSEC_KPOINT_SECTOR_LDAU``):
+    ``part(task, projectors, vectors, occupations, xp)`` is ``{name: w N}`` of the states of a sector of task ``task``
+    with the projectors reduced to its rows, ``labels(task)`` the ``(name, w)`` of the task (the part of the density and
+    the weight of its k-point).  :meth:`recipe` gives a worker process of the sectors what it needs besides the
+    projectors (:class:`SectorOccupation`)."""
+
+    def __init__(self, hubbard: KPointHubbard, labels) -> None:
+        self.hubbard = hubbard
+        self._labels = labels
+
+    def __call__(self, task: int, projectors: HubbardProjectors, vectors, occupations, xp=np) -> dict:
+        name, weight = self._labels(task)
+        return {name: self.hubbard.occupation_with(projectors, vectors, occupations, weight, xp=xp)}
+
+    def recipe(self, task: int) -> tuple[str, float]:
+        name, weight = self._labels(task)
+        return str(name), float(weight)
+
+
+__all__ = ["BlochHubbardHamiltonian", "KPointHubbard", "SectorHubbardPart", "SectorOccupation", "kpoint_backend"]

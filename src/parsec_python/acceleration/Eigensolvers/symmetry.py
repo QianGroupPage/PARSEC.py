@@ -5,8 +5,10 @@ then globally sorts their Ritz values for occupations.  This adapter applies
 the same decomposition while reusing the existing CuPy CHEBFF/CHEBDAV and
 later-SUBSPACE implementations for each reduced Hamiltonian.
 
-Each representation is assigned round-robin to the CUDA devices selected by
-``PARSEC_CUPY_DEVICES``.  Independent sectors run concurrently across devices
+The representations go to the CUDA devices selected by
+``PARSEC_CUPY_DEVICES`` by their cost (``PARSEC_CUPY_SECTOR_PLACEMENT=size``,
+:func:`process_sector_device_groups`; an MPI rank by its sector context), or
+round-robin (``cyclic``, as before 2026-11-19).  Independent sectors run concurrently across devices
 and are gathered in fixed PARSEC representation order before the stable global
 eigenvalue sort.  A single GPU remains serialized by default because each
 sparse/filter kernel already saturates it; ``PARSEC_CUPY_SECTOR_SCHEDULER``
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -53,6 +56,7 @@ from .handover import (
     ritz_columns,
     validate_handover_settings,
 )
+from .sector_growth import sector_warm_growth_setting, warm_growth_host_setting
 from .rayleigh_ritz import (
     gram_multiple,
     one_array_buffer_limit,
@@ -110,6 +114,13 @@ class CuPySymmetryEigvalResult:
     # How many states each returned state counts for (the weight of its sector, Symmetry/orbital_groups.py),
     # or None where every state counts once (the groups of before).
     state_weights: np.ndarray | None = None
+    # With ``state_weights``: per state, the bit mask of the representations of the full group held by its sector
+    # whose partners several solved states share (decomposition.sector_partner_masks; 0: none), which fixed
+    # occupations must fill alike (Occupations.partner_occupations).  None otherwise.
+    state_partners: tuple[int, ...] | None = None
+    # The levels of every solved state of the sectors in ascending order, those returned and the rest of each
+    # sector's count (one sector of the identity: the eigensolver's buffer), read by SCF/state_extension.py.
+    working_eigenvalues: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +150,12 @@ class CuPySymmetryOrbitals:
     sector_orbits: tuple[np.ndarray | None, ...] | None = None
     sector_scales: tuple[np.ndarray | None, ...] | None = None
     wedge_size: int | None = None
+    # Per sector, ``None`` or for a unit on partner rows (PARSEC_ORBITAL_IRREP_ROWS=partner) the ``(orbits, rows,
+    # values)`` of ``ReflectionRepresentationDecomposition.partner_expansion``: its orbit values are ``values *
+    # x[rows]`` on ``orbits``.  Its ``sector_orbits`` and ``sector_scales`` name one orbit of ``H`` per partner row,
+    # which take the density of the whole orbit of ``K`` (averaged over the full group with the others); an export
+    # takes the expansion instead.
+    sector_expansions: tuple[Any, ...] | None = None
     remote_sectors: bool = False
     # The spin channel whose orbitals these are, where the solver serves the
     # two channels of a spin-polarized loop (``None`` otherwise): an MPI
@@ -156,6 +173,18 @@ class CuPySymmetryOrbitals:
     # Set on the orbitals of a result (not those the SCF loop reads): the weight of every selected state,
     # whose partners :meth:`to_full_host` adds and :attr:`shape` counts.
     state_weights: np.ndarray | None = None
+    # With ``state_weights``: the level of every selected state, so that the partners of solved states of one
+    # multiplet are formed orthogonal to each other (PointGroupReduction.partner_states).
+    state_levels: np.ndarray | None = None
+    # With a level at the end of the window that shares the states left (PARSEC_WEIGHTED_STATE_COUNT, whose listed
+    # partners do not follow the solved states one by one): the occupations of the SCF loop, times the shares.
+    state_occupations: np.ndarray | None = None
+    # With such a level: ``(levels, occupations, weights)`` of every partner of each solved state of a share, each
+    # with its part of the occupation of its solved state (s f / w for a share s of a state of weight w, as the
+    # density spreads it; the lists add up to the electrons): the levels of the k-points of the TRIM supercell route
+    # (``SCF/supercell_levels.cell_levels``) give every k-point of the star of such a level its partner, and
+    # parsec.dat holds every partner (``acceleration.SCF.single_point.whole_partner_states``).
+    whole_levels: tuple | None = None
 
     def to_full_host(self, block_states: int = 8) -> np.ndarray:
         """Export orbitals in bounded host blocks, without a primary-GPU gather.
@@ -168,7 +197,15 @@ class CuPySymmetryOrbitals:
             raise ValueError("block_states must be positive")
         if self.remote_sectors:
             raise RuntimeError("MPI symmetry orbitals require distributed export; disable final materialization")
-        if any(hasattr(item, "group") for item in self.sector_vectors or ()):
+        from .distributed_state import DistributedBasis
+        from .mpi_shared_basis import SharedBasis
+
+        if any(
+            hasattr(item, "group") and (isinstance(item, SharedBasis) or not isinstance(item, DistributedBasis))
+            for item in self.sector_vectors or ()
+        ):
+            # (the share of a basis that MPI ranks hold; the columns of a basis that the GPUs of this process
+            # share are read from their devices below)
             raise RuntimeError("a sector basis shared by several devices cannot be exported as one host array here")
         self._require_ritz_vectors()
         cp, _ = require_cupy()
@@ -193,19 +230,30 @@ class CuPySymmetryOrbitals:
                         raise RuntimeError("lazy symmetry orbitals are incomplete")
                     source = self.sector_vectors[representation]
                     source_columns = self.representation_columns[columns]
-                    if isinstance(source, cp.ndarray):
+                    if isinstance(source, DistributedBasis):
+                        # A basis that the devices of one process share (its sector placed by size,
+                        # PARSEC_CUPY_SECTOR_PLACEMENT, or the shared full grid of a spin fallback,
+                        # PARSEC_SPIN_FALLBACK_SHARED): each device copies the columns it holds.
+                        selected = source.column_array(source_columns)
+                    elif isinstance(source, cp.ndarray):
                         with source.device:
                             selected = cp.asnumpy(source[:, source_columns])
                     else:
                         selected = np.asarray(source[:, source_columns])
                     wedge = np.zeros((self.wedge_size, columns.size), dtype=np.float64)
-                    wedge[self.sector_orbits[representation], :] = (
-                        selected * self.sector_scales[representation][:, None]
-                    )
+                    expansion = None if self.sector_expansions is None else self.sector_expansions[representation]
+                    if expansion is not None:
+                        # a unit on partner rows: every coefficient of its sector of H from its partner row
+                        orbits, rows, values = expansion
+                        wedge[orbits, :] = np.asarray(selected)[rows] * values[:, None]
+                    else:
+                        wedge[self.sector_orbits[representation], :] = (
+                            selected * self.sector_scales[representation][:, None]
+                        )
                 full[:, columns] = wedge[self.full_to_wedge, :] * phases[:, None]
         if self.state_weights is not None:
             # Every partner of a weighted state, from its images under the coset representatives.
-            return self.point_group.partner_states(full, self.state_weights)
+            return self.point_group.partner_states(full, self.state_weights, self.state_levels)
         return full
 
     @property
@@ -250,8 +298,6 @@ class CuPySymmetryOrbitals:
 
         if self.remote_sectors:
             raise RuntimeError("MPI symmetry orbitals cannot be materialized on one device")
-        if any(hasattr(item, "group") for item in self.sector_vectors or ()):
-            raise RuntimeError("a sector basis shared by several devices cannot be materialized on one device")
         self._require_ritz_vectors()
         cp, _ = require_cupy()
         wedge = self.scaled_wedge_vectors
@@ -276,7 +322,20 @@ class CuPySymmetryOrbitals:
                 if output_columns.size == 0:
                     continue
                 source_columns = self.representation_columns[output_columns]
-                selected = cp.asfortranarray(source[:, source_columns])
+                if hasattr(source, "group"):
+                    # A basis that the devices of its sector share: its columns gathered on this device.
+                    selected = source.column_array(source_columns, device=int(cp.cuda.Device().id))
+                else:
+                    selected = cp.asfortranarray(source[:, source_columns])
+                expansion = None if self.sector_expansions is None else self.sector_expansions[representation]
+                if expansion is not None:
+                    # a unit on partner rows: every coefficient of its sector of H from its partner row
+                    orbits, rows, values = expansion
+                    wedge[
+                        cp.asarray(orbits, dtype=cp.int64)[:, None],
+                        cp.asarray(output_columns, dtype=cp.int64)[None, :],
+                    ] = selected[cp.asarray(rows, dtype=cp.int64)] * cp.asarray(values, dtype=cp.float64)[:, None]
+                    continue
                 selected *= cp.asarray(
                     self.sector_scales[representation], dtype=cp.float64
                 )[:, None]
@@ -311,7 +370,9 @@ class CuPySymmetryOrbitals:
         if self.state_weights is not None:
             # The partners of weighted states are formed on the host (as in to_full_host).
             return cp.asfortranarray(
-                cp.asarray(self.point_group.partner_states(cp.asnumpy(full), self.state_weights))
+                cp.asarray(
+                    self.point_group.partner_states(cp.asnumpy(full), self.state_weights, self.state_levels)
+                )
             )
         return full
 
@@ -432,10 +493,14 @@ def _vectors_on_host(solver: Any) -> bool:
 
 
 def fixed_state_count_requested(reference) -> bool:
-    """Whether the input of a prepared system asks for ``Fix_Number_Eigenvalues``."""
+    """Whether the sectors of a prepared system keep the counts of their first solve: ``Fix_Number_Eigenvalues``
+    under ``PARSEC_FIXED_STATES_BUFFER=off`` (``auto``, the default, keeps the counts a run without the keyword
+    finds, with the buffer: :func:`parsec_python.models.fixed_states_buffer_setting`)."""
+
+    from parsec_python.models import fixed_states_keep_parsec_counts
 
     eigensolver = getattr(getattr(reference, "input", None), "eigensolver", None)
-    return bool(getattr(eigensolver, "fixed_state_count", False))
+    return fixed_states_keep_parsec_counts(eigensolver)
 
 
 # The margin of the initial state count of every weighted sector over its even share (see
@@ -447,6 +512,135 @@ _WEIGHTED_SECTOR_MARGIN = 0.10
 # (nvidia-smi), and 8 % more basis in the same domain stopped for memory in the first Ritz step, where it
 # counted about 0.87.
 _SECTOR_MARGIN_BUDGET = "0.82"
+# The margin of the first count of a weighted sector over its share of the valence orbitals of the atoms
+# (PARSEC_WEIGHTED_FIRST_SHARE=orbitals, Symmetry/sector_shares.py): the shares of the nanodiamonds k02 to k14
+# predict those of their occupied levels to the third digit.
+_PREDICTED_SHARE_MARGIN = 0.03
+
+
+def first_level_share(decomposition, representation: int, requested_states: int) -> float | None:
+    """The predicted share of the lowest ``requested_states`` levels that weighted sector ``representation`` holds,
+    from the valence orbitals that ``decomposition`` was given
+    (:func:`..Symmetry.sector_shares.attach_valence_orbital_counts`), or ``None`` (the even share)."""
+
+    counts = getattr(decomposition, "valence_orbital_counts", None)
+    if counts is None:
+        return None
+    from ..Symmetry.sector_shares import predicted_level_shares
+
+    shares = predicted_level_shares(counts, decomposition.sector_weights, int(requested_states))
+    return None if shares is None else float(shares[int(representation)])
+
+
+def irrep_units_refusal(decomposition, settings) -> str | None:
+    """Why the units of irreducible representations of ``decomposition`` cannot be solved with ``settings``.
+
+    The units with a projector (``PARSEC_ORBITAL_IRREPS``) keep their bases in the range of the projector after
+    every Chebyshev filter (:mod:`.irrep_projection`): the CHEBFF and CHEBDAV first solves (CHEBDAV projects every
+    filtered block it appends, random candidates included, and keeps each appended block in the range after its
+    orthonormalization, ``chebdav._orthonormalize_appended_in_unit``) and the SUBSPACE passes.  ARPACK and the dense
+    solver filter nothing, so those first solves are refused (``Eigensolver: chebff`` or ``chebdav``, or
+    ``PARSEC_ORBITAL_IRREPS=off``).  So is a unit whose representations have no function on the grid (its
+    projector's range is empty: a grid of a few points per edge of a large group,
+    :attr:`..Symmetry.representations.ReflectionRepresentationDecomposition.empty_units`), with any first solve.
+    ``None`` where nothing stands in the way.
+    """
+
+    projected = getattr(decomposition, "projected_sectors", ())
+    if not projected:
+        return None
+    empty = getattr(decomposition, "empty_units", ())
+    if empty:
+        return (
+            f"PARSEC_ORBITAL_IRREPS: the unit(s) {', '.join(map(str, empty))} of irreducible representations have no "
+            f"function on this grid (the range of their projector is empty: the grid is too coarse for the "
+            f"representations of its point group); PARSEC_ORBITAL_IRREPS=off solves the sectors of before"
+        )
+    method = getattr(settings, "initial_method", "chebff")
+    if method not in ("chebff", "chebdav"):
+        return (
+            f"PARSEC_ORBITAL_IRREPS solves units of irreducible representations whose bases its CHEBFF and CHEBDAV "
+            f"filters project; the first solve {method!r} is refused there (Eigensolver: chebff or chebdav, or "
+            f"PARSEC_ORBITAL_IRREPS=off)"
+        )
+    return None
+
+
+def sector_limit(decomposition, representation: int, count: int) -> int:
+    """The most states sector ``representation`` can hold: its rows, or for a unit of irreducible representations
+    (``PARSEC_ORBITAL_IRREPS``) the dimension of its projector's range.
+
+    A unit's range holds about ``1 / [G:H]`` of its rows or more; the trace of its projector
+    (:meth:`..Symmetry.representations.ReflectionRepresentationDecomposition.sector_rank`, which builds its tables) is
+    computed only where ``count`` comes near that (a small grid), so that a process does not build the tables of the
+    units it does not solve.
+    """
+
+    size = int(decomposition.sector_size(representation))
+    projected = getattr(decomposition, "sector_projected", None)
+    if projected is None or not projected(representation):
+        return size
+    partner = getattr(decomposition, "partner_cosets", None)
+    if partner is not None and partner(representation) is not None:
+        # a unit on partner rows (PARSEC_ORBITAL_IRREP_ROWS=partner): its rows are the range of its projector
+        return int(decomposition.solved_size(representation))
+    cosets = int(getattr(decomposition.reduction, "coset_count", 1) or 1)
+    if int(count) <= size // (2 * cosets):
+        return size
+    return int(decomposition.sector_rank(representation))
+
+
+def _solved_rows_of(solver, representation: int) -> int:
+    """The rows on which ``solver`` solves sector ``representation`` (``CuPySymmetrySCFEigensolver._solved_rows``:
+    its own, or the partner rows of a unit, ``PARSEC_ORBITAL_IRREP_ROWS``); those of the sector for a solver built
+    without them."""
+
+    rows = getattr(solver, "_solved_rows", None)
+    if rows is None:
+        return int(solver.decomposition.sector_size(representation))
+    return int(rows[int(representation)])
+
+
+def _reduce_sector_projectors(solver, operator) -> list:
+    """Full-grid projectors (or one component of their gradients) reduced to every sector ``solver`` solves.
+
+    The sectors of ``H`` by its decomposition, a unit on partner rows (``solver._partner_units``,
+    ``PARSEC_ORBITAL_IRREP_ROWS``) by its sector of ``K``
+    (:meth:`..Symmetry.representations.ReflectionRepresentationDecomposition.partner_decomposition`), the reduction
+    its operators were built with.  ``None`` for the sectors of other ranks.
+    """
+
+    decomposition = solver.decomposition
+    count = decomposition.representation_count
+    partner_units = getattr(solver, "_partner_units", ())
+    regular = tuple(index for index in solver._owned_representations if index not in partner_units)
+    reduced = list(decomposition.reduce_nonlocal_operators(operator, regular)) if regular else [None] * count
+    for representation in partner_units:
+        reduced[representation] = decomposition.partner_decomposition(representation).reduce_nonlocal_operators(
+            operator
+        )[0]
+    return reduced
+
+
+def solved_sector_sizes(decomposition) -> tuple[int, ...]:
+    """The rows on which every sector of ``decomposition`` is solved: its own, or for a unit on partner rows
+    (``PARSEC_ORBITAL_IRREP_ROWS=partner``) those of its sector of the larger subgroup
+    (:meth:`..Symmetry.representations.ReflectionRepresentationDecomposition.solved_size`).  The same on every MPI
+    rank, which places the sectors by these costs."""
+
+    sizes = getattr(decomposition, "solved_sizes", None)
+    if sizes is None:
+        sizes = getattr(decomposition, "sector_sizes", None)
+    if sizes is None:
+        sizes = [decomposition.sector_size(index) for index in range(int(decomposition.representation_count))]
+    return tuple(int(size) for size in sizes)
+
+
+def _unit_shares(decomposition):
+    """The expected shares of the states of the units of irreducible representations, ``None`` without units."""
+
+    shares = getattr(decomposition, "sector_shares", None)
+    return None if shares is None else np.asarray(shares, dtype=np.float64)
 
 
 def first_sector_count(
@@ -455,6 +649,9 @@ def first_sector_count(
     requested_states: int,
     safety_buffer: int,
     margin: float = _WEIGHTED_SECTOR_MARGIN,
+    shares=None,
+    index: int | None = None,
+    share: float | None = None,
 ) -> int:
     """The state count of a sector of ``size`` rows at its first solve (``_initial_sector_count``).
 
@@ -462,10 +659,31 @@ def first_sector_count(
     choice nadd=0 and ensures the union contains at least the globally requested number of states.  With weighted
     sectors (a subgroup's one-dimensional sectors, ``weights`` not all 1) every sector holds about
     requested / sum(weights) of the states: the sum is the count of sectors of before.
+
+    ``share`` (weighted sectors under ``PARSEC_WEIGHTED_FIRST_SHARE=orbitals``): the predicted share of the requested
+    levels that the sector holds (:func:`first_level_share`), taken with a margin of at most 3 % instead of the
+    even share with 10 %.
+
+    ``shares`` (with ``index``): the units of irreducible representations of the full group
+    (``PARSEC_ORBITAL_IRREPS``), whose shares of the states differ (Td: 1/24 for A1 and A2, 1/12 for E, 1/8 for T1
+    and T2): unit ``index`` holds ``requested * share`` of them with a margin that grows as ``1/sqrt(share)``
+    from ``margin`` at the largest share (the counts of the levels of one small representation scatter more).
+    Where both are given the units' ``shares`` decide: the share of a unit is that of its
+    representations, which the predicted share of the valence orbitals only estimates.
     """
 
+    if shares is not None and index is not None:
+        shares = np.asarray(shares, dtype=np.float64)
+        share = float(shares[int(index)])
+        largest = float(np.max(shares))
+        widened = margin * np.sqrt(largest / share) if share > 0.0 else margin
+        count = int(np.ceil(requested_states * share * (1.0 + widened))) + int(safety_buffer)
+        return min(int(size), max(1, count))
     weights = np.asarray(weights, dtype=np.int64)
     shares = int(np.sum(weights))
+    if share is not None and bool(np.any(weights != 1)):
+        count = math.ceil(float(requested_states) * float(share) * (1.0 + min(float(margin), _PREDICTED_SHARE_MARGIN)))
+        return min(int(size), max(1, count + safety_buffer))
     if bool(np.any(weights != 1)):
         # The sectors of a non-abelian subgroup hold different kinds of levels (Td in D2d: A1 with one
         # partner of E, A2 with E, and one partner of T1 or T2), not equal shares of the lowest ones: on
@@ -482,6 +700,30 @@ def first_sector_count(
     return min(int(size), max(1, count))
 
 
+def decomposition_first_count(
+    decomposition,
+    representation: int,
+    size: int,
+    weights,
+    requested_states: int,
+    safety_buffer: int,
+    margin: float = _WEIGHTED_SECTOR_MARGIN,
+) -> int:
+    """:func:`first_sector_count` of sector ``representation`` of ``decomposition``: by the shares of its units of
+    irreducible representations where it has them (bounded by :func:`sector_limit`), as before otherwise (the
+    predicted share of ``PARSEC_WEIGHTED_FIRST_SHARE=orbitals`` included, :func:`first_level_share`)."""
+
+    size = int(size)
+    shares = _unit_shares(decomposition)
+    if shares is None:
+        return first_sector_count(
+            size, weights, requested_states, safety_buffer, margin,
+            share=first_level_share(decomposition, representation, requested_states),
+        )
+    count = first_sector_count(size, weights, requested_states, safety_buffer, margin, shares, representation)
+    return min(count, sector_limit(decomposition, representation, count))
+
+
 def sector_placement_costs(decomposition, filter_plan: FilterPlan | None = None) -> tuple[float, ...]:
     """The cost of every sector for its place on the MPI ranks and GPUs (``experimental/mpi_scf.py``).
 
@@ -491,21 +733,63 @@ def sector_placement_costs(decomposition, filter_plan: FilterPlan | None = None)
     the same costs from the same decomposition, so that all of them place the sectors alike.
     """
 
-    sizes = getattr(decomposition, "sector_sizes", None)
-    if sizes is None:
-        sizes = [decomposition.sector_size(index) for index in range(int(decomposition.representation_count))]
-    sizes = tuple(int(size) for size in sizes)
+    sizes = solved_sector_sizes(decomposition)
     if filter_plan is None:
         return tuple(float(size) for size in sizes)
     weights = getattr(decomposition, "sector_weights", None)
     weights = np.ones(len(sizes), dtype=np.int64) if weights is None else np.asarray(weights, dtype=np.int64)
     return tuple(
-        float(size) * float(first_sector_count(size, weights, int(filter_plan.states), int(filter_plan.buffer)))
-        for size in sizes
+        float(size) * float(decomposition_first_count(
+            decomposition, index, size, weights, int(filter_plan.states), int(filter_plan.buffer)))
+        for index, size in enumerate(sizes)
     )
 
 
-def sector_bases_divisible(decomposition, filter_plan: FilterPlan | None = None) -> tuple[bool, ...] | None:
+def units_fit_whole(
+    decomposition, filter_plan: FilterPlan | None, devices, device_bytes: int | None = None, owned=None
+) -> bool:
+    """Whether the units of irreducible representations (``PARSEC_ORBITAL_IRREPS``) of a process fit whole on
+    single devices.
+
+    Placed on disjoint devices, more units than devices lie whole on one device each, the costliest first
+    (``experimental/mpi_scf._rank_device_groups``).  A device then holds at most the mean of the bases of the
+    process's units over its devices plus the largest one, and its first solve forms one more array of the size of
+    the largest (the 20^3 cube of 64,000 diamond atoms on 16 A100: a unit of 4407 states on one GPU asked for a
+    second array of 51.4 GB beside its basis and ran out of memory).  This counts the bases at their first counts
+    (:func:`decomposition_first_count`, FP64 real orbitals) of the units ``owned`` (those of an MPI rank,
+    :func:`planned_owned_units`; ``None`` counts every unit, as a process without MPI solves them all) and
+    compares ``sum / len(devices) + 2 * largest`` with the share :func:`sector_margin_budget` of the smallest of
+    ``devices`` (``device_bytes``, or ``cudaMemGetInfo`` of each).  ``False`` without units, a plan, devices or
+    owned units.
+    """
+
+    if _unit_shares(decomposition) is None or filter_plan is None or not devices:
+        return False
+    sizes = solved_sector_sizes(decomposition)
+    weights = getattr(decomposition, "sector_weights", None)
+    weights = np.ones(len(sizes), dtype=np.int64) if weights is None else np.asarray(weights, dtype=np.int64)
+    chosen = range(len(sizes)) if owned is None else sorted({int(index) for index in owned})
+    bases = [
+        8.0 * float(sizes[index]) * float(decomposition_first_count(
+            decomposition, index, sizes[index], weights, int(filter_plan.states), int(filter_plan.buffer)))
+        for index in chosen
+    ]
+    if not bases:
+        return False
+    if device_bytes is None:
+        cp, _ = require_cupy()
+        totals = []
+        for device_id in devices:
+            with cp.cuda.Device(int(device_id)):
+                totals.append(int(cp.cuda.runtime.memGetInfo()[1]))
+        device_bytes = min(totals)
+    need = sum(bases) / len(tuple(devices)) + 2.0 * max(bases)
+    return need <= sector_margin_budget() * float(device_bytes)
+
+
+def sector_bases_divisible(
+    decomposition, filter_plan: FilterPlan | None = None, devices=None, device_bytes: int | None = None, owned=None
+) -> tuple[bool, ...] | None:
     """Whether a CHEBFF first solve divides the basis of each sector over the devices of a group.
 
     The placement of the sectors on the GPUs of an MPI rank (``experimental/mpi_scf.sector_device_groups``,
@@ -515,28 +799,248 @@ def sector_bases_divisible(decomposition, filter_plan: FilterPlan | None = None)
     ``on`` every one, and ``auto`` (the default) those whose rows times columns squared reach the threshold of
     the generalized Ritz step (:func:`rayleigh_ritz.generalized_ritz_requested`); below it the basis stays on
     the first device of the group.  ``None`` without a plan (the counts are not known).  Every rank computes the
-    same flags from the same decomposition.
+    same flags from the same decomposition (the units of irreducible representations: from the units it solves,
+    below).
+
+    The units of irreducible representations (``PARSEC_ORBITAL_IRREPS``) are marked not divided where the units
+    that the process solves (``owned``: those of its MPI rank, :func:`planned_owned_units`; ``None`` for all)
+    fit whole on single devices of the process (:func:`units_fit_whole` with ``devices``), so that a rank keeps
+    them on disjoint groups of its GPUs: the pool of five units on four A100 measured 19.9 s against 16.0 s for the
+    disjoint groups (nanodiamond k10, eigensolves).  Larger units follow the rule of the sectors (the 20 units of
+    a cube of 64,000 diamond atoms on 16 A100 ran in the pool and ran out of memory on disjoint GPUs).  That
+    choice is the layout of a rank's own units on its own GPUs (only the flags of its sectors are read); which
+    rank solves which unit does not depend on it.
     """
 
     from .distributed_state import distributed_state_policy
     from .rayleigh_ritz import generalized_ritz_requested
 
-    sizes = getattr(decomposition, "sector_sizes", None)
-    if sizes is None:
-        sizes = [decomposition.sector_size(index) for index in range(int(decomposition.representation_count))]
-    sizes = tuple(int(size) for size in sizes)
+    sizes = solved_sector_sizes(decomposition)
     policy = distributed_state_policy()
+    if units_fit_whole(decomposition, filter_plan, devices, device_bytes, owned=owned):
+        return (False,) * len(sizes)
     if policy != "auto":
         return (policy == "on",) * len(sizes)
     if filter_plan is None:
         return None
     weights = getattr(decomposition, "sector_weights", None)
     weights = np.ones(len(sizes), dtype=np.int64) if weights is None else np.asarray(weights, dtype=np.int64)
+    # (a unit on partner rows takes the Ritz route of its sector of H, rayleigh_ritz.ritz_route_rows)
+    partner = getattr(decomposition, "partner_cosets", None)
     return tuple(
         bool(generalized_ritz_requested(
-            size, first_sector_count(size, weights, int(filter_plan.states), int(filter_plan.buffer))))
-        for size in sizes
+            int(decomposition.sector_size(index)) if partner is not None and partner(index) is not None else size,
+            decomposition_first_count(
+                decomposition, index, size, weights, int(filter_plan.states), int(filter_plan.buffer))))
+        for index, size in enumerate(sizes)
     )
+
+
+# The value of PARSEC_CUPY_SECTOR_PLACEMENT where none is named (process_sector_placement_setting).
+_PROCESS_SECTOR_PLACEMENT = "size"
+
+
+def process_sector_placement_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_PLACEMENT``: how one process with several GPUs (``main.py``) places its sectors.
+
+    ``size`` (the default) places them as the MPI full-SCF runner places the sectors of one rank
+    (:func:`process_sector_device_groups`): by their cost, with the device pool where the first solve divides
+    the bases, and the one sector of the identity (``PARSEC_CUPY_SINGLE_SECTOR=on``) shared by all the GPUs.
+    ``cyclic`` deals sector ``s`` to GPU ``s mod`` (number of GPUs), each basis whole on its GPU, as before
+    2026-11-19.  The sectors are the same; which GPU holds a basis, whether several share it, and so the order
+    of the sums of the Ritz step and the density differ (round-off).  So are the state counts, unless
+    ``PARSEC_CUPY_SECTOR_MARGIN=auto`` cuts the margins for memory: it judges the fit per device of the
+    placement (``_state_fit_bytes``).  An MPI rank places its sectors by ``PARSEC_SECTOR_PLACEMENT`` instead.
+    """
+
+    value = os.environ.get("PARSEC_CUPY_SECTOR_PLACEMENT", _PROCESS_SECTOR_PLACEMENT).strip().lower()
+    value = value or _PROCESS_SECTOR_PLACEMENT
+    if value not in {"size", "cyclic"}:
+        raise ValueError(f"PARSEC_CUPY_SECTOR_PLACEMENT must be size or cyclic, not {value!r}")
+    return value
+
+
+# The basis bytes per GPU of the mean sector below which one process keeps disjoint device groups instead of
+# the device pool (PARSEC_CUPY_SECTOR_POOL_MIN_BYTES, process_pool_min_bytes).
+_PROCESS_POOL_MIN_BYTES = 24 * 2**20
+
+
+def process_pool_min_bytes() -> int:
+    """``PARSEC_CUPY_SECTOR_POOL_MIN_BYTES``: the least basis per GPU and sector of the device pool of one process.
+
+    The device pool solves the sectors one after another, each basis shared by all the GPUs; it saves the
+    imbalance of disjoint groups but adds the exchanges and synchronizations of a shared basis to every sector
+    it solves, whatever its size.  One process (:func:`process_sector_device_groups`) takes it only where the
+    mean sector gives every GPU at least this many bytes of basis (:func:`process_pool_share_bytes`), and since
+    2026-11-21 so do the GPUs of each rank of the MPI runner under its launch settings (``PARSEC_CUPY_DEVICE_RANDOM=1``
+    or ``PARSEC_CUPY_DISTRIBUTED_FILTER=1``, ``experimental/mpi_scf.runner_pool_floor_applies``; under the code
+    defaults of both the runner keeps the memory rule alone).  A
+    nonnegative integer of bytes; ``0`` takes the pool by the memory rule alone in one process.  The ranks of the
+    runner also ask the pool to save ``PARSEC_MPI_SECTOR_POOL_MIN_GAIN`` of the fullest GPU since 2026-11-22
+    (``experimental/mpi_scf.runner_pool_min_gain``): their memory rule alone needs ``0`` together with
+    ``PARSEC_MPI_SECTOR_POOL_MIN_GAIN=0.05``.
+    """
+
+    raw = os.environ.get("PARSEC_CUPY_SECTOR_POOL_MIN_BYTES", "").strip()
+    if not raw:
+        return _PROCESS_POOL_MIN_BYTES
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ValueError(
+            f"PARSEC_CUPY_SECTOR_POOL_MIN_BYTES must be a nonnegative integer number of bytes, not {raw!r}"
+        ) from error
+    if value < 0:
+        raise ValueError(
+            f"PARSEC_CUPY_SECTOR_POOL_MIN_BYTES must be a nonnegative integer number of bytes, not {raw!r}"
+        )
+    return value
+
+
+def process_pool_share_bytes(costs, device_count: int) -> float:
+    """The basis bytes that the mean sector of ``costs`` gives each of ``device_count`` GPUs in the device pool.
+
+    ``costs`` are those of :func:`sector_placement_costs` with a filter plan: the rows of a sector times its
+    first state count, counted here as FP64 values.
+    """
+
+    costs = tuple(float(cost) for cost in costs)
+    return 8.0 * sum(costs) / (len(costs) * int(device_count))
+
+
+def process_sector_device_groups(
+    decomposition,
+    device_ids,
+    filter_plan: FilterPlan | None = None,
+    *,
+    divided: bool,
+    notes: list[str] | None = None,
+    channels: int = 1,
+) -> dict[int, tuple[int, ...]] | None:
+    """The devices of every sector of one process with several GPUs, or ``None`` for the cyclic deal of before.
+
+    ``PARSEC_CUPY_SECTOR_PLACEMENT=size`` (:func:`process_sector_placement_setting`) with two devices or more:
+    the groups that the MPI full-SCF runner gives the sectors of a rank that owns all of them
+    (``experimental/mpi_scf._rank_device_groups``, by the costs of :func:`sector_placement_costs`).  At most
+    as many sectors as devices take disjoint groups in proportion to their costs; more sectors go to the
+    devices costliest first.  Every sector spreads over all the devices instead, solved one after another (the
+    device pool, ``PARSEC_SECTOR_DEVICE_POOL=auto``), where that lowers the fullest device by more than 5 % and
+    the first solve divides every basis over the devices of a group: ``divided`` (``Eigensolver: chebff``)
+    and every sector marked by :func:`sector_bases_divisible`.  One process also asks that
+    the mean sector give every device at least ``PARSEC_CUPY_SECTOR_POOL_MIN_BYTES`` of basis
+    (:func:`process_pool_min_bytes`; not judged without ``filter_plan``, whose counts the costs need): below it
+    the shared bases cost more time than the imbalance of disjoint groups, and their memory matters nowhere.
+    Since 2026-11-29 one process keeps the disjoint groups wherever they fit the devices
+    (``PARSEC_CUPY_SECTOR_POOL_MIN_GAIN=auto``, ``Eigensolvers/process_pool.py``; ``channels``: the spin channels
+    whose bases a device holds).
+    The ranks of the runner ask it only under ``PARSEC_CUPY_DEVICE_RANDOM=1`` or ``PARSEC_CUPY_DISTRIBUTED_FILTER=1``
+    (since 2026-11-21, ``experimental/mpi_scf.runner_pool_floor_applies``).
+    One sector (the identity of ``PARSEC_CUPY_SINGLE_SECTOR=on``) gets all the devices.  A group of several
+    devices shares the basis of its sector where :func:`distributed_state.shared_basis_devices` allows it, and
+    the first device of a group holds the sector otherwise.  ``None`` under ``cyclic`` or with one device:
+    sector ``s`` on device ``s mod len(device_ids)``, as before.  ``notes`` (a list) receives the reason of a
+    pool decision for the backend details.
+    """
+
+    devices = tuple(int(device) for device in device_ids)
+    if len(devices) < 2 or process_sector_placement_setting() == "cyclic":
+        return None
+    from ..experimental.mpi_scf import _rank_device_groups
+
+    count = int(decomposition.representation_count)
+    costs = sector_placement_costs(decomposition, filter_plan)
+    divisible = sector_bases_divisible(decomposition, filter_plan)
+    pool = bool(divided) and (divisible is None or all(bool(flag) for flag in divisible))
+    groups = _rank_device_groups(tuple(range(count)), costs, devices, pool=pool)
+    pooled = count > 1 and all(tuple(groups[sector]) == devices for sector in range(count))
+    if pooled and filter_plan is not None:
+        floor = process_pool_min_bytes()
+        share = process_pool_share_bytes(costs, len(devices))
+        if share < floor:
+            groups = _rank_device_groups(tuple(range(count)), costs, devices, pool=False)
+            reason = "disjoint groups: the device pool would give"
+        else:
+            reason = "device pool:"
+        if notes is not None:
+            notes.append(
+                f"{reason} {share / 2**20:.1f} MiB of basis per GPU per sector, "
+                f"{'below' if share < floor else 'at least'} PARSEC_CUPY_SECTOR_POOL_MIN_BYTES = {floor / 2**20:g} MiB"
+            )
+        if share >= floor:
+            # The pool only where it saves enough of the fullest GPU, or where the disjoint groups do not fit
+            # (PARSEC_CUPY_SECTOR_POOL_MIN_GAIN, Eigensolvers/process_pool.py)
+            from .process_pool import keep_disjoint_groups
+
+            disjoint = _rank_device_groups(tuple(range(count)), costs, devices, pool=False)
+            if keep_disjoint_groups(costs, devices, disjoint, channels=channels, notes=notes):
+                groups = disjoint
+    return {int(sector): tuple(int(device) for device in groups[sector]) for sector in range(count)}
+
+
+def process_placement_record(groups, device_ids, count: int) -> str:
+    """The placement of the sectors of one process as the backend details list it."""
+
+    devices = tuple(int(device) for device in device_ids)
+    if not groups:
+        if len(devices) < 2:
+            return f"all {int(count)} sectors on CUDA device {devices[0] if devices else 0}"
+        return f"cyclic: sector s on CUDA device s mod {len(devices)} (devices {','.join(map(str, devices))})"
+    by_group: dict[tuple[int, ...], list[int]] = {}
+    for sector in range(int(count)):
+        by_group.setdefault(tuple(groups[sector]), []).append(sector)
+    parts = [
+        f"sectors {' '.join(map(str, sectors))} on CUDA device{'s' if len(group) > 1 else ''} "
+        f"{','.join(map(str, group))}"
+        for group, sectors in by_group.items()
+    ]
+    pooled = len(by_group) == 1 and len(next(iter(by_group))) == len(devices) and int(count) > 1
+    return "size: " + "; ".join(parts) + (" (device pool, solved in turn)" if pooled else "")
+def planned_owned_units(decomposition, mpi_context, devices, costs=None) -> tuple[int, ...] | None:
+    """The units of irreducible representations that this MPI rank will solve, as ``configure`` assigns them.
+
+    The keys of ``mpi_context.planned_groups`` (no MPI call: the same placement by ``costs`` that ``configure``
+    makes), for :func:`units_fit_whole`.  ``None`` without units (``PARSEC_ORBITAL_IRREPS`` off: nothing is
+    asked), without a context that places by costs, or where the placement fails (``configure`` then reports the
+    error of every rank together).
+    """
+
+    if mpi_context is None or _unit_shares(decomposition) is None:
+        return None
+    planned = getattr(mpi_context, "planned_groups", None)
+    if not callable(planned) or not getattr(mpi_context, "accepts_sector_costs", False):
+        return None
+    try:
+        groups = planned(int(decomposition.representation_count), tuple(devices), costs=costs)
+    except Exception:  # noqa: BLE001 - configure reports it on every rank
+        return None
+    return tuple(sorted(int(sector) for sector in groups))
+
+
+def unit_device_ids(decomposition, filter_plan: FilterPlan | None, device_ids) -> tuple[int, ...] | None:
+    """The GPU of every unit of irreducible representations in one process without an MPI context.
+
+    Such a process spreads its sectors over its GPUs in turn (sector ``s`` on device ``s % n``).  The units
+    (``PARSEC_ORBITAL_IRREPS``) have unequal costs, and five of them on four GPUs in turn put the T2 unit of Td
+    beside the A1 unit; here the costliest goes first to the GPU that then holds the least
+    (``experimental/mpi_scf._fill_groups`` with :func:`sector_placement_costs`): T1, T2, E and A1 + A2 on four.
+    ``None`` without units, with one GPU, or with at most as many units as GPUs (the GPUs in turn, as before).
+    """
+
+    device_ids = tuple(int(device) for device in device_ids)
+    count = int(decomposition.representation_count)
+    if _unit_shares(decomposition) is None or len(device_ids) < 2 or count <= len(device_ids):
+        return None
+    from ..experimental.mpi_scf import _fill_groups
+
+    filled = _fill_groups(sector_placement_costs(decomposition, filter_plan), (1,) * len(device_ids))
+    if filled is None:
+        return None
+    members, _ = filled
+    owners = [device_ids[0]] * count
+    for device, items in zip(device_ids, members, strict=True):
+        for sector in items:
+            owners[sector] = device
+    return tuple(owners)
 
 
 def _first_solve_divides_bases(solver: Any, representation: int) -> bool:
@@ -545,11 +1049,14 @@ def _first_solve_divides_bases(solver: Any, representation: int) -> bool:
     The memory rules of ``solver`` (a :class:`CuPySymmetrySCFEigensolver`) count before that solve, when the
     sector solvers still hold the settings of their construction (CHEBFF, whatever the input names): an MPI
     context says what the input names (``divided_bases``, which the full-SCF runner sets from its
-    ``Eigensolver``); without one, or with one that names nothing, the settings of the sector solver are read,
-    as before.
+    ``Eigensolver``), and so does the driver of one process that placed its sectors by size
+    (``process_divided_bases``, :func:`process_sector_device_groups`); without either, the settings of the
+    sector solver are read, as before.
     """
 
     divided = getattr(getattr(solver, "mpi_context", None), "divided_bases", None)
+    if divided is None:
+        divided = getattr(solver, "process_divided_bases", None)
     if divided is not None:
         return bool(divided)
     return getattr(
@@ -608,8 +1115,10 @@ def sector_growth_release_setting() -> str:
 
     A sector that misses states in the spectral bracket
     (:meth:`CuPySymmetrySCFEigensolver._ensure_spectral_bracket`) is solved
-    again with more states by a first solve, which reads nothing of the
-    basis it replaces.  ``auto`` gives that basis back before the new one is
+    again with more states by a first solve, which from random vectors reads
+    nothing of the basis it replaces (where a CHEBFF solve starts from the saved
+    vectors, ``PARSEC_CUPY_SECTOR_WARM_GROWTH``, the basis waits on the host and leaves
+    the devices under either value).  ``auto`` gives that basis back before the new one is
     formed, for every growing sector, as the sectors whose margin was cut
     did already.  ``off`` keeps the basis of a sector that grows by half
     until its new one is formed, as before: its devices then hold both, 2.5
@@ -670,6 +1179,80 @@ def regrown_trim_setting() -> str:
     if value not in {"auto", "off"}:
         raise ValueError("PARSEC_CUPY_REGROWN_SECTOR_TRIM must be auto or off")
     return value
+
+
+def identity_sector_states_setting() -> str:
+    """``PARSEC_IDENTITY_SECTOR_STATES``: ``auto`` (the default) or ``off``.
+
+    One sector of the identity stands for the full grid of a structure without
+    a point group (``PARSEC_CUPY_SINGLE_SECTOR``: the sector of the MPI
+    full-SCF runner, ``on`` in one process, and the shared full grid of a spin
+    fallback).  Its first solve takes the states of the full grid,
+    ``States_Num`` plus the buffer; the trim that follows every step of the
+    sectors (:meth:`CuPySymmetrySCFEigensolver._trim_sector_states_like_parsec`,
+    the lowest ``States_Num - 1`` plus at most the buffer per sector) then
+    left it one state fewer than the full grid, whose later filters keep all
+    of them.  The filter of the next step starts at the largest Ritz value
+    that is kept, so the two routes took different SCF steps from the second
+    on, and an SCF stopped at a loose criterion gave different totals (CO at
+    5e-5 Ry: -43.27051923 against -43.27040822 Ry in 33 and 24 steps; both
+    -43.270526327479 at 1e-9 Ry).  ``auto`` keeps the states of the first
+    solve in such a sector, as the full grid does; ``off`` trims it as before.
+    Sectors of a point group are trimmed under both.
+    """
+
+    value = os.environ.get("PARSEC_IDENTITY_SECTOR_STATES", "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError("PARSEC_IDENTITY_SECTOR_STATES must be auto or off")
+    return value
+
+
+def weighted_state_count_setting() -> str:
+    """``PARSEC_WEIGHTED_STATE_COUNT``: ``auto`` (the default since 2026-11-22) or ``off``.
+
+    The states that weighted sectors return to the SCF are the lowest of their global order that hold ``States_Num``
+    states counted with their weights (:meth:`CuPySymmetrySCFEigensolver._leading_states`).  The last of them can
+    hold more partners than are left (a level of weight 3 at the top of the window where one state is left): under
+    ``off``, as before, all its partners enter the Fermi level, the occupations, the density and the energy, so the
+    run occupies more states than ``States_Num`` (19 instead of 17 in conventional bcc Na 2x2x2).  Where those states
+    take part of the electrons (Fermi smearing, a window that ends near the Fermi level) the energy differed from that
+    of the full grid with ``States_Num`` states: 8.7e-9 Ry at 300 K, 2.6e-4 Ry at 1000 K and 3.8e-3 Ry at 3000 K in
+    that cell, where the full grid takes ``States_Num`` states and with them some partners of that level.  ``auto``
+    lets the level that the window ends in share the states that are left, each of its solved states by its weight
+    (:meth:`CuPySymmetrySCFEigensolver._weighted_selection`), so that the weights add up to ``States_Num`` as the full
+    grid counts its states and its density stays symmetric.  Runs with ``occup.in`` and the spin channels keep the
+    whole level; a window that ends between whole levels is the same under both values.
+    """
+
+    value = os.environ.get("PARSEC_WEIGHTED_STATE_COUNT", "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError("PARSEC_WEIGHTED_STATE_COUNT must be auto or off")
+    return value
+
+
+# The bounds of the width of a level at the end of the window (Ry, times max(1, |e|)): weighted_level_width.
+WEIGHTED_LEVEL_WIDTH_BOUNDS = (1.0e-4, 1.0e-3)
+# The width (Ry, times max(1, |e|)) within which any two solved states count as one level at the end of the window.
+WEIGHTED_LEVEL_EXACT = 1.0e-8
+
+
+def weighted_level_width(tolerance: float | None, energy: float) -> float:
+    """The width (Ry) within which solved states belong to the level that the window ends in, at energy ``energy``.
+
+    ``tolerance`` is the eigensolver tolerance of the run (``Diag_Tolerance``, 1e-4 if unknown): states closer than
+    the accuracy of their eigenvalues cannot be told apart.  The partners of one level that two solved states of a
+    sector hold differ by the error of those states, which the Chebyshev filters near the top of the window leave
+    them, far more than rounding: 8e-7 to 4.3e-5 Ry in conventional bcc Na 2x2x2 at the default tolerance 1e-4, up to
+    8.7e-5 Ry after a CHEBFF first solve.  The later SCF steps filter once per step whatever ``Diag_Tolerance`` is
+    (CHEBFF at ``Diag_Tolerance`` 1e-8 left the pair 1.7e-8 Ry apart: a width of 1e-8 Ry did not converge in 150
+    steps), so the width is ``tolerance max(1, |e|)`` but at least 1e-4 and at most 1e-3 times ``max(1, |e|)``
+    (:data:`WEIGHTED_LEVEL_WIDTH_BOUNDS`).  At 1e-10 Ry a width of 1e-4 Ry gave the energies of 1e-8 Ry bit for bit
+    in that cell.
+    """
+
+    floor, cap = WEIGHTED_LEVEL_WIDTH_BOUNDS
+    value = 1.0e-4 if tolerance is None else float(tolerance)
+    return min(max(value, floor), cap) * max(1.0, abs(float(energy)))
 
 
 def regrown_count(count: int, increment: int) -> int:
@@ -776,11 +1359,16 @@ def bracket_deficits(values, weights, requested, failing) -> dict[int, int]:
 class CuPySymmetrySCFEigensolver:
     """Merge persistent wedge eigensolvers into one SCF eigensolver callable.
 
-    ``fixed_state_count`` is ``Fix_Number_Eigenvalues`` (set by the driver
-    that prepared the system; see :meth:`_fix_sector_states`).
+    ``fixed_state_count`` is ``Fix_Number_Eigenvalues`` under
+    ``PARSEC_FIXED_STATES_BUFFER=off`` (set by the driver that prepared the
+    system; see :meth:`_fix_sector_states`); ``fixed_state_buffer`` the
+    working buffer the sectors take back under ``Fix_Number_Eigenvalues``
+    with ``auto``, whose settings arrive without one
+    (:func:`parsec_python.models.fixed_states_sector_buffer`).
     """
 
     fixed_state_count = False
+    fixed_state_buffer = 0
 
     def __init__(
         self,
@@ -796,6 +1384,9 @@ class CuPySymmetrySCFEigensolver:
         decomposition_cache_key: str | None = None,
         mpi_context: Any | None = None,
         filter_plan: FilterPlan | None = None,
+        process_device_group: bool = False,
+        sector_device_groups: dict[int, tuple[int, ...]] | None = None,
+        divided_bases: bool | None = None,
     ) -> None:
         self.full_operator = full_operator
         self.decomposition = decomposition
@@ -833,11 +1424,27 @@ class CuPySymmetrySCFEigensolver:
         # built so that a value they do not know stops the run here; and,
         # per sector, what its Ritz steps handed over (_record_handover).
         self.ritz_handover_policy = validate_handover_settings()
+        # PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ, read here for the same reason
+        from .chebff import _generalized_cycles_requested
+
+        _generalized_cycles_requested()
         self._handover_passes: dict[int, dict] = {}
         # Read by the spectral bracket where a sector grows: a value they do not know stops the run here.
         sector_growth_release_setting()
         cut_sectors_first_setting()
         regrown_trim_setting()
+        # (and of one sector of the identity, which keeps the states of the full grid)
+        self.identity_sector_states = identity_sector_states_setting()
+        sector_warm_growth_setting()
+        warm_growth_host_setting()
+        # (and the count of the states the SCF receives, PARSEC_WEIGHTED_STATE_COUNT)
+        weighted_state_count_setting()
+
+        # A unit of irreducible representations without a function on the grid stops the run before its sizes
+        # place the sectors (the driver refuses it earlier, with the first solve of the input).
+        refusal = irrep_units_refusal(decomposition, None)
+        if refusal is not None:
+            raise ValueError(refusal)
 
         cp, _ = require_cupy()
         self._primary_device_id = int(cp.cuda.Device().id)
@@ -849,17 +1456,62 @@ class CuPySymmetrySCFEigensolver:
             # The ranks and GPUs of the sectors are chosen by their costs (experimental/mpi_scf.py,
             # PARSEC_SECTOR_PLACEMENT); the driver planned the device of its Hartree objects from the same costs.
             if getattr(mpi_context, "accepts_sector_costs", False):
-                # The GPUs of a rank pool several sectors only where their bases are divided over them.
+                # The GPUs of a rank pool several sectors only where their bases are divided over them (units of
+                # irreducible representations: where this rank's own units do not fit whole on single devices).
+                costs = sector_placement_costs(decomposition, filter_plan)
                 self.sector_device_groups = mpi_context.configure(
                     decomposition.representation_count, device_ids,
-                    costs=sector_placement_costs(decomposition, filter_plan),
-                    divisible=sector_bases_divisible(decomposition, filter_plan))
+                    costs=costs,
+                    divisible=sector_bases_divisible(
+                        decomposition, filter_plan, device_ids,
+                        owned=planned_owned_units(decomposition, mpi_context, device_ids, costs)))
             else:
                 self.sector_device_groups = mpi_context.configure(decomposition.representation_count, device_ids)
             self._owned_representations = mpi_context.owned_sectors
+        elif process_device_group and decomposition.representation_count == 1 and len(device_ids) > 1:
+            # One sector of the identity whose basis the GPUs of this process share (the full grid of both channels
+            # of a spin-polarized run that left its sectors, PARSEC_SPIN_FALLBACK_SHARED; distributed_state decides
+            # whether the basis is divided where it is solved), as one rank of the runner shares a sector over the
+            # GPUs of its node.
+            self.sector_device_groups = {0: tuple(int(device) for device in device_ids)}
+        # Whether the first solve divides the bases of the groups of one process (process_sector_device_groups);
+        # None where it placed none (read as before, _first_solve_divides_bases).
+        self.process_divided_bases = None
+        if mpi_context is None and sector_device_groups:
+            # One process with several GPUs whose driver placed the sectors by size (PARSEC_CUPY_SECTOR_PLACEMENT).
+            count = int(decomposition.representation_count)
+            groups = {int(sector): tuple(int(device) for device in group)
+                      for sector, group in dict(sector_device_groups).items()}
+            if (sorted(groups) != list(range(count))
+                    or any(not group or len(set(group)) != len(group) or not set(group) <= set(device_ids)
+                           for group in groups.values())):
+                raise ValueError(
+                    f"the sector device groups {groups!r} do not place {count} sectors on the devices {device_ids}"
+                )
+            self.sector_device_groups = groups
+            self.process_divided_bases = None if divided_bases is None else bool(divided_bases)
+        # One process with the units of irreducible representations: by cost instead of in turn (PARSEC_ORBITAL_IRREPS).
+        # Where the driver placed the sectors of this process by size (PARSEC_CUPY_SECTOR_PLACEMENT=size,
+        # whose costs count the states of the units, sector_placement_costs) or shared one sector over its GPUs, that
+        # placement stands and this one is not made; under cyclic the units go by cost.
+        unit_devices = (
+            None if mpi_context is not None or self.sector_device_groups
+            else unit_device_ids(decomposition, filter_plan, device_ids)
+        )
+        if mpi_context is not None:
+            self.placement_record = None
+        elif unit_devices is not None:
+            by_unit = {sector: (int(device),) for sector, device in enumerate(unit_devices)}
+            record = process_placement_record(by_unit, device_ids, decomposition.representation_count)
+            self.placement_record = "units by cost (PARSEC_ORBITAL_IRREPS): " + record.partition(": ")[2]
+        else:
+            self.placement_record = process_placement_record(
+                self.sector_device_groups, device_ids, decomposition.representation_count
+            )
         self._sector_device_ids = tuple(
             self.sector_device_groups[index][0]
-            if index in self.sector_device_groups else device_ids[index % len(device_ids)]
+            if index in self.sector_device_groups
+            else (unit_devices[index] if unit_devices is not None else device_ids[index % len(device_ids)])
             for index in range(decomposition.representation_count)
         )
         # Several sectors of a shared group of ranks are solved one after another (their collectives share one
@@ -888,6 +1540,13 @@ class CuPySymmetrySCFEigensolver:
             else "cuda-streams"
         )
         self._serial_per_device = scheduler == "sequential" and len(device_ids) > 1
+        if getattr(mpi_context, "nested", False):
+            # The shared bases of a rank spread over all its devices (Eigensolvers/mpi_nested_basis.py): every
+            # sector of the rank is solved on the calling thread, one after another, since that thread alone calls
+            # MPI for the device threads of each step (as one device per rank does: one worker, no batches).
+            self.scheduler_workers = 1
+            self.scheduler_mode = "sequential"
+            self._serial_per_device = False
         self._streams = []
         for representation, device_id in enumerate(self._sector_device_ids):
             if representation not in self._owned_representations:
@@ -966,36 +1625,77 @@ class CuPySymmetrySCFEigensolver:
             # recurrence completes its scalar download before any large
             # filter or host Ritz solve is submitted by the worker threads.
             self._bound_streams = self._streams
-        # Host orbit index list of every sector this process solves; an MPI
-        # rank keeps none for the sectors of other ranks.  No device copy of
-        # these lists or of the full-grid expansion maps is made here: the
-        # SCF loop reads none, and the orbital export uploads its own.
-        self._sector_orbits = tuple(
-            decomposition.sector_orbit_indices(representation)
-            if representation in self._owned_representations
-            else None
+        # The units of irreducible representations of this process solved on the orbits of a larger subgroup K
+        # (PARSEC_ORBITAL_IRREP_ROWS=partner, Symmetry/representations.partner_rows): one partner row of each of
+        # their representations, [K:H] times fewer rows, with a stencil and projectors of their own and no projector
+        # after the filters.  Their orbit list names, for every row, the orbit of H of the first coefficient of its
+        # orbit of K: that orbit takes the density of the whole orbit of K (the average over the full group, which
+        # every density of these sectors takes, spreads it) and gives the row its local potential; the export
+        # expands them (CuPySymmetryOrbitals.sector_expansions).
+        partner_cosets = getattr(decomposition, "partner_cosets", None)
+        self._partner_units = tuple(
+            representation for representation in self._owned_representations
+            if partner_cosets is not None and partner_cosets(representation) is not None
+        )
+        # The rows on which every sector is solved (its own, or the partner rows of such a unit).
+        self._solved_rows = tuple(
+            int(decomposition.solved_size(representation))
+            if representation in self._partner_units
+            else int(decomposition.sector_size(representation))
             for representation in range(decomposition.representation_count)
         )
-        # ``1/sqrt(|O_w|)`` on the orbits of the same sectors.  Every density
-        # command reads these constant arrays, so they are formed once here
-        # and, like the orbit lists, shared read-only by all SCF steps.
-        sector_scales: list[np.ndarray | None] = []
-        for orbits in self._sector_orbits:
-            if orbits is None:
-                sector_scales.append(None)
-                continue
-            scales = np.ascontiguousarray(
-                1.0 / np.sqrt(decomposition.reduction.multiplicities[orbits]),
-                dtype=np.float64,
-            )
-            scales.setflags(write=False)
-            sector_scales.append(scales)
-        self._sector_scales = tuple(sector_scales)
+
+        # The partner rows, their sectors of K and their operators (Symmetry/operator_cache.build_partner_operators:
+        # the stencil from the grid as for every sector, the projectors of one atom per orbit of H) are prepared on a
+        # thread beside the operators of the sectors of H below, which they do not read; the same arrays as one after
+        # the other.
+        partner_job = partner_executor = compressed_projectors = None
+        if self._partner_units:
+            from ..Symmetry.axis_reflection import compress_projectors_for_sectors
+            from ..Symmetry.operator_cache import build_partner_operators
+            from ..Symmetry.representations import operator_build_workers
+
+            partner_units = self._partner_units
+            # one atom per orbit of the group of the sectors, for both
+            compressed_projectors = compress_projectors_for_sectors(nonlocal_operator, decomposition.reduction)
+
+            def prepare_partner(representation: int):
+                started = perf_counter()
+                decomposition.partner_rows(representation)
+                decomposition.partner_expansion(representation)
+                partner = decomposition.partner_decomposition(representation)
+                rows_seconds = perf_counter() - started
+                stencil, reduced, builder = build_partner_operators(
+                    partner, negative_laplacian, compressed_projectors
+                )
+                return stencil, reduced, builder, rows_seconds, perf_counter() - started - rows_seconds
+
+            def prepare_partners():
+                started = perf_counter()
+                # One worker per unit (at most four): the rank of the A1 and A2 units of a Td cluster waits for them
+                # (k14 on 16 GPUs: 1.8 s waited for both in turn); an explicit PARSEC_SYMMETRY_OPERATOR_WORKERS rules.
+                workers = (
+                    operator_build_workers(len(partner_units))
+                    if os.environ.get("PARSEC_SYMMETRY_OPERATOR_WORKERS") is not None
+                    else min(len(partner_units), 4)
+                )
+                if workers == 1:
+                    built = [prepare_partner(representation) for representation in partner_units]
+                else:
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="parsec-partner-rows") as executor:
+                        built = list(executor.map(prepare_partner, partner_units))
+                return built, perf_counter() - started
+
+            partner_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parsec-partner-units")
+            partner_job = partner_executor.submit(prepare_partners)
 
         symmetric_rows = np.flatnonzero(
             np.all(decomposition.characters == 1, axis=1)
         )
-        if symmetric_rows.size != 1:
+        # Units of irreducible representations (PARSEC_ORBITAL_IRREPS) may share the totally symmetric character;
+        # the first of them gives the Poisson stencil (the same stencil for all of them).
+        units = getattr(decomposition, "projected_sectors", ())
+        if symmetric_rows.size != 1 and not (units and symmetric_rows.size >= 1):
             raise RuntimeError(
                 "reflection character table has no unique totally symmetric sector"
             )
@@ -1006,26 +1706,48 @@ class CuPySymmetrySCFEigensolver:
         prepares_poisson = (
             mpi_context is None or mpi_context.rank == mpi_context.root
         )
-        if prepares_poisson or self._owned_representations:
+        assembled = (
+            None
+            if mpi_context is None
+            else (*self._owned_representations,
+                  self.totally_symmetric_representation)
+            if prepares_poisson
+            else self._owned_representations
+        )
+        if self._partner_units:
+            # The units on partner rows take the operators of their sector of K (below); the sector of H of the
+            # totally symmetric one is still assembled where it gives the Poisson stencil.
+            base = range(decomposition.representation_count) if assembled is None else assembled
+            assembled = tuple(sorted(
+                {int(index) for index in base if int(index) not in self._partner_units}
+                | ({self.totally_symmetric_representation} if prepares_poisson else set())
+            ))
+        if (prepares_poisson or self._owned_representations) and assembled != ():
             from ..Symmetry.axis_reflection import compress_projectors_for_sectors
 
-            static_operators = load_or_build_reduced_operators(
-                decomposition,
-                negative_laplacian,
-                # one atom per orbit of the group of the sectors (the same sector operators)
-                compress_projectors_for_sectors(nonlocal_operator, decomposition.reduction),
-                cache_directory=operator_cache_directory,
-                kinetic_key_seed=kinetic_cache_key,
-                decomposition_key_seed=decomposition_cache_key,
-                representations=(
-                    None
-                    if mpi_context is None
-                    else (*self._owned_representations,
-                          self.totally_symmetric_representation)
-                    if prepares_poisson
-                    else self._owned_representations
-                ),
+            # A totally symmetric unit on partner rows: its sector of H gives the Poisson stencil alone, its
+            # projectors are those of its sector of K.
+            stencil_only = tuple(
+                index for index in (self.totally_symmetric_representation,) if index in self._partner_units
             )
+            try:
+                static_operators = load_or_build_reduced_operators(
+                    decomposition,
+                    negative_laplacian,
+                    # one atom per orbit of the group of the sectors (the same sector operators)
+                    compress_projectors_for_sectors(nonlocal_operator, decomposition.reduction)
+                    if compressed_projectors is None
+                    else compressed_projectors,
+                    cache_directory=operator_cache_directory,
+                    kinetic_key_seed=kinetic_cache_key,
+                    decomposition_key_seed=decomposition_cache_key,
+                    representations=assembled,
+                    **({"stencil_only": stencil_only} if stencil_only else {}),
+                )
+            except BaseException:
+                if partner_executor is not None:
+                    partner_executor.shutdown(wait=True)
+                raise
         else:
             # A rank of a hybrid's MPI run that owns no sector assembles no
             # sector operator: it solves pair densities of the exchange only.
@@ -1055,13 +1777,91 @@ class CuPySymmetrySCFEigensolver:
             else None
         )
         self._totally_symmetric_negative_laplacian = None
+        # The operators every owned sector is solved with: those of the bundle, or for a unit on partner rows those
+        # of its sector of K (Symmetry/operator_cache.build_partner_operators: the stencil from the grid as for every
+        # sector, the projectors of one atom per orbit of H).
+        sector_stencils = list(static_operators.stencil_metadata)
+        sector_nonlocals = list(static_operators.nonlocal_operators)
+        self.partner_rows_record = None
+        if partner_job is not None:
+            waited = perf_counter()
+            try:
+                built, partner_seconds = partner_job.result()
+            finally:
+                partner_executor.shutdown(wait=True)
+            waited = perf_counter() - waited
+            builders = set()
+            for representation, (stencil, reduced, builder, _, _) in zip(self._partner_units, built, strict=True):
+                sector_stencils[representation] = stencil
+                sector_nonlocals[representation] = reduced
+                builders.add(builder)
+            self.partner_rows_record = (
+                f"{len(self._partner_units)} unit(s) on the orbits of a larger subgroup "
+                f"(PARSEC_ORBITAL_IRREP_ROWS=partner): "
+                + ", ".join(
+                    f"{representation}: {decomposition.sector_size(representation)} -> "
+                    f"{self._solved_rows[representation]} rows"
+                    for representation in self._partner_units
+                )
+                + f"; rows {sum(item[3] for item in built):.2f} s and operators {sum(item[4] for item in built):.2f} s "
+                f"({', '.join(sorted(builders))}) in {partner_seconds:.2f} s beside the sectors of H, "
+                f"{waited:.2f} s waited for"
+            )
+
+        def solved_orbits(representation: int) -> np.ndarray:
+            orbits = decomposition.sector_orbit_indices(representation)
+            if representation not in self._partner_units:
+                return orbits
+            first = np.ascontiguousarray(orbits[decomposition.partner_rows(representation).first])
+            first.setflags(write=False)
+            return first
+
+        # Host orbit index list of every sector this process solves; an MPI
+        # rank keeps none for the sectors of other ranks.  No device copy of
+        # these lists or of the full-grid expansion maps is made here: the
+        # SCF loop reads none, and the orbital export uploads its own.
+        self._sector_orbits = tuple(
+            solved_orbits(representation)
+            if representation in self._owned_representations
+            else None
+            for representation in range(decomposition.representation_count)
+        )
+        self._sector_expansions = (
+            None
+            if not self._partner_units
+            else tuple(
+                decomposition.partner_expansion(representation) if representation in self._partner_units else None
+                for representation in range(decomposition.representation_count)
+            )
+        )
+        # ``1/sqrt(|O_w|)`` on the orbits of the same sectors.  Every density
+        # command reads these constant arrays, so they are formed once here
+        # and, like the orbit lists, shared read-only by all SCF steps.
+        sector_scales: list[np.ndarray | None] = []
+        for orbits in self._sector_orbits:
+            if orbits is None:
+                sector_scales.append(None)
+                continue
+            scales = np.ascontiguousarray(
+                1.0 / np.sqrt(decomposition.reduction.multiplicities[orbits]),
+                dtype=np.float64,
+            )
+            scales.setflags(write=False)
+            sector_scales.append(scales)
+        self._sector_scales = tuple(sector_scales)
         built_metadata = [
             item for item in static_operators.stencil_metadata if item is not None
         ]
         # Sectors assembled by this process; sizes its stencil-packing pool.
-        self.assembled_sector_count = len(built_metadata)
+        self.assembled_sector_count = len(built_metadata) + len(self._partner_units)
         # (A rank of a hybrid's MPI run may own no sector: it solves pair
-        # densities of the exchange only.)
+        # densities of the exchange only.)  The sectors of H may share their
+        # neighbor table on a device; a unit on partner rows has its own.
+        built_metadata = [
+            item
+            for representation, item in enumerate(static_operators.stencil_metadata)
+            if item is not None and representation not in self._partner_units
+        ]
         first_neighbors = built_metadata[0].neighbors if built_metadata else None
         neighbors_are_shared = bool(built_metadata) and all(
             np.array_equal(first_neighbors, item.neighbors)
@@ -1071,16 +1871,16 @@ class CuPySymmetrySCFEigensolver:
         # slot-major layout (see ``implicit_tile_for_sector``).
         sector_tiles = {
             representation: implicit_tile_for_sector(
-                decomposition.sector_size(representation),
+                self._solved_rows[representation],
                 self._filter_device_count(representation),
                 float32_filter_requested(
-                    decomposition.sector_size(representation)
+                    self._solved_rows[representation]
                 ),
                 sectors_on_device=self._device_sector_count(representation),
                 work=self._sector_filter_work(
                     representation,
                     filter_plan,
-                    static_operators.stencil_metadata[representation],
+                    sector_stencils[representation],
                 ),
             )
             for representation in self._owned_representations
@@ -1092,11 +1892,16 @@ class CuPySymmetrySCFEigensolver:
         shared_device_neighbors: dict[int, Any] = {}
         shared_device_potentials: dict[tuple[int, bytes], Any] = {}
         sector_local_potentials: list[Any] = []
-        # The round buffers of the shared bases of this rank (one device, sectors solved in turn).
+        # The round buffers of the shared bases of this rank (one device, sectors solved in turn); with nested
+        # sharing one dict per device, and one hub per communicator (Eigensolvers/mpi_nested_basis.py).
         shared_round_buffers: dict = {}
+        nested_hubs: dict = {}
+        # The sectors whose shared basis this rank spreads over its devices (the MPI runner names them in
+        # parsec.out).
+        self.nested_representations: tuple[int, ...] = ()
         for representation, (stencil_metadata, reduced_nonlocal) in enumerate(zip(
-            static_operators.stencil_metadata,
-            static_operators.nonlocal_operators,
+            sector_stencils,
+            sector_nonlocals,
             strict=True,
         )):
             if representation not in self._owned_representations:
@@ -1109,7 +1914,7 @@ class CuPySymmetrySCFEigensolver:
             sector_orbits = self._sector_orbits[representation]
             potential_key = (device_id, sector_orbits.tobytes())
             zero_local = np.zeros(
-                decomposition.sector_size(representation), dtype=np.float64
+                self._solved_rows[representation], dtype=np.float64
             )
             with cp.cuda.Device(device_id):
                 sector_timing = CuPyTimingStats()
@@ -1122,7 +1927,7 @@ class CuPySymmetrySCFEigensolver:
                     finite_difference_metadata=stencil_metadata,
                     shared_stencil_neighbors=(
                         shared_device_neighbors.get(device_id)
-                        if neighbors_are_shared
+                        if neighbors_are_shared and representation not in self._partner_units
                         else None
                     ),
                     shared_effective_potential=shared_device_potentials.get(
@@ -1130,9 +1935,35 @@ class CuPySymmetrySCFEigensolver:
                     ),
                     implicit_tile=sector_tiles[representation],
                 )
-                if mpi_context is not None:
+                if representation in self.sector_device_groups:
+                    # (every sector of an MPI rank; in one process the sectors placed by size,
+                    # PARSEC_CUPY_SECTOR_PLACEMENT, whose group devices share a basis where
+                    # distributed_state.shared_basis_devices allows it, or the shared sector of the identity of a spin
+                    # fallback, PARSEC_SPIN_FALLBACK_SHARED)
                     operator.distributed_filter_devices = self.sector_device_groups[representation]
-                    if getattr(mpi_context, "shared", False):
+                if mpi_context is not None:
+                    nested_group = self.sector_device_groups.get(representation, ())
+                    if getattr(mpi_context, "nested", False) and len(nested_group) > 1:
+                        # The ranks of this sector's group share its basis, each over all its devices
+                        # (one rank per node, PARSEC_MPI_NESTED_SHARING).  Every device filters its columns with
+                        # graphs where they can record the operator and without them otherwise
+                        # (filter_graph.device_filter: an operator without the stencil-major kernels,
+                        # PARSEC_CUPY_STENCIL_MAJOR=0 or a failed build, gets replicas in its CSR layout,
+                        # distributed_filter.replica_csr), so every rank of the group attaches this group alike.
+                        # From 2026-11-20 to 2026-11-21 such an operator stopped the run here with an error.
+                        from .mpi_nested_basis import attach_nested_group
+
+                        sector_comm = getattr(mpi_context, "sector_comm", mpi_context.comm)
+                        attach_nested_group(
+                            operator,
+                            sector_comm,
+                            self.sector_device_groups[representation],
+                            ritz_route=getattr(mpi_context, "shared_ritz_route", "rows"),
+                            round_buffers=shared_round_buffers,
+                            hubs=nested_hubs,
+                        )
+                        self.nested_representations = (*self.nested_representations, representation)
+                    elif getattr(mpi_context, "shared", False):
                         # The ranks of this sector's group share its basis, one device each (all ranks for
                         # the one sector of a run without symmetry).
                         from .mpi_shared_basis import attach_shared_group
@@ -1146,7 +1977,24 @@ class CuPySymmetrySCFEigensolver:
                             # device: one set of round buffers for all of them, as _state_fit_bytes counts.
                             round_buffers=shared_round_buffers,
                         )
-                if neighbors_are_shared and device_id not in shared_device_neighbors:
+                if representation in self._partner_units:
+                    # its Ritz route is that of its sector of H (rayleigh_ritz.ritz_route_rows)
+                    operator.ritz_route_rows = int(decomposition.sector_size(representation))
+                if (
+                    representation not in self._partner_units
+                    and getattr(decomposition, "sector_projected", lambda index: False)(representation)
+                ):
+                    # A unit of irreducible representations of the full group: its filtered blocks are projected
+                    # onto them (irrep_projection; PARSEC_ORBITAL_IRREPS).
+                    from .irrep_projection import IrrepProjection
+
+                    operator.irrep_projection = IrrepProjection(
+                        *decomposition.projection_tables(representation), representation=representation)
+                if (
+                    neighbors_are_shared
+                    and representation not in self._partner_units
+                    and device_id not in shared_device_neighbors
+                ):
                     selected_stencil = operator.compact_finite_difference
                     shared_device_neighbors[device_id] = getattr(
                         selected_stencil, "neighbors", None
@@ -1157,6 +2005,9 @@ class CuPySymmetrySCFEigensolver:
                     )
                 sector_local_potentials.append(operator.effective_potential)
                 self._sector_timing_stats.append(sector_timing)
+                # The sectors of this process are filtered on threads of several GPUs at once: there
+                # PARSEC_CUPY_FILTER_GRAPHS=auto records the filter graphs (Eigensolvers/filter_graph.py)
+                operator.concurrent_sector_filter = self.scheduler_mode == "multi-gpu"
                 self._operators.append(operator)
                 self._solvers.append(self._new_sector_solver(representation))
         self._sector_local_potentials = tuple(sector_local_potentials)
@@ -1372,8 +2223,9 @@ class CuPySymmetrySCFEigensolver:
         """Return how many devices filter the basis of one sector solved here.
 
         An MPI rank counts the group it was given for the sector, which may
-        share the basis (:mod:`distributed_state`) or its filter.  Without a
-        sector context the filter is spread over every device of the process
+        share the basis (:mod:`distributed_state`) or its filter, and so does
+        one process that placed its sectors by size
+        (:func:`process_sector_device_groups`).  Otherwise the filter is spread over every device of the process
         under ``PARSEC_CUPY_DISTRIBUTED_FILTER=1``
         (:func:`distributed_filter.distributed_filter`) and stays on the
         device of the sector otherwise.
@@ -1537,6 +2389,34 @@ class CuPySymmetrySCFEigensolver:
             f"{record} (sectors {' '.join(map(str, indices))})"
             for record, indices in sectors.items()
         ) or "none"
+
+    @property
+    def coefficient_codes(self) -> str:
+        """How the stencils of the sectors solved here code their coefficients (``PARSEC_SECTOR_PALETTE_CODES``).
+
+        ``one byte`` (a palette of at most 256 values) or ``two bytes`` (more, or every stencil under ``on``), with
+        the sectors of each where they differ, and the largest palette; ``none`` for an operator without the
+        stencil-major kernels.
+        """
+
+        sectors: dict[str, list[int]] = {}
+        largest = 0
+        for sector, operator in enumerate(self._operators):
+            if operator is None:
+                continue
+            stencil = operator.compact_finite_difference
+            width = getattr(stencil, "code_bytes", None)
+            record = "none" if width is None else "two bytes" if width == 2 else "one byte"
+            sectors.setdefault(record, []).append(sector)
+            largest = max(largest, int(getattr(stencil, "palette_size", 0) or 0))
+        if not sectors:
+            return "none"
+        text = (
+            next(iter(sectors))
+            if len(sectors) == 1
+            else "; ".join(f"{record} (sectors {' '.join(map(str, indices))})" for record, indices in sectors.items())
+        )
+        return f"{text}; largest palette {largest} values"
 
     @property
     def later_filter_precision(self) -> str:
@@ -1743,9 +2623,8 @@ class CuPySymmetrySCFEigensolver:
             return  # (a rank of a hybrid's MPI run without sectors)
         from ..Symmetry.axis_reflection import compress_projectors_for_sectors
 
-        reduced = self.decomposition.reduce_nonlocal_operators(
-            compress_projectors_for_sectors(nonlocal_operator, self.decomposition.reduction),
-            self._owned_representations,
+        reduced = _reduce_sector_projectors(
+            self, compress_projectors_for_sectors(nonlocal_operator, self.decomposition.reduction)
         )
         for representation in self._owned_representations:
             replace_operator_projectors(
@@ -1921,13 +2800,13 @@ class CuPySymmetrySCFEigensolver:
             # A rank of a hybrid's MPI run without sectors adds no terms.
             return len(gradients.labels), {}, {"gradients": built - started, "reduction": 0.0}
         reduced = [
-            self.decomposition.reduce_nonlocal_operators(
+            _reduce_sector_projectors(
+                self,
                 SimpleNamespace(
                     projectors=component,
                     signs=gradients.signs,
                     labels=gradients.labels,
-                ),
-                self._owned_representations,
+                )
             )
             for component in gradients.components
         ]
@@ -2038,7 +2917,7 @@ class CuPySymmetrySCFEigensolver:
         for representation, count in enumerate(counts):
             if self._solvers[representation] is None:
                 continue
-            rows = self.decomposition.sector_size(representation)
+            rows = _solved_rows_of(self, representation)
             owner = self._sector_device_ids[representation]
             group = getattr(self._operators[representation], "_mpi_shared_group", None)
             divided = _first_solve_divides_bases(self, representation)
@@ -2048,6 +2927,26 @@ class CuPySymmetrySCFEigensolver:
                 # (experimental/mpi_scf.py, whole_basis_sectors), counted whole here as on one device.
                 states[owner] += rows * int(count) * np.dtype(np.float64).itemsize * self.spin_channel_count
                 buffers[owner] = max(buffers[owner], streaming_workspace_bytes(rows, count))
+                continue
+            nested_devices = tuple(getattr(group, "local_devices", ())) if group is not None else ()
+            if group is not None and len(nested_devices) > 1:
+                from .mpi_shared_basis import exchange_bytes, shared_ritz_route
+
+                # A share spread over the devices of this rank (Eigensolvers/mpi_nested_basis.py): every device
+                # is a virtual rank of the group and counts what one rank of one device counts below (the block
+                # route: its columns with the room of its row block, the round buffers, the m x m matrices of
+                # the small solve and its helpers), its columns once per spin channel.
+                share = -(-int(count) // group.size)
+                route = shared_ritz_route(group.ritz_route)
+                for device_id in nested_devices:
+                    states[device_id] += rows * share * np.dtype(np.float64).itemsize * self.spin_channel_count
+                    buffers[device_id] = max(
+                        buffers[device_id],
+                        4 * exchange_bytes() + 11 * int(count) ** 2 * np.dtype(np.float64).itemsize
+                        if route == "block"
+                        else 3 * rows * share * np.dtype(np.float64).itemsize + 3 * exchange_bytes()
+                        + 2 * int(count) ** 2 * np.dtype(np.float64).itemsize,
+                    )
                 continue
             if group is not None:
                 from .mpi_shared_basis import exchange_bytes, shared_ritz_route
@@ -2262,7 +3161,7 @@ class CuPySymmetrySCFEigensolver:
                 continue
             device_id = self._sector_device_ids[representation]
             persistent_bytes[device_id] += (
-                self.decomposition.sector_size(representation)
+                _solved_rows_of(self, representation)
                 * int(count)
                 * np.dtype(np.float64).itemsize
                 * self.spin_channel_count
@@ -2311,7 +3210,7 @@ class CuPySymmetrySCFEigensolver:
         self._spill_seconds = {}
         if self._host_spill_sector_states and staging == "persistent":
             sizes = {
-                representation: self.decomposition.sector_size(representation)
+                representation: _solved_rows_of(self, representation)
                 * int(count)
                 * np.dtype(np.float64).itemsize
                 for representation, count in enumerate(counts)
@@ -2404,9 +3303,9 @@ class CuPySymmetrySCFEigensolver:
         # union contains at least the globally requested number of states.
         # With weighted sectors (a subgroup's one-dimensional sectors) every sector holds about
         # requested / sum(weights) of the states: the sum is the count of sectors of before.
-        return first_sector_count(
-            self.decomposition.sector_size(representation), self._sector_weight_array, requested_states,
-            safety_buffer, margin)
+        return decomposition_first_count(
+            self.decomposition, representation, _solved_rows_of(self, representation),
+            self._sector_weight_array, requested_states, safety_buffer, margin)
 
     def _fit_sector_margins(self, requested_states: int, safety_buffer: int) -> None:
         """Cut the margin of the first counts of weighted sectors where the devices cannot hold it.
@@ -2496,9 +3395,14 @@ class CuPySymmetrySCFEigensolver:
         from ..SCF.symmetry_fields import SymmetryScalarField
 
         if isinstance(full_potential, SymmetryScalarField):
-            if full_potential.reduction is not self.decomposition.reduction:
+            if full_potential.reduction is self.decomposition.reduction:
+                wedge = full_potential.values
+            elif getattr(full_potential.reduction, "subgroup", None) is self.decomposition.reduction:
+                # A field on the orbits of the full group (Symmetry/field_orbits.py): every orbit of the
+                # sectors takes the value of its orbit of that group.
+                wedge = full_potential.reduction.to_subgroup(full_potential.values)
+            else:
                 raise ValueError("local potential uses a different symmetry map")
-            wedge = full_potential.values
         else:
             wedge = self.decomposition.invariant_wedge_values(full_potential)
         started = perf_counter()
@@ -2744,9 +3648,14 @@ class CuPySymmetrySCFEigensolver:
         settings: EigvalSettings,
         *,
         reset: bool,
+        grow: bool = False,
         spectral_bound: Any | None = None,
     ) -> CuPyEigvalResult:
-        """Run one independent solver on its assigned CUDA stream."""
+        """Run one independent solver on its assigned CUDA stream.
+
+        With ``grow`` the reset moves the saved vectors to the host for the
+        first solve to start from (:meth:`CuPyEigvalSolver.stage_growth_start`).
+        """
 
         cp, _ = require_cupy()
         spilled = getattr(self, "_host_spill_sector_states", False)
@@ -2772,7 +3681,14 @@ class CuPySymmetrySCFEigensolver:
                 if reset:
                     held = (getattr(solver, "_state", None) is not None
                             or getattr(solver, "device_state", None) is not None)
-                    solver.reset()
+                    if held and hasattr(solver, "allow_atomic_regrow"):
+                        # A growth (_ensure_spectral_bracket) of a first solve that took the pseudo-atomic start
+                        # takes it again (PARSEC_ATOMIC_START), before its state is staged or dropped
+                        solver.allow_atomic_regrow(count)
+                    if grow:
+                        solver.stage_growth_start(count, settings)
+                    else:
+                        solver.reset()
                     if held and not spilled:
                         # A sector that starts again with more states (a growth from a new start,
                         # _ensure_spectral_bracket): the cached blocks of its former basis go back to the
@@ -2825,7 +3741,7 @@ class CuPySymmetrySCFEigensolver:
         if counts is None:
             return 0
         return np.dtype(np.float64).itemsize * sum(
-            self.decomposition.sector_size(representation)
+            _solved_rows_of(self, representation)
             * int(counts[representation])
             for representation in self._owned_representations
         )
@@ -2954,12 +3870,13 @@ class CuPySymmetrySCFEigensolver:
         settings: EigvalSettings,
         *,
         reset: bool,
+        grow: bool = False,
     ) -> dict[int, CuPyEigvalResult]:
         context = getattr(self, "mpi_context", None)
         if context is None:
-            return self._run_local_sector_jobs(representations, counts, settings, reset=reset)
+            return self._run_local_sector_jobs(representations, counts, settings, reset=reset, grow=grow)
         return context.execute(self, "solve", dict(
-            representations=representations, counts=counts, settings=settings, reset=reset))
+            representations=representations, counts=counts, settings=settings, reset=reset, grow=grow))
 
     def _run_local_sector_jobs(
         self,
@@ -2968,11 +3885,17 @@ class CuPySymmetrySCFEigensolver:
         settings: EigvalSettings,
         *,
         reset: bool,
+        grow: bool = False,
     ) -> dict[int, CuPyEigvalResult]:
-        """Submit independent sectors and merge timing after synchronization."""
+        """Submit independent sectors and merge timing after synchronization.
+
+        With ``grow`` (and ``reset``) every sector starts its first solve
+        from its saved vectors (:mod:`sector_growth`).
+        """
 
         before = [item.as_dict() for item in self._sector_timing_stats]
         started = perf_counter()
+        from_saved = {"grow": True} if grow else {}
         spectral_bounds: dict[int, Any] = {}
         if getattr(self, "_precompute_bounds", False):
             bound_started = perf_counter()
@@ -3005,6 +3928,7 @@ class CuPySymmetrySCFEigensolver:
                     counts[representation],
                     settings,
                     reset=reset,
+                    **from_saved,
                     spectral_bound=spectral_bounds.get(representation),
                 )
                 for representation in representations
@@ -3019,6 +3943,7 @@ class CuPySymmetrySCFEigensolver:
                     representation: self._run_one_sector(
                         representation, counts[representation], settings,
                         reset=reset,
+                        **from_saved,
                         spectral_bound=spectral_bounds.get(representation),
                     )
                     for representation in representations
@@ -3046,6 +3971,7 @@ class CuPySymmetrySCFEigensolver:
                     counts[representation],
                     settings,
                     reset=reset,
+                    **from_saved,
                     spectral_bound=spectral_bounds.get(representation),
                 )
                 for representation in representations
@@ -3102,7 +4028,7 @@ class CuPySymmetrySCFEigensolver:
             # By index: a loop variable would hold the result of the last sector, and with it its basis,
             # through the growth below.
             for representation in range(len(results)):
-                sector_size = self.decomposition.sector_size(representation)
+                sector_size = sector_limit(self.decomposition, representation, counts[representation])
                 if counts[representation] >= sector_size:
                     continue
                 last = float(results[representation].eigenvalues[-1])
@@ -3123,13 +4049,21 @@ class CuPySymmetrySCFEigensolver:
             if fresh and cut_sectors_first_setting() == "auto":
                 grow = list(fresh)
             kept = tuple(representation for representation in grow if representation not in cut)
-            # Every growth is a first solve, which reads nothing of the basis it replaces: the others
-            # give theirs back first as well (PARSEC_CUPY_SECTOR_GROWTH_RELEASE), or their devices hold
-            # it beside half as many columns more.  ARPACK continues the seed of the saved state.
+            # Every growth is a first solve.  From random vectors it reads nothing of the basis it replaces:
+            # the others give theirs back first as well (PARSEC_CUPY_SECTOR_GROWTH_RELEASE), or their devices
+            # hold it beside half as many columns more.  ARPACK continues the seed of the saved state.
             release = (
                 sector_growth_release_setting() == "auto"
                 and settings.initial_method not in DEVICE_ITERATIVE_SOLVERS
             )
+            # PARSEC_CUPY_SECTOR_WARM_GROWTH: a CHEBFF first solve starts from the vectors of the sector and new
+            # random columns; they wait on the host, so that the devices hold what they hold for a random start.
+            # CHEBDAV and ARPACK grow as before.
+            warm = (
+                sector_warm_growth_setting() == "auto"
+                and settings.initial_method == "chebff"
+            )
+            from_saved = {"grow": True} if warm else {}
             deficits = (
                 bracket_deficits(
                     [result.eigenvalues for result in results], self._sector_weight_array,
@@ -3146,24 +4080,31 @@ class CuPySymmetrySCFEigensolver:
                 else:
                     wanted = max(old_count + increment, (3 * old_count + 1) // 2)
                 counts[representation] = min(
-                    self.decomposition.sector_size(representation), wanted)
+                    sector_limit(self.decomposition, representation, wanted), wanted)
                 restarted = True
                 reasons.append(
                     f"representation {representation + 1}: spectral bracket "
                     f"grew {old_count}->{counts[representation]}"
                     + (" from a new start" if representation in deficits else "")
                 )
+                # PARSEC_ATOMIC_START: a growth of a first solve from the start takes the start again, or keeps the
+                # vectors of that solve, whether or not the growth resets the sector (on another MPI rank:
+                # _run_one_sector)
+                solvers = getattr(self, "_solvers", None) or ()
+                solver = solvers[representation] if representation < len(solvers) else None
+                if solver is not None and hasattr(solver, "allow_atomic_regrow"):
+                    solver.allow_atomic_regrow(counts[representation])
             grown = {}
             if fresh:
                 for representation in fresh:
                     results[representation] = None
-                grown.update(self._run_sector_jobs(fresh, counts, sector_settings, reset=True))
+                grown.update(self._run_sector_jobs(fresh, counts, sector_settings, reset=True, **from_saved))
                 self._regrown_from_new_start.update(fresh)
             if kept:
-                if release:
+                if release or warm:
                     for representation in kept:
                         results[representation] = None
-                grown.update(self._run_sector_jobs(kept, counts, sector_settings, reset=release))
+                grown.update(self._run_sector_jobs(kept, counts, sector_settings, reset=release or warm, **from_saved))
             for representation in grow:
                 results[representation] = grown[representation]
                 self._record_filter_precision(
@@ -3175,6 +4116,22 @@ class CuPySymmetrySCFEigensolver:
             "global requested eigenspectrum"
         )
 
+    def _keeps_full_grid_states(self) -> bool:
+        """Whether this is one sector of the identity that keeps the states of the full grid in every step.
+
+        ``PARSEC_IDENTITY_SECTOR_STATES=auto`` (:func:`identity_sector_states_setting`) and a decomposition of one
+        representation of the group of the identity alone (``AxisReflectionReduction.identity``: the sector of
+        ``PARSEC_CUPY_SINGLE_SECTOR`` and of the shared spin fallback).
+        """
+
+        if getattr(self, "identity_sector_states", "auto") != "auto":
+            return False
+        decomposition = self.decomposition
+        if int(getattr(decomposition, "representation_count", 0)) != 1:
+            return False
+        reduction = getattr(decomposition, "reduction", None)
+        return reduction is not None and int(getattr(reduction, "group_order", 0)) == 1
+
     def _trim_sector_states_like_parsec(
         self,
         results: list[CuPyEigvalResult],
@@ -3183,14 +4140,19 @@ class CuPySymmetrySCFEigensolver:
         safety_buffer: int,
         keep: frozenset = frozenset(),
     ) -> None:
-        """Apply ``eigen_sort``'s active-state count for the next SCF step.
+        """Apply the port's active-state count of the sectors for the next SCF step.
 
-        PARSEC first counts each representation among the lowest
-        ``N_states-1`` globally sorted values, then admits at most ``nadd``
-        additional values per representation from the remainder.  Its
-        eigenspace allocation is not shrunk, but ``nn`` limits later work.
-        Here a device view of the leading Ritz columns is the equivalent.
-        The sectors in ``keep`` are not trimmed in this step.
+        The rule is this port's own: each sector is counted among the lowest
+        ``N_states-1`` globally sorted values and then admits at most
+        ``safety_buffer`` (``Subspace_Buffer_Size``) further values from the
+        remainder; a device view of its leading Ritz columns keeps them.
+        PARSEC 1.5 does otherwise: its ``eigen_sort`` counts each
+        representation among the lowest ``N_states`` values and adds none
+        (``nrep_add = 0``, ``eigval.F90`` 1344-1356 and 906-931), its arrays
+        never shrink (``eig_adj_size``, 1436), and it does not read
+        ``Subspace_Buffer_Size``.  The sectors in ``keep`` are not trimmed in
+        this step; one sector of the identity is not trimmed under
+        ``PARSEC_IDENTITY_SECTOR_STATES=auto`` (:meth:`_keeps_full_grid_states`).
         """
 
         if safety_buffer < 1:
@@ -3316,6 +4278,7 @@ class CuPySymmetrySCFEigensolver:
             # sectors, and the root's density hook reads just the selection.
             sector_orbits=self._sector_orbits,
             sector_scales=self._sector_scales,
+            sector_expansions=getattr(self, "_sector_expansions", None),
             wedge_size=self.decomposition.wedge_size,
             point_group=(
                 self.decomposition.reduction
@@ -3351,6 +4314,14 @@ class CuPySymmetrySCFEigensolver:
         requested_states = int(requested_states)
         if requested_states < 1:
             raise ValueError("requested_states must be positive")
+        buffer = int(getattr(self, "fixed_state_buffer", 0) or 0)
+        if buffer > int(settings.safety_buffer):
+            # Fix_Number_Eigenvalues under PARSEC_FIXED_STATES_BUFFER=auto: the sectors work with the buffer of a run
+            # without the keyword, which the settings of the SCF (PARSEC's nn = nec) leave out
+            settings = replace(settings, safety_buffer=buffer)
+        refusal = irrep_units_refusal(self.decomposition, settings)
+        if refusal is not None:
+            raise ValueError(refusal)
         if self._sector_counts is None:
             self._sector_counts = [
                 self._initial_sector_count(
@@ -3364,6 +4335,15 @@ class CuPySymmetrySCFEigensolver:
             self.sector_margin_record = None
             if self._weighted and sector_margin_policy() == "auto":
                 self._fit_sector_margins(requested_states, settings.safety_buffer)
+        elif (
+            self._state is not None
+            and requested_states != self._state.requested_states
+            and self._keeps_full_grid_states()
+        ):
+            # A loop that changed its count of states (PARSEC_STATES_CLOSE_MULTIPLET): the full grid starts its solver
+            # again with the new count and the buffer, and one sector of the identity takes the same count, which
+            # starts its solver again too (PARSEC_IDENTITY_SECTOR_STATES).
+            self._sector_counts = [self._initial_sector_count(0, requested_states, settings.safety_buffer)]
         counts = self._sector_counts
         if self.mpi_context is None:
             self._configure_large_problem_allocator(counts)
@@ -3390,6 +4370,22 @@ class CuPySymmetrySCFEigensolver:
             # Keep the established single-device allocation/reuse pattern:
             # early release did not demonstrate a one-GPU speed benefit.
             state.release_sector_snapshots()
+        if (
+            not previous
+            and self.mpi_context is None
+            and getattr(self, "atomic_start_source", None) is not None
+            and (
+                getattr(settings, "initial_method", None) == "chebff"
+                or (getattr(settings, "initial_method", None) == "chebdav" and getattr(self, "atomic_chebff", False))
+            )
+        ):
+            # PARSEC_ATOMIC_START=auto: the starts of all the sectors formed first, their levels checked together
+            # for an open shell (Eigensolvers/atomic_start.py); only before CHEBFF first solves, which read them, and
+            # the CHEBDAV first solves that take CHEBFF from the start where it fills them
+            # (PARSEC_DEFAULT_FIRST_SOLVE=auto, CuPyEigvalSolver.solve)
+            from .atomic_start import gate_sector_starts
+
+            gate_sector_starts(self, counts)
         results, restarted, reasons = self._solve_sectors(
             settings, counts, previous
         )
@@ -3408,6 +4404,8 @@ class CuPySymmetrySCFEigensolver:
         values, representations, columns = self._global_order(results)
         # With weighted sectors the leading states that hold the requested ones counted with their weights.
         leading = self._leading_states(representations, requested_states)
+        # (and their weights: the level that the window ends in shares what is left of it, PARSEC_WEIGHTED_STATE_COUNT)
+        leading, selected_weights = self._weighted_selection(values, representations, leading, requested_states)
         selected_values = np.asarray(values[:leading], dtype=np.float64)
         selected_representations = representations[:leading]
         selected_columns = columns[:leading]
@@ -3432,6 +4430,9 @@ class CuPySymmetrySCFEigensolver:
         if getattr(self, "fixed_state_count", False):
             if not frozen:
                 self._fix_sector_states(results, counts, requested_states)
+        elif self._keeps_full_grid_states():
+            # One sector of the identity keeps the states of the full grid (PARSEC_IDENTITY_SECTOR_STATES).
+            pass
         else:
             self._trim_sector_states_like_parsec(
                 results,
@@ -3476,13 +4477,119 @@ class CuPySymmetrySCFEigensolver:
             representations=np.asarray(selected_representations, dtype=np.int32),
             representation_columns=np.asarray(selected_columns, dtype=np.int32),
             iterative_counts=iterative_counts,
-            state_weights=(
-                np.asarray(self._sector_weight_array[np.asarray(selected_representations, dtype=np.int64)],
-                           dtype=np.float64)
-                if self._weighted
-                else None
-            ),
+            state_weights=selected_weights,
+            state_partners=self._state_partners(selected_representations),
+            working_eigenvalues=np.asarray(values, dtype=np.float64),
         )
+
+    def _weighted_selection(self, values, representations, leading: int, requested_states: int):
+        """``(count, weights)`` of the states that weighted sectors return (``CuPySymmetryEigvalResult.state_weights``);
+        ``(leading, None)`` without weighted sectors.
+
+        The ``leading`` lowest states of the global order hold ``requested_states`` states counted with their weights,
+        the last of them possibly with more partners than are left.  Under ``PARSEC_WEIGHTED_STATE_COUNT=auto``, in a
+        run of Fermi occupations of one channel, the level that the window ends in (the last state and every solved
+        state within :func:`weighted_level_width` of it that can be its partner, :meth:`_level_partners`, or within
+        :data:`WEIGHTED_LEVEL_EXACT`, selected or not: partners of one level that several solved states hold; a
+        distinct level among them above the last state takes no state) shares the states that are left, each of its
+        states by its weight: the weights add up to
+        ``requested_states``, as the full grid counts its states, and stay those of the sectors below that level.  This
+        includes a window whose weights add up exactly but ends inside a level (the next solved state within the
+        width of the last).  The density of such a level is then that of its whole multiplet scaled, averaged over the
+        full group as every density of these sectors, whatever combinations of its partners the solved states are.
+        Under ``off``, with ``occup.in`` (whose entries go to whole partners) and in the spin channels, every partner
+        of the last state counts, as before.
+        """
+
+        if not self._weighted:
+            return leading, None
+        sector_weights = np.asarray(self._sector_weight_array, dtype=np.float64)
+        weights = sector_weights[np.asarray(representations[:leading], dtype=np.int64)].copy()
+        if (
+            not weights.size
+            or weighted_state_count_setting() != "auto"
+            or not getattr(self, "fermi_occupations", True)
+            or getattr(self, "_spin_channels", None) is not None
+        ):
+            return leading, weights
+        values = np.asarray(values, dtype=np.float64)
+        sectors = np.asarray(representations, dtype=np.int64)
+        last = float(values[leading - 1])
+        width = weighted_level_width(getattr(self, "level_tolerance", None), last)
+        exact = WEIGHTED_LEVEL_EXACT * max(1.0, abs(last))
+        partner = self._level_partners(int(sectors[leading - 1]))
+
+        def member(index: int) -> bool:
+            gap = abs(float(values[index]) - last)
+            return gap <= exact or (gap <= width and (partner is None or partner(int(sectors[index]))))
+
+        end = leading
+        while end < values.size and abs(float(values[end]) - last) <= width:
+            end += 1
+        above = [index for index in range(leading, end) if member(index)]
+        stop = above[-1] + 1 if above else leading
+        if stop == leading and float(np.sum(weights)) <= float(requested_states):
+            # the window ends between levels
+            return leading, weights
+        start = leading - 1
+        while start > 0 and abs(float(values[start - 1]) - last) <= width:
+            start -= 1
+        members = np.asarray([index for index in range(start, stop) if index == leading - 1 or member(index)])
+        level = sector_weights[sectors[:stop]].copy()
+        outside = np.ones(stop, dtype=bool)
+        outside[members] = False
+        # a level of another representation between the partners above the last state takes no state
+        level[leading:stop][outside[leading:stop]] = 0.0
+        left = float(requested_states) - float(np.sum(level[outside]))
+        group = float(np.sum(level[members]))
+        if not 0.0 < left < group:
+            return leading, weights
+        level[members] *= left / group
+        return stop, level
+
+    def _level_partners(self, sector: int):
+        """Whether the states of a sector may be partners of a level of a state of ``sector`` (``None``: not known).
+
+        States of sectors of one weight can be (two states of one sector, as the 6-fold levels of conventional bcc Na
+        2x2x2; two sectors that a symmetry of the cell beyond the group of the sectors exchanges, as the 12-fold
+        levels of bcc Na 4x4x4 in two sectors of weight 6, which ``sector_partner_masks`` does not flag); states of
+        sectors of different weights where both hold a representation whose partners several solved states share
+        (``decomposition.sector_partner_masks``, as ``occup.in`` compares partners) or where neither mask is set (a
+        level that such a symmetry spreads over sectors of weights 3 and 6: the 24-fold Fermi level of bcc Na 4x4x4,
+        whose window ends inside it with ``States_Num`` 66, 70 or 74 at 3000 K, converged in 9 steps; split by weight
+        none converged in 150, nor did the full grid or ``off``).  Other states are distinct levels however close:
+        a level of weight 1 that lies 1.75e-5 Ry above a t level of weight 3 in an Na15 cluster of Oh (whose sector
+        has a mask) does not share its states (7.3e-6 Ry from the full grid at 3000 K where it did).
+
+        A level is shared as a whole, and its density stays symmetric, only where every partner of it joins; a level
+        whose partners lie in sectors of different weights, one of them with a mask that the other does not share,
+        and that the eigensolver leaves more than 1e-8 Ry apart is shared in part.
+        """
+
+        decomposition = getattr(self, "decomposition", None)
+        masks = getattr(decomposition, "sector_partner_masks", None)
+        if masks is None:
+            return None
+        weights = np.asarray(self._sector_weight_array)
+
+        def partner(other: int) -> bool:
+            if int(weights[other]) == int(weights[sector]):
+                return True
+            if int(masks[sector]) == 0 and int(masks[other]) == 0:
+                return True
+            return bool(int(masks[sector]) & int(masks[other]))
+
+        return partner
+
+    def _state_partners(self, representations) -> tuple[int, ...] | None:
+        """The partner masks of the selected states of weighted sectors (``CuPySymmetryEigvalResult.state_partners``)."""
+
+        if not self._weighted:
+            return None
+        masks = getattr(self.decomposition, "sector_partner_masks", None)
+        if masks is None:
+            return None
+        return tuple(int(masks[int(representation)]) for representation in representations)
 
 
 class SectorSpinChannel:

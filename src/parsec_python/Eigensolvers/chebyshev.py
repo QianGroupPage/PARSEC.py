@@ -328,6 +328,7 @@ def subspace_filter(
     block_size: int = 7,
     reset_recurrence_per_block: bool = False,
     reference_eigenvalue: float | None = None,
+    blocks: tuple[FilterBlock, ...] | None = None,
 ) -> np.ndarray:
     """Apply PARSEC's later-SCF filter with its exact degree split.
 
@@ -338,17 +339,21 @@ def subspace_filter(
     Rayleigh--Ritz rotated by :func:`subspace.run_subspace_filter`.
     ``reference_eigenvalue`` moves the normalization point (PARSEC 1.5's
     ``Chebyshev_Scaled``: the lowest Ritz value); ``None`` keeps the lower
-    bound.
+    bound.  ``blocks`` replaces the split by other blocks of the columns
+    (``PARSEC_FILTER_DEGREE_PLAN``, :mod:`.filter_plan`).
     """
 
     matrix, was_vector = _as_column_matrix(vectors)
     _validate_operator(operator, matrix.shape[0])
-    blocks = subspace_filter_blocks(
-        matrix.shape[1],
-        block_size,
-        degree,
-        degree_delta,
-    )
+    if blocks is None:
+        blocks = subspace_filter_blocks(
+            matrix.shape[1],
+            block_size,
+            degree,
+            degree_delta,
+        )
+    elif not blocks or blocks[0].start != 0 or blocks[-1].stop != matrix.shape[1]:
+        raise ValueError("filter blocks must cover every column")
     filtered = np.empty_like(
         matrix,
         dtype=_filtered_dtype(operator, matrix),

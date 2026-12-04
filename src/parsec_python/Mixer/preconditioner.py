@@ -69,9 +69,10 @@ inverse transform removes.  At an even count the Nyquist index stands for
 ``+-n/2``; on an oblique cell the filter takes the mean of its values at the
 aliases, so that it stays even in ``m`` and the filtered field real.  The
 FFT runs with the array module of the residual: CuPy on the device for a
-device array, NumPy on the host otherwise.  Slabs, wires and clusters are
-refused: their grids are not periodic along every axis (a slab would need a
-2-D form, which is not validated here).
+device array, NumPy on the host otherwise.  Slabs, wires and clusters take
+the same filter on the box of their grid, and ``Mixing_Preconditioner: ldos``
+the step of the LDOS model of the response
+(:mod:`parsec_python.Mixer.ldos_preconditioner`).
 """
 
 from __future__ import annotations
@@ -191,12 +192,13 @@ class KerkerPreconditioner:
 
     @classmethod
     def for_grid(cls, grid, wavevector: float, dielectric_constant: float = float("inf")) -> "KerkerPreconditioner":
-        """The preconditioner of a 3-D periodic grid; slabs, wires and clusters are refused."""
+        """The preconditioner of a 3-D periodic grid; another grid is refused here (a slab, wire or cluster takes
+        :class:`parsec_python.Mixer.ldos_preconditioner.BoxKerkerPreconditioner`)."""
 
         if not bulk_periodic_grid(grid):
             raise NotImplementedError(
-                "Mixing_Preconditioner: kerker is implemented for 3-D periodic cells "
-                "(Boundary_Conditions: bulk) only; clusters, slabs and wires mix without it"
+                "KerkerPreconditioner is the filter of a 3-D periodic cell (Boundary_Conditions: bulk); a slab, "
+                "wire or cluster takes the filter on the box of its grid (Mixer/ldos_preconditioner.py)"
             )
         shape = tuple(int(value) for value in grid.points_per_axis)
         # The vectors the grid axes span: n_i steps of s_i are the lattice vector a_i.
@@ -319,7 +321,10 @@ class PreconditionedMixer:
 
 
 def preconditioned_mixer(mixer, system, *, adapter=None, channels: int = 1):
-    """``mixer`` itself, or wrapped in :class:`PreconditionedMixer` for ``Mixing_Preconditioner: kerker``.
+    """``mixer`` itself, or wrapped in :class:`PreconditionedMixer` for ``Mixing_Preconditioner: kerker`` or ``ldos``.
+
+    The Kerker filter of a 3-D periodic cell is :class:`KerkerPreconditioner`; that of a slab, wire or cluster
+    and the LDOS step are those of :mod:`parsec_python.Mixer.ldos_preconditioner`.
 
     ``system`` supplies the mixing settings (``system.input.mixing``) and the
     grid; ``adapter`` is the loop's scalar-field adapter (``None`` for full-grid
@@ -330,11 +335,27 @@ def preconditioned_mixer(mixer, system, *, adapter=None, channels: int = 1):
     """
 
     settings = system.input.mixing
-    if getattr(settings, "preconditioner", "none") == "none":
-        return mixer
-    preconditioner = KerkerPreconditioner.for_grid(
-        system.grid, settings.kerker_wavevector, settings.kerker_dielectric_constant
-    )
+    name = getattr(settings, "preconditioner", "none")
+    if name == "none":
+        # Mixing_Preconditioner: auto of a 3-D cell under PARSEC_BULK_METAL_PRECONDITIONER=auto (Mixer/metal_class.py);
+        # without the rule the mixer object itself
+        from .metal_class import bulk_metal_mixer
+
+        return bulk_metal_mixer(mixer, system, adapter=adapter, channels=channels)
+    if name == "kerker" and bulk_periodic_grid(system.grid):
+        preconditioner = KerkerPreconditioner.for_grid(
+            system.grid, settings.kerker_wavevector, settings.kerker_dielectric_constant
+        )
+    else:
+        # Mixing_Preconditioner: ldos, and kerker on a slab, wire or cluster (Mixer/ldos_preconditioner.py)
+        if name == "ldos" and getattr(getattr(system, "orbital_density_builder", None), "builds_once_per_solve", False):
+            raise NotImplementedError(
+                "Mixing_Preconditioner: ldos is not implemented on the MPI full-SCF route of clusters and Gamma-point "
+                "cells (its density builder gives one density per solve); run it in one process, or with k-points"
+            )
+        from .ldos_preconditioner import box_preconditioner
+
+        preconditioner = box_preconditioner(system, name)
     return PreconditionedMixer(mixer, preconditioner, adapter=adapter, channels=channels)
 
 

@@ -645,8 +645,12 @@ def periodic_local_ionic_potential(
     """
 
     if getattr(grid.settings, "local_potential", "real_space") == "g_space":
-        return gspace_local_ionic_potential(
-            grid, atoms, potentials, specifications, lattice_vectors
+        from .upf_tail import add_upf_tail
+
+        # the tail of a UPF table beyond its split (parsec_python.V_ion.upf_tail), as the real-space split adds it
+        return add_upf_tail(
+            gspace_local_ionic_potential(grid, atoms, potentials, specifications, lattice_vectors),
+            grid, atoms, potentials, specifications, np.asarray(lattice_vectors, dtype=np.float64),
         )
     from .ewald import ewald_local_ionic_potential
 

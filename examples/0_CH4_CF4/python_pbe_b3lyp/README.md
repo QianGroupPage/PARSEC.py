@@ -45,16 +45,14 @@ in `../python_pbe`, and `analyze.py` reads it where the first is absent:
 | log of a run | kept copy | run |
 |---|---|---|
 | `parsec_gpu_hartree.out` | `parsec_gpu_hartree_python.out` | the command below with `PARSEC_HARTREE_LINEAR_BACKEND=cupy` (Poisson solves on the GPU, the default since 2026-11-07); all four cases |
-| `parsec.out` | `parsec_python.out` | the command below with the default settings of then (Poisson solves on the CPU, now `PARSEC_HARTREE_LINEAR_BACKEND=native`); CH4 IS, CH4 FS_1s and CF4 IS |
+| `parsec.out` | `parsec_python.out` | the command below with `PARSEC_HARTREE_LINEAR_BACKEND=native` (Poisson solves on the CPU, the default before 2026-11-07); all four cases |
 
-The default-settings run of CF4 FS_1s was stopped during its refinement,
-when other jobs on the machine had slowed its CPU Poisson solves to more
-than a minute each; its SCF had converged to the total of the GPU run
-(-852.72970772 Ry all-electron). The kept logs of the first two rows, CF4
-IS `parsec_python.out` excepted, were written before the refinement gained
-its start and progress lines and while its "before" memory mark was still
-taken after the download of the orbitals; their energies, blocks and
-timings are those of the final code.
+The kept logs are of 24 November 2026, with the pseudopotential files
+resampled again on 23 November 2026 (`../python_pbe/README.md`), one NVIDIA
+A100 per run ("Time and memory" below). Until 20 November 2026 CF4 FS_1s had no CPU-solver log: its run of
+11 October 2026 on a laptop was stopped during its refinement, when other
+jobs on the machine had slowed its CPU Poisson solves to more than a minute
+each.
 
 ## Running
 
@@ -68,10 +66,10 @@ From one of the four case directories:
 ```
 
 On a GPU the Poisson solves of the SCF and of the refinement run there, the
-default since 2026-11-07, which is six times faster per pair for CF4 than
-the CPU (`--log parsec_gpu_hartree.out` for that log); set
-`$env:PARSEC_HARTREE_LINEAR_BACKEND = "native"` before the command to solve
-them on the CPU, as for `parsec_python.out`.
+default since 2026-11-07, which is 22 times faster per pair for CF4 than
+the 28 CPU threads of the runs below (`--log parsec_gpu_hartree.out` for
+that log); set `$env:PARSEC_HARTREE_LINEAR_BACKEND = "native"` before the
+command to solve them on the CPU, as for `parsec_python.out`.
 After the four jobs:
 
 ```powershell
@@ -85,8 +83,8 @@ the refined total, and the two reference-corrected all-electron totals that
 the binding energies are built from:
 
 ```text
-PBE all-electron total (as above)           :         -80.96249697 [Ry]
-B3LYP-refined all-electron total            :         -81.00433296 [Ry]
+PBE all-electron total (as above)           :         -80.96104086 [Ry]
+B3LYP-refined all-electron total            :         -81.00287497 [Ry]
 ```
 
 `analyze.py` reads the `[Ry]` lines and converts with the CODATA Rydberg
@@ -141,55 +139,72 @@ CH4, 136 for CF4.
 ## Results
 
 All runs converged. The energies below are those of the four runs with the
-GPU Poisson solver; the three default-settings runs give the same numbers
+GPU Poisson solver; the four runs with the CPU solver give the same numbers
 to the eight printed decimals in Rydberg. Energies in eV:
 
 | case | quantity | Python | ARES | Python - ARES |
 |---|---|---:|---:|---:|
-| CH4 IS | PBE XC | -86.294958 | -85.779604 | -0.5154 |
-| CH4 IS | B3LYP XC | -86.864166 | -86.339786 | -0.5244 |
-| CH4 IS | refined total | -220.394718 | -220.322634 | -0.0721 |
-| CH4 IS | refined all-electron total | -1102.120096 | -1102.047921 | -0.0722 |
-| CH4 FS_1s | PBE XC | -98.041687 | -97.676314 | -0.3654 |
-| CH4 FS_1s | B3LYP XC | -98.506197 | -98.151206 | -0.3550 |
-| CH4 FS_1s | refined total | -322.239361 | -322.190689 | -0.0487 |
-| CH4 FS_1s | refined all-electron total | -804.863773 | -804.815051 | -0.0487 |
-| CF4 IS | PBE XC | -552.749338 | -549.927090 | -2.8222 |
-| CF4 IS | B3LYP XC | -555.384879 | -552.472080 | -2.9128 |
-| CF4 IS | refined total | -2784.218005 | -2783.874322 | -0.3437 |
-| CF4 IS | refined all-electron total | -11912.320243 | -11911.975615 | -0.3446 |
-| CF4 FS_1s | PBE XC | -558.349554 | -555.693413 | -2.6561 |
-| CF4 FS_1s | B3LYP XC | -560.262708 | -557.528220 | -2.7345 |
-| CF4 FS_1s | refined total | -2874.890602 | -2874.549938 | -0.3407 |
-| CF4 FS_1s | refined all-electron total | -11603.891874 | -11603.550306 | -0.3416 |
+| CH4 IS | PBE XC | -86.292801 | -85.779604 | -0.5132 |
+| CH4 IS | B3LYP XC | -86.861961 | -86.339786 | -0.5222 |
+| CH4 IS | refined total | -220.377394 | -220.322634 | -0.0548 |
+| CH4 IS | refined all-electron total | -1102.102773 | -1102.047921 | -0.0549 |
+| CH4 FS_1s | PBE XC | -98.041711 | -97.676314 | -0.3654 |
+| CH4 FS_1s | B3LYP XC | -98.506181 | -98.151206 | -0.3550 |
+| CH4 FS_1s | refined total | -322.227805 | -322.190689 | -0.0371 |
+| CH4 FS_1s | refined all-electron total | -804.852217 | -804.815051 | -0.0372 |
+| CF4 IS | PBE XC | -552.747013 | -549.927090 | -2.8199 |
+| CF4 IS | B3LYP XC | -555.381879 | -552.472080 | -2.9098 |
+| CF4 IS | refined total | -2784.116716 | -2783.874322 | -0.2424 |
+| CF4 IS | refined all-electron total | -11912.218954 | -11911.975615 | -0.2433 |
+| CF4 FS_1s | PBE XC | -558.350875 | -555.693413 | -2.6575 |
+| CF4 FS_1s | B3LYP XC | -560.263603 | -557.528220 | -2.7354 |
+| CF4 FS_1s | refined total | -2874.782602 | -2874.549938 | -0.2327 |
+| CF4 FS_1s | refined all-electron total | -11603.783874 | -11603.550306 | -0.2336 |
 
 The binding energies, `BE = E_AE(FS_1s) - E_AE(IS)`:
 
 | quantity | Python | ARES | Python - ARES | paper | experiment |
 |---|---:|---:|---:|---:|---:|
-| PP-PBE BE(CH4) | 297.1516 | 297.1476 | 0.0040 | 297.146 | 290.80 |
-| PP-PBE BE(CF4) | 307.7060 | 307.7151 | -0.0091 | 307.715 | 301.85 |
-| PP-PBE CF4-CH4 shift | 10.5544 | 10.5675 | -0.0132 | 10.569 | 11.05 |
-| PP-PBE(B3LYP) BE(CH4) | 297.2563 | 297.2329 | 0.0235 | 297.232 | 290.80 |
-| PP-PBE(B3LYP) BE(CF4) | 308.4284 | 308.4253 | 0.0031 | 308.425 | 301.85 |
-| PP-PBE(B3LYP) CF4-CH4 shift | 11.1720 | 11.1924 | -0.0204 | 11.193 | 11.05 |
+| PP-PBE BE(CH4) | 297.1459 | 297.1476 | -0.0017 | 297.146 | 290.80 |
+| PP-PBE BE(CF4) | 307.7129 | 307.7151 | -0.0022 | 307.715 | 301.85 |
+| PP-PBE CF4-CH4 shift | 10.5671 | 10.5675 | -0.0005 | 10.569 | 11.05 |
+| PP-PBE(B3LYP) BE(CH4) | 297.2506 | 297.2329 | 0.0177 | 297.232 | 290.80 |
+| PP-PBE(B3LYP) BE(CF4) | 308.4351 | 308.4253 | 0.0098 | 308.425 | 301.85 |
+| PP-PBE(B3LYP) CF4-CH4 shift | 11.1845 | 11.1924 | -0.0079 | 11.193 | 11.05 |
 | B3LYP correction of BE(CH4) | 0.1047 | 0.0853 | 0.0194 | | |
-| B3LYP correction of BE(CF4) | 0.7224 | 0.7102 | 0.0122 | | |
+| B3LYP correction of BE(CF4) | 0.7221 | 0.7102 | 0.0120 | | |
 
 "ARES" is the supplied `b3lyp` tree, "paper" the production runs behind the
 paper as `../0_ARES_CH4_CF4/test_CH4_CF4/README.md` tabulates them.
 
-The PBE binding energies agree with ARES within 9 meV, as in `../python_pbe`.
-The refined ones agree within 24 meV and the CF4-CH4 shift within 21 meV;
-against experiment the shift is +0.12 eV here and +0.14 eV in ARES, where
-PBE gives -0.50 eV and -0.48 eV.
+The PBE binding energies agree with ARES within 2.2 meV, as in `../python_pbe`.
+The refined ones agree within 18 meV and the CF4-CH4 shift within 8 meV;
+against experiment the shift is +0.13 eV here and +0.14 eV in ARES, where
+PBE gives -0.48 eV in both. With the linearly resampled pseudopotential
+files used before 23 November 2026 (`../python_pbe/README.md`; the same code
+and defaults, measured on 24 November 2026) the refined totals are 0.018 to
+0.116 eV lower and the refined binding energies 297.2472 and 308.4287 eV
+(shift 11.1815 eV).
+
+Since 24 November 2026 the local potentials and projectors are
+Fourier-filtered to the grid (`PARSEC_LOCAL_FILTER=all`, the default;
+`../python_pbe/README.md`). Against the logs of 23 November 2026 the refined
+all-electron totals are 2.5 meV (CH4 IS) to 18.2 meV (CF4 FS_1s) lower, the
+refined binding energies moved by -9.0 meV (CH4) and -0.2 meV (CF4), the
+B3LYP corrections of the binding energies by less than 0.1 meV, and the SCF
+steps and pair solves are the same. `PARSEC_LOCAL_FILTER=off` with
+`PARSEC_SPLINE_COULOMB_TAIL=off` gives the logs of 23 November 2026 in every
+line apart from the timings.
 
 ## Time and memory
 
-First calculations (no symmetry cache, no restart) in double precision on
-the tested laptop: 32 logical cores, RTX 5070 Laptop GPU with 8 GB, 32 GB
-of memory. "Refinement" is `Time for energy refinement` of the log, "host
-memory" the high-water mark of the process at the end of the run.
+First calculations (no symmetry cache, no restart) in double precision with
+the code of 24 November 2026 on one NVIDIA A100 (80 GB) per run, each run
+with 32 CPUs of a Perlmutter GPU node (28 threads) and four runs side by side
+on the node, after one throwaway warm-up run on each GPU; the two CPU-solver
+runs of CF4 shared a node, the other two GPUs idle. "Refinement" is `Time for energy
+refinement` of the log, "host memory" the high-water mark of the process at
+the end of the run.
 
 With `PARSEC_HARTREE_LINEAR_BACKEND=cupy` (conjugate gradients in double
 precision on the GPU, for the Hartree potential of the SCF and for the pair
@@ -197,46 +212,53 @@ densities; the default since 2026-11-07):
 
 | case | grid points | SCF steps | SCF [s] | occupied orbitals | pair solves | refinement [s] | s per pair | whole run [s] | host memory [GiB] |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CH4 IS | 539,152 | 28 | 28.6 | 4 | 10 | 1.6 | 0.139 | 32.3 | 2.22 |
-| CH4 FS_1s | 539,152 | 21 | 22.0 | 4 | 10 | 1.6 | 0.134 | 25.5 | 2.22 |
-| CF4 IS | 3,103,688 | 40 | 456.6 | 16 | 136 | 210.3 | 1.526 | 680.2 | 11.22 |
-| CF4 FS_1s | 3,103,688 | 37 | 397.5 | 16 | 136 | 212.7 | 1.543 | 618.7 | 12.36 |
+| CH4 IS | 539,152 | 28 | 4.2 | 4 | 10 | 0.8 | 0.062 | 8.0 | 2.24 |
+| CH4 FS_1s | 539,152 | 21 | 3.2 | 4 | 10 | 0.8 | 0.059 | 7.1 | 2.25 |
+| CF4 IS | 3,103,688 | 40 | 33.6 | 16 | 136 | 58.8 | 0.416 | 102.2 | 9.27 |
+| CF4 FS_1s | 3,103,688 | 37 | 31.4 | 16 | 136 | 60.9 | 0.432 | 101.7 | 9.26 |
 
-The default settings of then, now `PARSEC_HARTREE_LINEAR_BACKEND=native`
-(the same conjugate gradients in C++/OpenMP on 28 threads):
+The default settings before 2026-11-07, now
+`PARSEC_HARTREE_LINEAR_BACKEND=native` (the same conjugate gradients in
+C++/OpenMP on 28 threads):
 
 | case | grid points | SCF steps | SCF [s] | occupied orbitals | pair solves | refinement [s] | s per pair | whole run [s] | host memory [GiB] |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CH4 IS | 539,152 | 28 | 47.0 | 4 | 10 | 5.1 | 0.487 | 54.0 | 2.14 |
-| CH4 FS_1s | 539,152 | 21 | 32.5 | 4 | 10 | 7.2 | 0.694 | 41.2 | 2.13 |
-| CF4 IS | 3,103,688 | 40 | 847.8 | 16 | 136 | 2128.2 (disturbed) | 15.621 (9.5 undisturbed) | 2982.2 | 11.48 |
-| CF4 FS_1s | 3,103,688 | 37 | 885.4 (disturbed) | 16 | 136 | stopped | | | |
+| CH4 IS | 539,152 | 28 | 17.4 | 4 | 10 | 4.3 | 0.404 | 23.7 | 2.13 |
+| CH4 FS_1s | 539,152 | 21 | 13.8 | 4 | 10 | 4.4 | 0.421 | 20.1 | 2.12 |
+| CF4 IS | 3,103,688 | 40 | 451.4 | 16 | 136 | 1254.1 | 9.204 | 1712.2 | 8.78 |
+| CF4 FS_1s | 3,103,688 | 37 | 418.6 | 16 | 136 | 1282.6 | 9.413 | 1707.9 | 8.68 |
 
-The two CF4 rows of the second table are not clean measurements. Other
-jobs took the CPUs of the machine from the 70th pair of CF4 IS on: its
-first 69 pair solves took 655 s (9.5 s each, which makes 1290 s for all
-136), the remaining 67 took 1470 s. CF4 FS_1s ran entirely beside those
-jobs; its SCF time is what the table gives and its refinement was stopped
-at 21 of 136 pairs after 498 s. In a separate measurement before those
-jobs started, one CPU solve of a density on the CF4 grid took 8.5 to 8.8 s
-and one GPU solve 1.3 s, with the same iteration counts and the same
-integrals to twelve digits.
+Where the Fermi search stopped by bisection (`PARSEC_FERMI_GAP_ROOT=off`),
+the first empty level of CH4 IS kept an occupation between 1e-12 and 1e-10
+at the Fermi temperature of the input (1.4e-12). The exact exchange leaves out
+orbitals whose occupation is within the electron-count tolerance of the
+Fermi search, 1e-10 (`PARSEC_EXCHANGE_OCCUPATION_CUT`, default on since
+22 November 2026), so CH4 IS counts four occupied orbitals and 10 pairs;
+with `off` (the former threshold 1e-12) it counted five and 15, with the
+same energies to the printed digits. Since 23 November 2026 the Fermi level
+of the gap is the root of the electron count (`PARSEC_FERMI_GAP_ROOT`,
+default on), 45 kT below the empty level, which then holds nothing: four
+orbitals and 10 pairs under either threshold. On the GPU a pair solve on the CF4 grid takes 0.42 to 0.43 s, on
+the CPU 9.2 to 9.4 s. The logs of 11 October 2026 came from a laptop (32 logical
+cores, RTX 5070 Laptop GPU with 8 GB, 32 GB of memory): CF4 IS took 680 s
+with the GPU solver (1.5 s per pair) and a CPU solve 8.5 to 8.8 s there,
+with the same iteration counts and the same energies.
 
 The exact exchange is the refinement: the four density functionals take
-0.2 s (CH4) and 1.2 s (CF4). Its cost is the number of occupied pairs times
-one Poisson solve from a zero start, about 560 conjugate-gradient
+0.1 to 0.2 s (CH4) and 0.9 s (CF4). Its cost is the number of occupied pairs
+times one Poisson solve from a zero start, about 560 conjugate-gradient
 iterations on the 3.1 million points of CF4. ARES needed 22 s (CH4) and
 1850 s (CF4) for the same step with 64 processes (total minus SCF time of
 its logs).
 
 What the refinement adds to the host memory is the orbitals: for CF4 the 65
 states come to the host once (1.5 GiB) and the 16 occupied ones are copied
-(0.4 GiB). In the runs of the final code, which print the high-water mark
-of the process before that download and after the refinement, it rose by
-0.10 GiB for CH4 IS (2.03 to 2.13) and not at all for CF4 IS (11.48, set
-during the SCF). GPU memory peaked at 2.2 to 2.3 GiB (CH4) and at 7.7 of the
-8.0 GiB of the card (CF4, mostly the memory pool of the eigensolver); the
-GPU pair solver holds 0.5 GiB of it for CF4.
+(0.4 GiB). The logs print the high-water mark of the process before that
+download and after the refinement: it rose by 0.64 to 0.88 GiB for CF4 (GPU
+solver 8.61 to 9.27 GiB, CPU solver 7.90 to 8.78 GiB for CF4 IS) and by
+0.05 GiB at most for CH4. On the laptop GPU memory peaked at 2.2 to 2.3 GiB
+(CH4) and at 7.7 of the 8.0 GiB of the card (CF4, mostly the memory pool of
+the eigensolver); the GPU pair solver holds 0.5 GiB of it for CF4.
 
 ## Limits
 

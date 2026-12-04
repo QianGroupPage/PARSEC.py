@@ -57,7 +57,9 @@ import numpy as np
 from ..Eigensolvers.perturbative_soc import (
     _SOC_ANGULAR_MOMENTA,
     AtomSpinOrbitProjectors,
+    _pair_set_channels,
     build_spin_orbit_projectors,
+    spin_orbit_radial_functions,
 )
 from ..Hamiltonian.spinor_operator import spin_orbit_coefficients
 from ..models import Atom, SpeciesPotential
@@ -73,7 +75,7 @@ _C20 = np.sqrt(5.0 / (16.0 * np.pi))
 
 
 def complex_harmonics_with_gradients(
-    angular_momentum: int, unit: np.ndarray, inverse: np.ndarray
+    angular_momentum: int, unit: np.ndarray, inverse: np.ndarray, *, inside: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """``Y_l^m(d/|d|)`` and ``grad_d Y_l^m``, ``m = -l..l``, for ``l = 1, 2``.
 
@@ -82,6 +84,8 @@ def complex_harmonics_with_gradients(
     in ``d`` is the tangential part of ``dY/du`` over ``|d|``:
     ``(dY/du - (u . dY/du) u) / |d|`` (``inverse = 1/|d|``, zero at the
     atom).  Returns ``(n, 2l+1)`` and ``(n, 2l+1, 3)`` complex arrays.
+    ``inside`` (optional mask): points with ``unit = d/c`` for a fixed centre
+    radius ``c`` take ``dY/du / c``, the gradient of ``Y(d/c)`` itself.
     """
 
     u = np.asarray(unit, dtype=float)
@@ -123,6 +127,8 @@ def complex_harmonics_with_gradients(
     else:
         raise ValueError("spin-orbit complex harmonics support only l=1 and l=2")
     radial_part = np.einsum("nmc,nc->nm", derivatives, u)
+    if inside is not None:
+        radial_part = np.where(np.asarray(inside)[:, None], 0.0, radial_part)
     gradients = (derivatives - radial_part[:, :, None] * u[:, None, :]) * np.asarray(
         inverse, dtype=float
     )[:, None, None]
@@ -141,12 +147,38 @@ class SpinOrbitProjectorGradients:
     atom_index: int
     support_rows: np.ndarray
     gradients: np.ndarray
+    # the set of spin-orbit pairs (AtomSpinOrbitProjectors.pair_index): 0 for a POTRE table
+    pair_index: int = 0
 
 
-def _round_off_distance() -> float:
-    from .periodic import ROUND_OFF_DISTANCE
+def _projector_center_setting() -> str:
+    from ..V_ion.ionic_potential import projector_center_setting
 
-    return ROUND_OFF_DISTANCE
+    return projector_center_setting()
+
+
+def _projector_inverse_radius(radius, potential, setting):
+    from .periodic import _projector_inverse_radius as rule
+
+    return rule(radius, potential, setting)
+
+
+def _projector_gradient_samples(radius, potential, setting):
+    """``(distance, 1/distance, inside)`` of a spin-orbit projector gradient (``PARSEC_PROJECTOR_CENTER``).
+
+    ``auto``: the distance of :func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance`, at which the
+    radial functions, their slopes and the direction are taken.  ``tip`` and ``off``: the true distance, with the
+    centre radius of :func:`parsec_python.Forces.periodic._projector_inverse_radius`.
+    """
+
+    from ..V_ion.ionic_potential import projector_gradient_distance, projector_gradient_rule
+
+    setting = projector_gradient_rule(potential, setting)
+    if setting == "floor":
+        sampled = projector_gradient_distance(radius, potential)
+        return sampled, 1.0 / sampled, None
+    inverse, inside = _projector_inverse_radius(radius, potential, setting)
+    return radius, inverse, inside
 
 
 def _interpolant_slope(points, knots, values):
@@ -167,10 +199,16 @@ def build_spin_orbit_projector_gradients(
 
     The same atoms, images, union of support rows and Bloch phases
     ``exp(-i k.(r - T))``; each image contributes
-    ``sqrt(dV) [R'(|d|) Y d/|d| + R grad Y]`` with ``R'`` the slope of the
-    linear interpolant of the radial table (``np.interp`` with the first value
-    continued inwards and zero beyond the table), the exact derivative of the
-    sampled projector.  The phase does not depend on the atom position, so
+    ``sqrt(dV) [R'(|d|) Y d/|d| + R grad Y]`` with ``R'`` the derivative of
+    the radial function the projector samples
+    (:func:`parsec_python.Eigensolvers.perturbative_soc.spin_orbit_radial_functions`):
+    that of PARSEC's cubic spline for a ``Cubic_Spline`` species under
+    ``PARSEC_SOC_PROJECTOR_SPLINE=auto``, otherwise the slope of the linear
+    interpolant of the table (``np.interp`` with the first value continued
+    inwards and zero beyond the table); under ``PARSEC_PROJECTOR_CENTER=auto`` a point within
+    3e-3 bohr of the atom takes it at that distance, the slope of the energy
+    over the steps of a relaxation (:func:`_projector_gradient_samples`).  The
+    phase does not depend on the atom position, so
     ``-grad_r`` of a projector is its derivative with respect to the atom.
     With ``grid.settings.double_grid_order > 1`` the gradients are those of
     the double-grid projectors (:func:`_double_grid_spin_orbit_projector_gradients`).
@@ -181,6 +219,7 @@ def build_spin_orbit_projector_gradients(
         return _double_grid_spin_orbit_projector_gradients(
             grid, atoms, potentials, specifications, lattice_vectors, k_point, order
         )
+    center_setting = _projector_center_setting()
     sqrt_dv = np.sqrt(grid.volume_element)
     coordinates = grid.coordinates
     result: list[SpinOrbitProjectorGradients] = []
@@ -215,46 +254,63 @@ def build_spin_orbit_projector_gradients(
         if not images:
             continue
         union = np.unique(np.concatenate([image[0] for image in images]))
-        gradients = np.zeros((3, union.size, 16), dtype=complex)
         column_by_l = {1: 0, 2: 3}
-        for angular_momentum in _SOC_ANGULAR_MOMENTA:
-            if angular_momentum not in potential.spin_orbit_channel_potentials:
-                continue
-            width = 2 * angular_momentum + 1
-            column = column_by_l[angular_momentum]
-            radial_ion, radial_so, _ = potential.spin_orbit_projectors(angular_momentum, local_l)
-            for rows, relative, radius, phase in images:
-                inverse = np.zeros_like(radius)
-                nonzero = radius > 0.0
-                # A round-off distance (an atom within round-off of a grid point) is clamped, as the tabulated
-                # slopes and nonloc.F90 clamp to the first radial knot: its 1/|d| made w(r0) grad Y 1e6 (Si64,
-                # h 0.513: nonlocal forces of 82 Ry/bohr).  ROUND_OFF_DISTANCE keeps the exact slope of a
-                # table whose first knot is far out.  A grid point exactly on the atom keeps 1/|d| = 0.
-                inverse[nonzero] = 1.0 / np.maximum(radius[nonzero], min(potential.radii[0], _round_off_distance()))
-                unit = relative * inverse[:, None]
-                harmonics, harmonic_gradients = complex_harmonics_with_gradients(
-                    angular_momentum, unit, inverse
-                )
-                local_rows = np.searchsorted(union, rows)
-                phase_column = phase if np.isscalar(phase) else phase[:, None]
-                for offset, radial in ((0, radial_ion), (8, radial_so)):
-                    value = np.interp(
-                        radius, potential.radii, radial, left=radial[0], right=0.0
-                    )
-                    slope = _interpolant_slope(radius, potential.radii, radial)
-                    for component in range(3):
-                        gradients[
-                            component, local_rows, offset + column : offset + column + width
-                        ] += phase_column * sqrt_dv * (
-                            (slope * unit[:, component])[:, None] * harmonics
-                            + value[:, None] * harmonic_gradients[:, :, component]
-                        )
-        result.append(
-            SpinOrbitProjectorGradients(
-                atom_index=atom_index, support_rows=union, gradients=gradients
+        for pair_index, pair_set in enumerate(_pair_set_channels(potential, local_l)):
+            gradients = _pair_set_gradients(
+                potential, specification, grid, pair_index, pair_set, images, union, center_setting, sqrt_dv,
+                column_by_l,
             )
-        )
+            result.append(
+                SpinOrbitProjectorGradients(
+                    atom_index=atom_index, support_rows=union, gradients=gradients, pair_index=pair_index
+                )
+            )
     return result
+
+
+def _pair_set_gradients(
+    potential, specification, grid, pair_index, pair_set, images, union, center_setting, sqrt_dv, column_by_l
+) -> np.ndarray:
+    """The gradients ``(3, rows, 16)`` of one set of spin-orbit pairs of an atom (``pair_set``: its channels)."""
+
+    gradients = np.zeros((3, union.size, 16), dtype=complex)
+    for angular_momentum in _SOC_ANGULAR_MOMENTA:
+        if angular_momentum not in pair_set:
+            continue
+        width = 2 * angular_momentum + 1
+        column = column_by_l[angular_momentum]
+        # the tables the Hamiltonian samples: linear, or PARSEC's spline under Cubic_Spline
+        # (perturbative_soc.spin_orbit_radial_functions, PARSEC_SOC_PROJECTOR_SPLINE)
+        radial_ion, radial_so, _ = spin_orbit_radial_functions(
+            potential, angular_momentum, specification, grid, pair_index
+        )
+        for rows, relative, radius, phase in images:
+            # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER, Forces.periodic._projector_inverse_radius)
+            sampled, inverse, inside = _projector_gradient_samples(radius, potential, center_setting)
+            unit = relative * inverse[:, None]
+            harmonics, harmonic_gradients = complex_harmonics_with_gradients(
+                angular_momentum, unit, inverse, inside=inside
+            )
+            local_rows = np.searchsorted(union, rows)
+            phase_column = phase if np.isscalar(phase) else phase[:, None]
+            for offset, function in ((0, radial_ion), (8, radial_so)):
+                if function.spline is None:
+                    radial = function.table
+                    value = np.interp(
+                        sampled, potential.radii, radial, left=radial[0], right=0.0
+                    )
+                    slope = _interpolant_slope(sampled, potential.radii, radial)
+                else:
+                    value = function.values(sampled)
+                    slope = function.slopes(sampled)
+                for component in range(3):
+                    gradients[
+                        component, local_rows, offset + column : offset + column + width
+                    ] += phase_column * sqrt_dv * (
+                        (slope * unit[:, component])[:, None] * harmonics
+                        + value[:, None] * harmonic_gradients[:, :, component]
+                    )
+    return gradients
 
 
 def _double_grid_spin_orbit_projector_gradients(
@@ -274,8 +330,9 @@ def _double_grid_spin_orbit_projector_gradients(
     points ``s_f = r + d_f - R_a - T`` inside ``r_c`` (the weights of
     :func:`parsec_python.V_ion.double_grid.double_grid_support`) and carries
     the Bloch phase of the coarse point.  Each fine sample contributes the
-    gradient of :func:`build_spin_orbit_projector_gradients` (slope of the
-    linear interpolant, exact derivative of the sampled projector) times its
+    gradient of :func:`build_spin_orbit_projector_gradients` (the derivative of
+    the sampled radial function, spline or linear interpolant; next to the atom
+    as in the single-grid builder) times its
     weight; the same support rows (union over the images) as the projectors.
     As for the Kleinman-Bylander double grid, the support itself (which
     coarse points have a fine point inside ``r_c``) is held fixed: the
@@ -284,6 +341,7 @@ def _double_grid_spin_orbit_projector_gradients(
 
     from ..V_ion.double_grid import double_grid_support
 
+    center_setting = _projector_center_setting()
     sqrt_dv = np.sqrt(grid.volume_element)
     spacing = float(grid.spacing)
     coordinates = grid.coordinates
@@ -329,29 +387,31 @@ def _double_grid_spin_orbit_projector_gradients(
                 continue
             width = 2 * angular_momentum + 1
             column = column_by_l[angular_momentum]
-            radial_ion, radial_so, _ = potential.spin_orbit_projectors(angular_momentum, local_l)
+            # the tables the Hamiltonian samples: linear, or PARSEC's spline under Cubic_Spline
+            # (perturbative_soc.spin_orbit_radial_functions, PARSEC_SOC_PROJECTOR_SPLINE)
+            radial_ion, radial_so, _ = spin_orbit_radial_functions(potential, angular_momentum, specification, grid)
             for support, phase in images:
                 points, fine = support.radius.shape
                 radius = support.radius.reshape(-1)
                 relative = support.relative.reshape(-1, 3)
-                inverse = np.zeros_like(radius)
-                nonzero = radius > 0.0
-                # A round-off distance (an atom within round-off of a grid point) is clamped, as the tabulated
-                # slopes and nonloc.F90 clamp to the first radial knot: its 1/|d| made w(r0) grad Y 1e6 (Si64,
-                # h 0.513: nonlocal forces of 82 Ry/bohr).  ROUND_OFF_DISTANCE keeps the exact slope of a
-                # table whose first knot is far out.  A grid point exactly on the atom keeps 1/|d| = 0.
-                inverse[nonzero] = 1.0 / np.maximum(radius[nonzero], min(potential.radii[0], _round_off_distance()))
+                # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER, Forces.periodic._projector_inverse_radius)
+                sampled, inverse, inside = _projector_gradient_samples(radius, potential, center_setting)
                 unit = relative * inverse[:, None]
                 harmonics, harmonic_gradients = complex_harmonics_with_gradients(
-                    angular_momentum, unit, inverse
+                    angular_momentum, unit, inverse, inside=inside
                 )
                 local_rows = np.searchsorted(union, support.rows)
                 phase_column = phase if np.isscalar(phase) else phase[:, None]
-                for offset, radial in ((0, radial_ion), (8, radial_so)):
-                    value = np.interp(
-                        radius, potential.radii, radial, left=radial[0], right=0.0
-                    )
-                    slope = _interpolant_slope(radius, potential.radii, radial)
+                for offset, function in ((0, radial_ion), (8, radial_so)):
+                    if function.spline is None:
+                        radial = function.table
+                        value = np.interp(
+                            sampled, potential.radii, radial, left=radial[0], right=0.0
+                        )
+                        slope = _interpolant_slope(sampled, potential.radii, radial)
+                    else:
+                        value = function.values(sampled)
+                        slope = function.slopes(sampled)
                     for component in range(3):
                         sample = (slope * unit[:, component])[:, None] * harmonics + value[
                             :, None
@@ -419,9 +479,9 @@ def spin_orbit_forces(
     spinors = np.asarray(spinors)[:, occupied]
     weights = occupations[occupied]
     n_grid = spinors.shape[0] // 2
-    by_atom = {item.atom_index: item for item in gradients}
+    by_atom = {(item.atom_index, item.pair_index): item for item in gradients}
     for atom in projectors:
-        gradient = by_atom[atom.atom_index]
+        gradient = by_atom[(atom.atom_index, atom.pair_index)]
         if not np.array_equal(gradient.support_rows, atom.support_rows):
             raise ValueError("spin-orbit projectors and gradients do not share their rows")
         rows = atom.support_rows
@@ -513,6 +573,51 @@ def spinor_force_fields(result) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return density, residual, np.asarray(xc, dtype=np.float64)
 
 
+def kpoint_spinor_force_terms(system, k_point, weight: float, spinors, occupations) -> tuple[np.ndarray, np.ndarray]:
+    """``(Kleinman-Bylander, spin-orbit)`` forces ``(atoms, 3)`` of the spinors ``spinors`` (host, ``(2 n_grid,
+    states)``) at ``k_point`` (``None``: an isolated system) of weight ``weight`` with their occupations: the terms of
+    :func:`compute_spin_orbit_forces` for one block of states, sums over the states (any subset of them gives its part:
+    the ranks of the MPI k-point pools, :class:`parsec_python.SCF.kpoints_soc.FortranSpinorForceExtras`)."""
+
+    from .nonlocal_force import build_nonlocal_projector_gradients
+    from .periodic import build_periodic_projector_gradients, radial_slope_setting
+
+    atoms = system.atoms
+    count = len(atoms)
+    specifications = system.input.pseudopotentials
+    cell = getattr(system.input, "periodic_cell", None)
+    lattice = None if cell is None else np.asarray(cell.lattice_vectors, dtype=np.float64)
+    if lattice is None:
+        operator = system.nonlocal_operator
+        gradients = build_nonlocal_projector_gradients(
+            system.grid, atoms, system.pseudopotentials, specifications
+        )
+    else:
+        from ..V_ion import build_nonlocal_projectors
+
+        operator = build_nonlocal_projectors(
+            system.grid, atoms, system.pseudopotentials, specifications, lattice,
+            k_point=k_point,
+        )
+        gradients = build_periodic_projector_gradients(
+            system.grid, atoms, system.pseudopotentials, specifications, lattice,
+            k_point, radial_slopes=radial_slope_setting(),
+        )
+    separable = spinor_nonlocal_forces(
+        operator, gradients, spinors, occupations, count, weight=weight
+    )
+    soc_projectors = build_spin_orbit_projectors(
+        system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
+    )
+    soc_gradients = build_spin_orbit_projector_gradients(
+        system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
+    )
+    spin_orbit = spin_orbit_forces(
+        soc_projectors, soc_gradients, spinors, occupations, count, weight=weight
+    )
+    return separable, spin_orbit
+
+
 def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operations=None):
     """Forces of a finished spinor SCF loop (spin-orbit or non-collinear).
 
@@ -532,13 +637,10 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
 
     from .ion_ion import ion_ion_forces, point_charge_forces
     from .local import local_forces
-    from .nonlocal_force import build_nonlocal_projector_gradients
     from .ion_ion import ewald_ion_ion_forces
     from .periodic import (
-        build_periodic_projector_gradients,
         periodic_force_operations,
         periodic_local_forces,
-        radial_slope_setting,
         reduced_kpoint_operations,
     )
     from .symmetry import atom_symmetry_operations, symmetrize_forces
@@ -552,6 +654,11 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
     lattice = None if cell is None else np.asarray(cell.lattice_vectors, dtype=np.float64)
     positions = np.array([atom.position for atom in atoms], dtype=np.float64)
     density, residual, xc = spinor_force_fields(result)
+    if getattr(system.input, "periodic_cell", None) is not None:
+        from .periodic import core_force_xc
+
+        # a periodic cell: the potential of the core term with the average potshift removed (PARSEC_CORE_FORCE_XC)
+        xc = core_force_xc(system, result, xc)
 
     charged = None
     if lattice is None:
@@ -579,36 +686,21 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
 
     separable = np.zeros((count, 3))
     spin_orbit = np.zeros((count, 3))
-    slopes = None if lattice is None else radial_slope_setting()
-    for k_point, weight, spinors, occupations in _spinor_blocks(result):
-        if lattice is None:
-            operator = system.nonlocal_operator
-            gradients = build_nonlocal_projector_gradients(
-                system.grid, atoms, system.pseudopotentials, specifications
-            )
-        else:
-            from ..V_ion import build_nonlocal_projectors
-
-            operator = build_nonlocal_projectors(
-                system.grid, atoms, system.pseudopotentials, specifications, lattice,
-                k_point=k_point,
-            )
-            gradients = build_periodic_projector_gradients(
-                system.grid, atoms, system.pseudopotentials, specifications, lattice,
-                k_point, radial_slopes=slopes,
-            )
-        separable += spinor_nonlocal_forces(
-            operator, gradients, spinors, occupations, count, weight=weight
-        )
-        soc_projectors = build_spin_orbit_projectors(
-            system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
-        )
-        soc_gradients = build_spin_orbit_projector_gradients(
-            system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
-        )
-        spin_orbit += spin_orbit_forces(
-            soc_projectors, soc_gradients, spinors, occupations, count, weight=weight
-        )
+    terms = getattr(result, "nonlocal_forces", None)
+    if getattr(result, "k_points", None) is not None and getattr(result, "k_spinors", None) is None and (
+        terms is not None and np.ndim(terms) == 3
+    ):
+        # the terms summed over the k-points in the last SCF step (the ranks of the MPI k-point pools over their
+        # columns, :class:`parsec_python.SCF.kpoints_soc.FortranSpinorForceExtras`): Kleinman-Bylander, spin-orbit
+        separable += np.asarray(terms[0], dtype=np.float64)
+        spin_orbit += np.asarray(terms[1], dtype=np.float64)
+        blocks = ()
+    else:
+        blocks = _spinor_blocks(result)
+    for k_point, weight, spinors, occupations in blocks:
+        separable_k, spin_orbit_k = kpoint_spinor_force_terms(system, k_point, weight, spinors, occupations)
+        separable += separable_k
+        spin_orbit += spin_orbit_k
     if lattice is not None:
         completion = reduced_kpoint_operations(system, result)
         if completion is not None:
@@ -622,6 +714,10 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
             if lattice is None
             else periodic_force_operations(system, getattr(result, "k_points", None))
         )
+    from ..Hartree.variational import hartree_tail_forces
+
+    # a cluster whose SCF took the potential of the Hartree energy (PARSEC_HARTREE_VARIATIONAL)
+    tail_term = None if lattice is not None else hartree_tail_forces(system, result)
     return assemble_forces(
         positions,
         repulsion,
@@ -636,6 +732,7 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
         # TS-vdW (the spinor drivers); LDA+U is refused with
         # spinors.  Empty without them: the call stays what it was.
         **correction_forces(system, result),
+        **({} if tail_term is None else {"hartree_boundary": tail_term}),
     )
 
 
@@ -644,6 +741,7 @@ __all__ = [
     "build_spin_orbit_projector_gradients",
     "complex_harmonics_with_gradients",
     "compute_spin_orbit_forces",
+    "kpoint_spinor_force_terms",
     "spin_orbit_energy",
     "spin_orbit_forces",
     "spinor_force_fields",

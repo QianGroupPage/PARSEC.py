@@ -39,7 +39,13 @@ The loop (the scheme of Quantum ESPRESSO's ACE path, ``electrons.f90``):
    ``E_x(P, P0) = (w/2) sum f <q|V_ACE[P0]|q>`` is evaluated with the
    compressed operator, which makes ``dexx`` larger, never smaller);
 4. stop when ``dexx < Exx_Tolerance`` (and the inner loop converged), else
-   back to 1 with ``P0 = P``.
+   back to 1 with ``P0 = P``.  With ``PARSEC_FOCK_DEXX_FLOOR=auto`` (default)
+   the estimate of each plain operator at its own orbitals (not 0 where the
+   pair kernel is not symmetric) is removed from the next dexx before the
+   test; with ``PARSEC_FOCK_SPIN_STABILITY=auto`` (default) a
+   converged spin-symmetric state with a partly filled level is tested
+   against a spin transfer and the lower state kept
+   (:mod:`parsec_python.SCF.fock_stability`).
 
 Energies.  The band energy ``w sum_i f_i e_i`` of the inner loop holds
 ``a_x w sum_i f_i <q_i|V_ACE|q_i> = 2 a_x E_x(P, P0)`` of exchange.  The inner
@@ -83,6 +89,7 @@ print or open files.  The outer iterations go to the SCF ``callback`` as
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from time import perf_counter
@@ -96,9 +103,18 @@ from ..models import (
     RunTimings,
     SinglePointResult,
 )
-from ..V_xc.exact_exchange import OCCUPATION_THRESHOLD
+from ..V_xc.exact_exchange import exchange_occupation_threshold
 from .fock_controls import InnerCriterion, fock_loop_mixer, fractional_start, recording_hooks
-from .fock_diis import OccupiedBlock, OuterDIIS, OutputSet, orthonormal_complement
+from .fock_diis import OccupiedBlock, OuterDIIS, OutputSet, orthonormal_complement, window_occupation_floor
+from .fock_stability import (
+    CARRY_RATIO,
+    RETURN_ITERATIONS,
+    SpinStabilityTest,
+    dexx_floor_setting,
+    operator_bias,
+    spin_stability_setting,
+    tested_result,
+)
 from ..V_xc.exchange_operator import (
     CompressedExchange,
     apply_exchange_to_orbitals,
@@ -396,7 +412,12 @@ class FockLoopSummary:
     tenfold above its smallest earlier value (the state the loop approached
     was unstable under exact exchange, for example a symmetric ensemble that
     breaks its symmetry), ``None`` otherwise.  ``fractional_occupation`` is
-    the largest ``min(f, 1 - f)`` of the final occupations.
+    the largest ``min(f, 1 - f)`` of the final occupations.  ``spin_stability``
+    is what the stability test of a spin-symmetric state found
+    (:mod:`parsec_python.SCF.fock_stability`, ``PARSEC_FOCK_SPIN_STABILITY``),
+    empty where none ran, and ``spin_stability_ratio`` the decay ratio of a
+    state found stable (or carried from the structure before), which the
+    next structure of a relaxation reads.
     """
 
     functional: str
@@ -420,6 +441,8 @@ class FockLoopSummary:
     remaining_energy: float | None = None
     instability: int | None = None
     fractional_occupation: float = 0.0
+    spin_stability: str = ""
+    spin_stability_ratio: float | None = None
 
 
 #: dexx rising this many times above its smallest earlier value marks an instability.
@@ -428,9 +451,14 @@ INSTABILITY_FACTOR = 10.0
 FRACTIONAL_REPORT = 0.01
 
 
-def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations) -> dict:
+def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations, *, absolute: bool = False) -> dict:
     """``convergence_ratio``, ``remaining_energy``, ``instability`` and
     ``fractional_occupation`` of a Fock loop (see :class:`FockLoopSummary`).
+
+    ``absolute`` compares ``|dexx|`` (the loop of the interpolated exchange of
+    ``PARSEC_FOCK_ISDF``, whose dexx can be negative on the way without an
+    instability); otherwise a negative dexx counts as zero, and any rise after
+    it as an instability.
 
     Measured on a ring of 12 hydrogen atoms (bond 1.40 bohr, PBE0, 80 K;
     2026-11-06): the PBE start is a symmetric ensemble (the degenerate +-3
@@ -454,6 +482,8 @@ def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations)
         error = record.estimated_error
         if error is None:
             continue
+        if absolute:
+            error = abs(float(error))
         if smallest < float("inf") and error > INSTABILITY_FACTOR * smallest and instability is None:
             instability = int(record.iteration)
         smallest = min(smallest, max(float(error), 1.0e-300))
@@ -765,7 +795,7 @@ def meta_gga_start_semilocal(reference, start: SinglePointResult) -> float | Non
 
 
 def _occupied(occupations: np.ndarray) -> list[int]:
-    return [int(index) for index in np.flatnonzero(np.asarray(occupations) > OCCUPATION_THRESHOLD)]
+    return [int(index) for index in np.flatnonzero(np.asarray(occupations) > exchange_occupation_threshold())]
 
 
 def _exchange_of(sets, volume_element, solver, batch_size, known=None, columns="occupied"):
@@ -896,11 +926,12 @@ class HostExchange:
         """Nothing to drop: host orbitals pin no eigensolver memory."""
 
     def occupied_blocks(self, sets) -> list:
-        """Copies of the occupied orbitals of each set (``Exx_Outer_Mixing: diis``), one block per set."""
+        """Copies of the occupied orbitals of each set (``Exx_Outer_Mixing: diis``), one block per set: those whose
+        occupation exceeds :func:`~parsec_python.SCF.fock_diis.window_occupation_floor`."""
 
         blocks = []
         for orbital_set in sets:
-            occupied = np.flatnonzero(orbital_set.occupations > OCCUPATION_THRESHOLD)
+            occupied = np.flatnonzero(orbital_set.occupations > window_occupation_floor())
             blocks.append(
                 {}
                 if not occupied.size
@@ -922,11 +953,13 @@ class HostExchange:
 def natural_orbital_sets(sets, natural) -> tuple[OrbitalSet, ...]:
     """Host :class:`OrbitalSet` of natural orbitals with their occupations, and the
     empty states of ``sets`` orthonormalized against them (the ACE of an
-    extrapolated density matrix, :mod:`parsec_python.SCF.fock_diis`)."""
+    extrapolated density matrix, :mod:`parsec_python.SCF.fock_diis`).  Empty
+    here: the orbitals not stored in the window, occupations at or below
+    :func:`~parsec_python.SCF.fock_diis.window_occupation_floor`."""
 
     result = []
     for orbital_set, blocks in zip(sets, natural):
-        empty = orbital_set.orbitals[:, orbital_set.occupations <= OCCUPATION_THRESHOLD]
+        empty = orbital_set.orbitals[:, orbital_set.occupations <= window_occupation_floor()]
         phi, values = blocks.get(None, (None, np.zeros(0)))
         if phi is None:
             columns, occupations = empty, np.zeros(empty.shape[1])
@@ -972,6 +1005,23 @@ def _diis_operator(engine, diis, natural_sets, fraction):
     return operator, applications
 
 
+def _operator_of_sets(engine, sets, fraction, *, bias: bool = False):
+    """``((operator, applications), bias)`` of the orbital sets of a displaced or copied density matrix (the
+    stability test of a spin-symmetric state, :mod:`parsec_python.SCF.fock_stability`), ``(None, 0.0)`` where the
+    build does not fit the devices; ``bias`` asks for the operator's estimate at its own orbitals
+    (:func:`~parsec_python.SCF.fock_stability.operator_bias`, 0 otherwise)."""
+
+    try:
+        applications = engine.exchange(sets, columns="all")
+        operator = engine.fock_operator(sets, applications, fraction)
+    except (MemoryError, np.linalg.LinAlgError):  # cupy.cuda.memory.OutOfMemoryError is one; a singular ACE
+        engine.drop_orbitals(sets)
+        return None, 0.0
+    value = operator_bias(engine, operator, sets, fraction) if bias else 0.0
+    engine.drop_orbitals(sets)
+    return (operator, applications), value
+
+
 def _stop_diis(diis, note: str) -> None:
     """Switch the outer DIIS off for the rest of the loop and free its window."""
 
@@ -996,6 +1046,13 @@ def _spent(applications) -> _Spent:
     )
 
 
+def _partner_occupations(orbital_set):
+    """The occupations of ``orbital_set`` per partner of a weighted state (its ``occupations`` otherwise)."""
+
+    partner = getattr(orbital_set, "partner_occupations", None)
+    return partner() if callable(partner) else orbital_set.occupations
+
+
 def _observe(
     diis, engine, step: int, sets, source, error=None, energy=None, extrapolated=False, criteria=None, final_next=False
 ) -> None:
@@ -1004,7 +1061,9 @@ def _observe(
     that does not fit the devices stops DIIS."""
 
     output = OutputSet(step, None, source, error, energy, extrapolated=extrapolated)
-    occupations = [np.asarray(orbital_set.occupations) for orbital_set in sets]
+    # (the occupation of each partner where the states of weighted symmetry sectors carry their weights:
+    # ``ChannelOrbitals.partner_occupations`` of the device exchange, PARSEC_ORBITAL_GROUP_HYBRID)
+    occupations = [np.asarray(_partner_occupations(orbital_set)) for orbital_set in sets]
     if not diis.judge(output, occupations, criteria, final_next):
         return
     # The oldest output goes before the copy of the new one: WINDOW copies at most.
@@ -1017,6 +1076,43 @@ def _observe(
         _stop_diis(diis, "the DIIS window does not fit the device memory: plain steps from here")
         return
     diis.append(replace(output, channels=blocks))
+
+
+class _SolverNames:
+    """The pair solver as the records of the Fock loop name it.
+
+    An engine whose builds record the path they take (``take_exchange_paths`` and ``describe_exchange``: the device
+    exchange, whose cached pair solvers count the parity classes of a cluster's sector orbitals, or the pooled
+    full-grid block of a periodic cell's sector orbitals and its fallback to the sector tiles where the block does
+    not fit, ``PARSEC_CUPY_EXCHANGE_POOL``) is named in each record by the builds of that step (:meth:`step`) and
+    in the summary by those of the run (:meth:`run`); what builds before the run recorded (an earlier structure) is
+    dropped when the loop starts.  Any other engine: its ``description`` after the first build, in every record.
+    """
+
+    def __init__(self, engine) -> None:
+        self.engine = engine
+        take = getattr(engine, "take_exchange_paths", None)
+        self.tracked = (
+            callable(take) and callable(getattr(engine, "describe_exchange", None)) and take() is not None
+        )
+        self.paths = Counter()
+        self.fixed: str | None = None
+
+    def step(self) -> str:
+        """The name for the record of the builds since the last call."""
+
+        if not self.tracked:
+            if self.fixed is None:
+                self.fixed = self.engine.description
+            return self.fixed
+        paths = self.engine.take_exchange_paths()
+        self.paths.update(paths)
+        return str(self.engine.describe_exchange(paths))
+
+    def run(self) -> str:
+        """The name for the summary: the builds of every step of the run."""
+
+        return self.step() if not self.tracked else str(self.engine.describe_exchange(self.paths))
 
 
 def run_hybrid_scf(
@@ -1081,6 +1177,22 @@ def run_hybrid_scf(
         keywords["iteration_state_callback"] = iteration_state_callback
     # The SCF loops of the Fock loop: the engine's (k-point loops) or run_scf.
     run_loop = getattr(engine, "run_scf", None) or run_scf
+    # PARSEC_FOCK_ISDF: the interpolated pair densities of the device engine of one process (clusters, Gamma cells);
+    # every other engine (MPI ranks, k-points, the host) is refused before the start (the value is checked here too).
+    from ..V_xc.exact_exchange import ISDF_SETTING, fock_isdf_setting
+
+    if fock_isdf_setting() is not None and getattr(engine, "isdf", None) is None:
+        raise NotImplementedError(
+            f"{ISDF_SETTING} interpolates the pair densities of the exchange of a cluster or a cell at the Gamma point "
+            "on the devices of one process; this Fock loop (several MPI ranks, k-points or the host engine) solves "
+            f"every pair: unset {ISDF_SETTING} or set it to off"
+        )
+    # An engine whose orbitals may lie in sectors that give the partners of a degenerate level one occupation tests the
+    # results of the start and of every inner loop (``weighted_guard``: it raises where a partly filled level would
+    # need what those sectors cannot hold, :class:`parsec_python.acceleration.SCF.hybrid.DeviceFockEngine`).
+    guard = getattr(engine, "weighted_guard", None)
+    # The pair solver of each record: the paths of that step's builds (none were made by this run yet).
+    solver_names = _SolverNames(engine)
     # How the loop gets to its fixed point (parsec_python.SCF.fock_controls).
     criteria = InnerCriterion(
         adaptive=settings.inner_criterion == "adaptive",
@@ -1093,6 +1205,13 @@ def run_hybrid_scf(
     diis = OuterDIIS(enabled=settings.outer_mixing == "diis", tolerance=float(settings.tolerance))
     # The plain loop (fixed criterion, no DIIS) returns its eigenpairs as PARSEC does.
     refine_levels = settings.inner_criterion == "adaptive" or settings.outer_mixing == "diis"
+    # The bias of dexx at the orbitals of each plain operator (PARSEC_FOCK_DEXX_FLOOR) and the stability test of a
+    # converged spin-symmetric state (PARSEC_FOCK_SPIN_STABILITY): parsec_python.SCF.fock_stability.
+    floor = dexx_floor_setting() == "auto"
+    # (PARSEC_FOCK_SPIN_FLIP acts in a relaxation or molecular dynamics only under ``ionic``: system.input.ionic_loop)
+    stability = SpinStabilityTest(
+        scf, enabled=spin_stability_setting() == "auto", ionic=bool(getattr(system.input, "ionic_loop", False))
+    )
 
     def report(record: ExchangeLoopIteration) -> None:
         records.append(record)
@@ -1105,6 +1224,11 @@ def run_hybrid_scf(
     # their orbitals).
     loops: list = []
     carried = None if warm_start is None else getattr(warm_start, "exchange_orbitals", None)
+    # Orbitals of a structure whose spin-symmetric state was found stable (a relaxation or dynamics step): that state
+    # is not tested again where its decay ratio was at most CARRY_RATIO (parsec_python.SCF.fock_stability).
+    carried_ratio = None if carried is None else getattr(warm_start, "exchange_stability_ratio", None)
+    if carried_ratio is not None and float(carried_ratio) <= CARRY_RATIO:
+        stability.skip(float(carried_ratio))
     pair_solves = 0
     poisson_seconds = 0.0
     exchange_seconds = 0.0
@@ -1131,6 +1255,11 @@ def run_hybrid_scf(
         history.extend(start.history)
         loops.append(_Timed(start.timings))
         start_iterations = int(start.iterations)
+        if callable(guard):
+            # A partly filled degenerate level of the start in sectors that give its partners one occupation (the
+            # weighted sectors of a point group, PARSEC_ORBITAL_GROUP_HYBRID): the engine raises, and the driver starts
+            # the calculation again in the sectors of the abelian group.
+            guard(start, "the semilocal start of the Fock loop")
         if start_criterion is not None and start.converged and fractional_start(start):
             start_note = (
                 f"partly filled levels after {start_iterations} iterations: the start goes on to "
@@ -1148,11 +1277,23 @@ def run_hybrid_scf(
             start_iterations += int(start.iterations)
         if recorded:
             mixer.seed(recorded[-1].pairs)
+        # An engine may move the Fock loop to other k-points after the start, with the system of those
+        # (PARSEC_HYBRID_KPOINT_WEDGE=auto: the irreducible wedge of an insulating start,
+        # parsec_python.SCF.hybrid_periodic.BlochExchange.after_start); unchanged otherwise.
+        after_start = getattr(engine, "after_start", None)
+        if callable(after_start):
+            system, start = after_start(system, start, callback=callback)
         sets = engine.orbital_sets(start)
         inner_start = engine.transition_warm_start(system, start)
         start_functional = definition.start_functional
     else:
         sets = tuple(carried)
+        # An engine may run the structure on the k-points of the orbitals carried over, with the system of those (a
+        # relaxation that took the deferred wedge of PARSEC_HYBRID_KPOINT_WEDGE=auto at its first structure,
+        # parsec_python.SCF.hybrid_periodic.BlochExchange.adopt_carried); unchanged otherwise.
+        adopt = getattr(engine, "adopt_carried", None)
+        if callable(adopt):
+            system = adopt(system, sets)
         inner_start = replace(warm_start, exchange_orbitals=None)
         start = None
         start_criterion = None
@@ -1172,6 +1313,8 @@ def run_hybrid_scf(
     operator_extrapolated = False
     applications = engine.exchange(sets, columns="all")
     operator = engine.fock_operator(sets, applications, fraction)
+    # dexx of this operator at its own orbitals (0 where the pair kernel is symmetric), removed from the next estimate.
+    bias = operator_bias(engine, operator, sets, fraction) if floor else 0.0
     if diis.enabled and start is not None:
         # Y_0 of the outer DIIS (Exx_Outer_Mixing): the start (its numbers; no copy before the gate).
         _observe(diis, engine, 0, sets, {})
@@ -1187,8 +1330,8 @@ def run_hybrid_scf(
     poisson_seconds += step_poisson
     exchange_seconds += step_seconds
     previous_energy = operator.reference_energy
-    # (A device engine may have built its solver beside the start.)
-    solver_name = engine.description
+    # The builds of the first operator (a device engine may have built its solver beside the start).
+    solver_name = solver_names.step()
     report(
         ExchangeLoopIteration(
             iteration=0,
@@ -1222,11 +1365,17 @@ def run_hybrid_scf(
     estimated_error = float("inf")
     inner = None
     exchange_energy = previous_energy
-    for outer in range(1, settings.max_iterations + 1):
+    # The last outer iteration allowed: Exx_Max_Iter, and again as many for the stability test of a spin-symmetric
+    # state from where it starts (RETURN_ITERATIONS to go back to that state, at least SETTLE_ITERATIONS after the
+    # first stop of its continuation on an estimated exchange error whose magnitude is not below the tolerance).
+    limit = settings.max_iterations
+    outer = 0
+    while outer < limit:
+        outer += 1
         # 2. The inner SCF with the operator fixed: at Convergence_Criterion, or
         # (Exx_Inner_Criterion: adaptive) at a share of its first residual
         # while the loop is far from converged; the last allowed one is exact.
-        share = None if outer == settings.max_iterations else criteria.share()
+        share = None if outer == limit else criteria.share()
         # An exact loop of the faster controls ends with its levels converged
         # at its last Hamiltonian (to Exx_Tolerance) once the loop has left the
         # path of the plain loop (a loose start or inner loop, a DIIS step):
@@ -1246,6 +1395,13 @@ def run_hybrid_scf(
         level_change = float(level_detail.get("level_change", 0.0))
         history.extend(inner.history)
         loops.append(_Timed(inner.timings))
+        if callable(guard):
+            # (the same test after every inner loop: a level that the exact exchange brings to the Fermi level)
+            try:
+                guard(inner, f"outer iteration {outer} of the Fock loop")
+            except Exception:
+                engine.release(operator)
+                raise
         sets = engine.orbital_sets(inner)
         # 3. E_x of the new orbitals with the operator of this loop (which is
         # then no longer needed), E_x of them with their own (occupied
@@ -1258,7 +1414,8 @@ def run_hybrid_scf(
         exchange_energy = float(sum(application.energy for application in occupied_applications))
         # E_x(P0) of the operator's own density matrix: the orbitals of the loop
         # before, or the natural orbitals of an extrapolated one (Exx_Outer_Mixing).
-        estimated_error = fraction * (2.0 * cross - operator_energy - exchange_energy)
+        # (less the operator's own estimate at its orbitals, PARSEC_FOCK_DEXX_FLOOR: 0 for an extrapolated one)
+        estimated_error = fraction * (2.0 * cross - operator_energy - exchange_energy) - bias
         energies = energies_with_exchange(inner.energies, exchange_energy)
         inner = replace(inner, energies=energies)
         # An inexact inner loop never ends the Fock loop: below the tolerance
@@ -1267,8 +1424,12 @@ def run_hybrid_scf(
         # before (an extrapolated one, Exx_Outer_Mixing, or the one a
         # rejected extrapolation went back to): the stop test is dexx of a
         # plain ACE of the orbitals before.
+        # The interpolated exchange of PARSEC_FOCK_ISDF is not exactly quadratic in the density matrix, so its dexx
+        # can fall below zero before the loop has converged: such a loop stops at |dexx| < Exx_Tolerance (as Quantum
+        # ESPRESSO's loop of an approximate exchange does), with a NOTE where dexx is negative.
+        interpolated = getattr(engine, "isdf", None) is not None
         converged = bool(
-            estimated_error < settings.tolerance
+            (abs(estimated_error) if interpolated else estimated_error) < settings.tolerance
             and inner.converged
             and criteria.tight(inner)
             and plain
@@ -1277,19 +1438,70 @@ def run_hybrid_scf(
         if inner_criterion is not None and inner_criterion > criteria.final:
             off_plain_path = True
         criteria.observe(inner, estimated_error)
-        last = converged or outer == settings.max_iterations
+        last = converged or outer == limit
+        # The stability test of a converged spin-symmetric state (parsec_python.SCF.fock_stability): the orbital sets
+        # of its displaced density matrix (the next operator), or after the test those of the copies of the
+        # symmetric state, where the displacement decayed or the continued state ended no lower.
+        special = None
+        returning = False
+        if stability.probing:
+            verdict = stability.observe(sets, outer)
+            if verdict != "stable" and last:
+                verdict = stability.decide(sets, float(energies.total), converged, outer, error=estimated_error)
+                if verdict == "continue":
+                    # The continuation stopped on an estimated exchange error whose magnitude is not below the
+                    # tolerance: plain steps on, until it is, up to SETTLE_ITERATIONS from its first such stop.
+                    last = False
+                    limit = max(limit, int(stability.settle_limit))
+            if verdict in ("stable", "return"):
+                special = stability.return_sets(engine, sets)
+                if special is not None:
+                    returning = True
+                    last = False
+                    limit = outer + RETURN_ITERATIONS
+                else:
+                    stability.abandon("the copies of its orbitals do not fit the device memory: the loop goes on from where it is")
+        elif converged and stability.waiting and (tested_result(inner) or stability.flip_armed):
+            # (a state with integer occupations: the spin-flip test of PARSEC_FOCK_SPIN_FLIP, which reads the levels of
+            # the inner loop and the grid of the system)
+            special = stability.start(engine, sets, float(energies.total), outer, result=inner, system=system)
+            if special is not None:
+                last = False
+                limit = outer + settings.max_iterations
+                # Plain steps: an extrapolation can be drawn to the saddle.
+                diis.clear()
+                diis.enabled = False
+                diis.rollback = None
         ranks: tuple[int, ...] = ()
         asymmetry = 0.0
         extrapolated = False
         note = ""
         if not last:
             built = None
-            if diis.enabled:
+            if special is not None:
+                spent = _spent(occupied_applications)
+                occupied_applications = None
+                # The copies of the symmetric state are a converged output of this loop: their operator is a plain one
+                # (it may end the loop, with its own bias) where they hold every level the exact exchange counts.
+                returned_plain = returning and stability.return_plain
+                built, special_bias = _operator_of_sets(engine, special, fraction, bias=floor and returned_plain)
+                special = None
+                note = stability.note
+                if built is None:
+                    # The build did not fit the devices: plain steps from the state as it is.
+                    stability.abandon(
+                        "the operator of the displaced density matrix could not be built (it does not fit the device "
+                        "memory, or its exchange matrix is not positive definite)"
+                    )
+                    occupied_applications = engine.exchange(sets)
+                else:
+                    special = True
+            elif diis.enabled:
                 # Exx_Outer_Mixing: diis -- an extrapolated density matrix where
                 # the guard of parsec_python.SCF.fock_diis lets it.
                 # The next loop is the last one Exx_Max_Iter allows: its operator
                 # must be the plain one, or it could not end the Fock loop.
-                final_next = outer + 1 >= settings.max_iterations
+                final_next = outer + 1 >= limit
                 _observe(
                     diis,
                     engine,
@@ -1328,17 +1540,30 @@ def run_hybrid_scf(
                 operator, applications = built
                 applications = [*applications, spent]
                 engine.drop_orbitals(sets, inner)
-                source = dict(proposal)
-                operator_extrapolated = back is None
-                extrapolated = operator_extrapolated
                 off_plain_path = True
-                if operator_extrapolated:
-                    diis.steps_taken += 1
-                plain = False
+                if special is not None:
+                    # The displaced (or copied) density matrix of the stability test.
+                    source = {}
+                    operator_extrapolated = False
+                    plain = returned_plain
+                    bias = special_bias
+                else:
+                    source = dict(proposal)
+                    operator_extrapolated = back is None
+                    extrapolated = operator_extrapolated
+                    if operator_extrapolated:
+                        diis.steps_taken += 1
+                    plain = False
+                    bias = 0.0
             else:
                 # 1'. The operator of the new orbitals: the empty columns too.
                 applications = engine.exchange(sets, known=occupied_applications, columns="all")
+                # The build consumed the occupied application (its W; on the device, the pooled full-grid block
+                # of sector orbitals, PARSEC_CUPY_EXCHANGE_POOL): no reference to it is kept through the next
+                # inner loop.
+                occupied_applications = None
                 operator = engine.fock_operator(sets, applications, fraction)
+                bias = operator_bias(engine, operator, sets, fraction) if floor else 0.0
                 engine.drop_orbitals(sets, inner)
                 source = {outer: 1.0}
                 operator_extrapolated = False
@@ -1350,6 +1575,11 @@ def run_hybrid_scf(
             )
         else:
             applications = occupied_applications
+        if interpolated and estimated_error < 0.0:
+            note = (note + "; " if note else "") + (
+                "NOTE: dexx is negative (the interpolated exchange of PARSEC_FOCK_ISDF is not exactly quadratic in "
+                "the density matrix): the loop stops at |dexx| below Exx_Tolerance"
+            )
         step_seconds = perf_counter() - step_started
         step_solves = sum(application.pair_solves for application in applications)
         step_poisson = sum(application.poisson_seconds for application in applications)
@@ -1374,7 +1604,8 @@ def run_hybrid_scf(
                 poisson_seconds=step_poisson,
                 exchange_seconds=step_seconds,
                 operator_ranks=ranks,
-                pair_solver=solver_name,
+                # The builds of this step (a pooled block may not fit a later one: the sector tiles).
+                pair_solver=solver_names.step(),
                 operator_asymmetry=asymmetry,
                 inner_criterion=inner_criterion,
                 mixer_seeds=0 if mixer is None else mixer.seed_count,
@@ -1389,7 +1620,31 @@ def run_hybrid_scf(
         previous_energy = exchange_energy
         inner_start = engine.next_warm_start(system, inner)
 
+    # An engine may report what the end of the Fock loop says about its route (a Fock loop of a k-point mesh that ends
+    # with partly filled states: a NOTE of the state it holds, on the wedge or on the time-reversal pairs, with the
+    # outer iteration at which it became unstable, parsec_python.SCF.hybrid_periodic.BlochExchange.after_loop);
+    # nothing of the result changes.
+    after_loop = getattr(engine, "after_loop", None)
+    if callable(after_loop) and inner is not None:
+        after_loop(system, inner, callback=callback, records=tuple(records))
     seconds = perf_counter() - started
+    final_occupations = _final_occupations(inner)
+    # (a negative dexx of the interpolated exchange is no instability: |dexx| is compared there)
+    absolute = getattr(engine, "isdf", None) is not None
+    diagnostics = fock_loop_diagnostics(records, final_occupations, absolute=absolute)
+    if stability.start_iteration is not None:
+        # The rise of dexx that the displacement of the stability test makes is not an instability of the loop: that
+        # is looked for before the test, the convergence after it.
+        diagnostics = {
+            **fock_loop_diagnostics(
+                [record for record in records if record.iteration > stability.start_iteration], final_occupations,
+                absolute=absolute,
+            ),
+            "instability": fock_loop_diagnostics(
+                [record for record in records if record.iteration <= stability.start_iteration], final_occupations,
+                absolute=absolute,
+            )["instability"],
+        }
     summary = FockLoopSummary(
         functional=definition.label,
         display_name=definition.display_name,
@@ -1403,12 +1658,14 @@ def run_hybrid_scf(
         tolerance=settings.tolerance,
         start_functional=start_functional,
         start_iterations=start_iterations,
-        pair_solver=solver_name,
+        pair_solver=solver_names.run(),
         pair_solves=pair_solves,
         poisson_seconds=poisson_seconds,
         exchange_seconds=exchange_seconds,
         seconds=seconds,
-        **fock_loop_diagnostics(records, _final_occupations(inner)),
+        spin_stability=stability.text,
+        spin_stability_ratio=stability.ratio,
+        **diagnostics,
     )
     return replace(
         inner,
@@ -1420,19 +1677,22 @@ def run_hybrid_scf(
     )
 
 
-def exchange_start_orbitals(result) -> tuple[OrbitalSet, ...] | None:
+def exchange_start_orbitals(result, system=None) -> tuple[OrbitalSet, ...] | None:
     """The orbitals of a hybrid result for the first operator of the next structure.
 
-    ``None`` for a result without a Fock loop.
+    ``None`` for a result without a Fock loop.  ``system`` (the system of ``result``) gives the Bloch factors of a
+    run on the irreducible wedge of its mesh their stars
+    (:func:`parsec_python.SCF.hybrid_periodic.result_stars`, ``PARSEC_HYBRID_KPOINT_FORCE_WEDGE``).
     """
 
     if getattr(result, "exact_exchange", None) is None:
         return None
     if getattr(result, "k_points", None) is not None:
         # Bloch factors of a periodic cell with k-points (parsec_python.SCF.hybrid_periodic).
-        from .hybrid_periodic import bloch_orbital_sets_of
+        from .hybrid_periodic import bloch_orbital_sets_of, result_stars
 
-        return bloch_orbital_sets_of(result)
+        stars = None if system is None else result_stars(system, result)
+        return bloch_orbital_sets_of(result, stars=stars)
     return orbital_sets_of(result)
 
 

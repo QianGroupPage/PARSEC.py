@@ -155,6 +155,30 @@ def force_report_lines(forces, output_level: int = 1, *, periodic: bool = False)
                 " =================================",
                 *_table(positions, dispersion),
             ]
+        # Python addition: the atomic tail of the Hartree boundary moves with
+        # the atoms (PARSEC_HARTREE_VARIATIONAL); PARSEC has no tail.
+        boundary = getattr(forces, "hartree_boundary", None)
+        if boundary is not None:
+            lines += [
+                "",
+                " Reporting Hartree boundary force components",
+                " ===========================================",
+                *_table(positions, boundary),
+            ]
+        # Python addition: the correction of the density gradient beside the nuclei moves with the atoms
+        # (PARSEC_GGA_NUCLEAR_GRADIENT); PARSEC has no such term.
+        nuclear = getattr(forces, "nuclear_gradient", None)
+        if nuclear is not None:
+            lines += [
+                "",
+                " Reporting nuclear-gradient XC force components",
+                " ==============================================",
+                *_table(positions, nuclear),
+            ]
+        # Python addition: a slab whose SCF took the derivative of its Hartree energy (PARSEC_HARTREE_VARIATIONAL)
+        variational = getattr(forces, "hartree_variational", None)
+        if variational:
+            lines += ["", f" Hartree potential of the SCF: (V_H + G^T rho)/2 (PARSEC_HARTREE_VARIATIONAL), {variational}"]
     lines += ["", " Coordinates, forces, torque", " ============================", ""]
     if forces.symmetry_operations > 1:
         if output_level == 1:

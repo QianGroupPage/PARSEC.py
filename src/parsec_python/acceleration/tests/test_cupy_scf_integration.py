@@ -78,12 +78,18 @@ def _fake_cupy():
 
 @contextmanager
 def _mock_cuda_runtime():
+    import os
+    from unittest.mock import patch
+
     previous_cupy = cupy_kernels._CUPY
     previous_sparse = cupy_kernels._CUPYX_SPARSE
     cupy_kernels._CUPY = _fake_cupy()
     cupy_kernels._CUPYX_SPARSE = sp
     try:
-        yield
+        # The stand-in runs array operations only: the random trial basis is drawn on the host
+        # (PARSEC_CUPY_DEVICE_RANDOM=0; the device draw, the default, is a raw kernel)
+        with patch.dict(os.environ, PARSEC_CUPY_DEVICE_RANDOM="0"):
+            yield
     finally:
         cupy_kernels._CUPY = previous_cupy
         cupy_kernels._CUPYX_SPARSE = previous_sparse

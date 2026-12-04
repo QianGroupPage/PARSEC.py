@@ -5163,6 +5163,8 @@ class LayoutStandInTests(unittest.TestCase):
         for name in RitzStandInTests.unset + ('PARSEC_CUPY_DISTRIBUTED_STATE_BLOCKS', 'PARSEC_CUPY_DISTRIBUTED_STATE_LAYOUT',
                                                'PARSEC_CUPY_DEVICE_RANDOM'):
             os.environ.pop(name, None)
+        # (the stand-in has no raw kernels: the random stream on the host, where the default draws it on the device)
+        os.environ['PARSEC_CUPY_DEVICE_RANDOM'] = '0'
         os.environ.update(RitzStandInTests.settings, **environment)
         stack.enter_context(made.cp.cuda.Device(0))
         return stack

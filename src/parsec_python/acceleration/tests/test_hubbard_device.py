@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -302,6 +304,11 @@ class DeviceTermTest(unittest.TestCase):
         )
         materialize_wavefunctions(system, result)
         expected = occupation_matrices(system.hubbard, result.wavefunctions, result.occupations)
+        average = system.hubbard_device.average
+        if average is not None:
+            # weighted sectors (PARSEC_LDAU_WEIGHTED_SECTORS): the matrices of the density the loop uses, averaged
+            # over the full group as that density is; the partners of the full-grid orbitals average to the same
+            expected = average.occupations(expected)
         np.testing.assert_allclose(sectors, expected, rtol=0.0, atol=1.0e-12)
 
     def test_sector_loop_converges_to_the_reference_state(self):
@@ -414,8 +421,14 @@ class RoutingTest(unittest.TestCase):
             problem = _parse(_ag_case(directory))
             with_j = _parse(_ag_case(directory, ag_line="ldaplusu_u 4.0 eV\nldaplusu_j 0.5 eV"))
             dispersion = _parse(_h2_case(directory))
-        with self.assertRaises(NotImplementedError):
+        # the ranks of the MPI runner take LDA+U under PARSEC_MPI_LDAU=auto (SCF/hubbard_mpi.py); off refuses it
+        with mock.patch.dict(os.environ, {"PARSEC_MPI_LDAU": "off"}):
+            with self.assertRaises(NotImplementedError):
+                _refuse_corrections(problem, is_periodic=False, mpi_context=object())
+        with mock.patch.dict(os.environ, {"PARSEC_MPI_LDAU": "auto"}):
             _refuse_corrections(problem, is_periodic=False, mpi_context=object())
+            with self.assertRaises(NotImplementedError):
+                _refuse_corrections(with_j, is_periodic=False, mpi_context=object())
         with self.assertRaises(NotImplementedError):
             _refuse_corrections(with_j, is_periodic=True, mpi_context=None)
         # A bulk cell at the Gamma point runs on the accelerated driver.

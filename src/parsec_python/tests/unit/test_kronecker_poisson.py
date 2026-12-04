@@ -265,6 +265,25 @@ class ScreenedKernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "split"):
             KroneckerPoisson(self.grid, kernel="erf", omega=omega, screening="spectral", weights=(1.0, 0.5))
 
+    def test_the_threads_of_the_setup_keep_the_bits_of_one(self) -> None:
+        # The exterior tails and the face corrections of the split treatment, on several threads (slices of the box,
+        # planes of a face) and on one, with convolutions of one and of several columns.
+        from unittest import mock
+
+        from parsec_python.Hartree import kronecker
+
+        def plans(threads: int, memory: int):
+            with mock.patch.object(kronecker, "plan_threads", lambda points: threads):
+                solver = KroneckerPoisson(self.grid, kernel="erfc", omega=0.11, batch_memory=memory)
+            return solver.plan
+
+        for memory in (1 << 30, 3 * 8 * 46**3 * 3):
+            one, several = plans(1, memory), plans(5, memory)
+            self.assertEqual(one.exterior_tail.tobytes(), several.exterior_tail.tobytes())
+            self.assertEqual(one.faces[0][1].tobytes(), several.faces[0][1].tobytes())
+        self.assertTrue(several.exterior_tail.flags.c_contiguous)
+        self.assertEqual(several.exterior_tail.shape, (100, self.grid.size))
+
     def test_spectral_function_on_the_box_misses_the_isolated_boundary(self) -> None:
         _, erfc_exact = densities_and_potentials(self.grid.coordinates, "erfc", 0.11)
         spectral = KroneckerPoisson(

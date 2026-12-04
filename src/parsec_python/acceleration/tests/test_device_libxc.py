@@ -283,7 +283,9 @@ class DeviceLibxcSCFTests(unittest.TestCase):
             reference, system, accelerated, _ = self.inputs.both(problem, symmetry=symmetry)
             self.assertTrue(reference.converged and accelerated.converged)
             self.assertAlmostEqual(accelerated.energies.total, reference.energies.total, delta=tolerance, msg=symmetry)
-            np.testing.assert_allclose(accelerated.eigenvalues, reference.eigenvalues, atol=1e-6)
+            # (the weighted sectors of D4h, PARSEC_ORBITAL_GROUP_LIBXC=auto, list every partner of the last level)
+            count = np.asarray(reference.eigenvalues).size
+            np.testing.assert_allclose(accelerated.eigenvalues[:count], reference.eigenvalues, atol=1e-6)
 
     def test_spin_polarized_atom(self) -> None:
         for sectors in ("off", "auto"):
@@ -315,31 +317,44 @@ class DeviceLibxcSCFTests(unittest.TestCase):
 
     def test_meta_gga_hybrid_on_the_device_fock_loop(self) -> None:
         # TPSSh: the device Fock loop with meta-GGA inner loops (the orbital term and the exchange
-        # in the device Hamiltonians, libxc's meta-GGA on CuPy arrays) = the reference path.
+        # in the device Hamiltonians, libxc's meta-GGA on CuPy arrays) = the reference path.  On the tables of the
+        # file (PARSEC_LOCAL_FILTER=off): the TPSS SCF of this H2 in a sphere of 5 bohr is on the edge of convergence
+        # (both routes stall at residuals of 1e-4 to 1e-3 at h 0.35 on either table, and at h 0.5 on the tables
+        # filtered to the grid, the default), and the test compares the routes, not the tables.
+        import os
+        from unittest import mock
+
         from parsec_python.acceleration.tests.test_hybrid_device import TIGHT
 
-        for symmetry, tolerance, extra, species, states, atoms in (
-            ("off", 1e-9, "", "", 3, None),
-            ("auto", 1e-8, "", "", 3, None),
-            ("auto", 1e-8, "Spin_Polarization: .true.\n", "Initial_Spin_Polarization: 1.0\n", 2, "  0.0 0.0 0.0\n"),
-        ):
-            problem = self.problem(
-                "LibXC_Functional: hyb_mgga_xc_tpssh\n",
-                states=states,
-                atoms=atoms,
-                species=species,
-                extra=extra + TIGHT,
-            )
-            reference, _, accelerated, _ = self.inputs.both(problem, symmetry=symmetry)
-            label = (symmetry, bool(extra))
-            self.assertTrue(reference.converged and accelerated.converged, label)
-            self.assertAlmostEqual(accelerated.energies.total, reference.energies.total, delta=tolerance, msg=label)
-            self.assertAlmostEqual(
-                accelerated.exact_exchange.exchange_energy,
-                reference.exact_exchange.exchange_energy,
-                delta=1e-6,
-                msg=label,
-            )
+        # The density form (PARSEC_META_GGA_WEIZSAECKER_EDGE=off, the default form of TPSSh before) and the orbital
+        # form with its edge at tau_W (the default): the totals within the tolerance, the exact exchange of the
+        # orbital form within 5e-6 Ry (1.3e-6 apart in the sectors on an A100: H2 is one orbital, every point at the
+        # edge, and the exchange, linear in the orbitals' error, follows the inner loops' criteria).
+        for edge, exchange_tolerance in (("off", 1e-6), ("auto", 5e-6)):
+            for symmetry, tolerance, extra, species, states, atoms in (
+                ("off", 1e-9, "", "", 3, None),
+                ("auto", 1e-8, "", "", 3, None),
+                ("auto", 1e-8, "Spin_Polarization: .true.\n", "Initial_Spin_Polarization: 1.0\n", 2, "  0.0 0.0 0.0\n"),
+            ):
+                problem = self.problem(
+                    "LibXC_Functional: hyb_mgga_xc_tpssh\n",
+                    states=states,
+                    atoms=atoms,
+                    species=species,
+                    extra=extra + TIGHT,
+                )
+                environment = {"PARSEC_LOCAL_FILTER": "off", "PARSEC_META_GGA_WEIZSAECKER_EDGE": edge}
+                with mock.patch.dict(os.environ, environment):
+                    reference, _, accelerated, _ = self.inputs.both(problem, symmetry=symmetry)
+                label = (edge, symmetry, bool(extra))
+                self.assertTrue(reference.converged and accelerated.converged, label)
+                self.assertAlmostEqual(accelerated.energies.total, reference.energies.total, delta=tolerance, msg=label)
+                self.assertAlmostEqual(
+                    accelerated.exact_exchange.exchange_energy,
+                    reference.exact_exchange.exchange_energy,
+                    delta=exchange_tolerance,
+                    msg=label,
+                )
 
     def test_meta_gga_hybrid_in_the_orbital_form_on_the_device(self) -> None:
         # r2SCAN0 with PARSEC_META_GGA_GRADIENT=orbital: W of the orbital form and the exchange

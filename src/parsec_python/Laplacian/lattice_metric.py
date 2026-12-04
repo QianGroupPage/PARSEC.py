@@ -70,6 +70,35 @@ def second_derivative_plan(step_vectors: np.ndarray) -> SecondDerivativePlan:
     if not oblique:
         return SecondDerivativePlan(diagonal, (), ())
 
+    from .nonorthogonal import LAPLACIAN_DIRECTIONS_ENV, given_directions_problem, laplacian_directions_setting
+
+    given = laplacian_directions_setting()
+    if given is not None:
+        # PARSEC_LAPLACIAN_DIRECTIONS: the directions of the input, their weights solved from this metric
+        chosen = [np.array(d, dtype=int) for d in given]
+        matrix = _pair_matrix(chosen)
+        mixed = np.array([metric[i, j] for i, j in _PAIRS])
+        weights, *_ = np.linalg.lstsq(matrix, mixed, rcond=None)
+        if float(np.max(np.abs(matrix @ weights - mixed))) > 1.0e-10 * float(np.max(diagonal)) or (
+            len(chosen) == 3 and abs(np.linalg.det(matrix)) < _DETERMINANT_TOLERANCE
+        ):
+            raise ValueError(
+                f"{LAPLACIAN_DIRECTIONS_ENV}: the directions {list(given)} do not remove the mixed derivatives of this "
+                "grid (their second differences do not span them)"
+            )
+        axial = diagonal.copy()
+        for direction, weight in zip(chosen, weights):
+            axial -= weight * direction.astype(float) ** 2
+        refused = given_directions_problem(axial, given, weights, scale=float(np.max(diagonal)))
+        if refused is not None:
+            raise ValueError(f"{LAPLACIAN_DIRECTIONS_ENV}: the directions {list(given)} on this grid: {refused}")
+        keep = np.abs(weights) > _WEIGHT_TOLERANCE * float(np.max(diagonal))
+        return SecondDerivativePlan(
+            axial,
+            tuple(tuple(int(v) for v in d) for d, k in zip(chosen, keep) if k),
+            tuple(float(w) for w, k in zip(weights, keep) if k),
+        )
+
     if len(oblique) == 1:
         i, j = oblique[0]
         sign = 1 if metric[i, j] > 0.0 else -1

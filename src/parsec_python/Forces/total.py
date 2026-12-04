@@ -69,12 +69,20 @@ class ForceResult:
     # A periodic cell (``forcnloc.f90`` with ``is_pbc``): the ion-ion term is
     # the Ewald force, and no torque is reported.
     periodic: bool = False
+    # The term of the correction of the density gradient of a gradient functional near the nuclei
+    # (PARSEC_GGA_NUCLEAR_GRADIENT, parsec_python.V_xc.nuclear_gradient), Ry/bohr; ``None`` without it.
+    nuclear_gradient: np.ndarray | None = None
     # The spin-orbit term of a spinor calculation (``forcso`` of
     # ``soforc.F90``), Ry/bohr; ``None`` without spin-orbit coupling.
     spin_orbit: np.ndarray | None = None
     # FDET (PARSEC 1.5, forcnloc.F90:869-875): the net force is not removed,
     # ``total`` is ``symmetrized``.
     net_force_kept: bool = False
+    # The explicit term of the atomic tail of the Hartree boundary of a
+    # cluster (Ry/bohr) where the SCF took the potential of the Hartree
+    # energy (Hartree.variational, PARSEC_HARTREE_VARIATIONAL); ``None``
+    # without it.
+    hartree_boundary: np.ndarray | None = None
 
     @property
     def local_with_ion_ion(self) -> np.ndarray:
@@ -105,6 +113,8 @@ def assemble_forces(
     spin_orbit: np.ndarray | None = None,
     keep_torque: bool = False,
     keep_net_force: bool = False,
+    hartree_boundary: np.ndarray | None = None,
+    nuclear_gradient: np.ndarray | None = None,
 ) -> ForceResult:
     """Combine the force terms as ``forcnloc.f90`` does at its end.
 
@@ -117,9 +127,17 @@ def assemble_forces(
     keep the value of the symmetrized forces (``keep_torque``), which their
     report does not print.  ``keep_net_force`` (FDET) keeps the net force in
     ``total``, as ``forcnloc.F90:869-875`` does with ``fex_is``.
+    ``hartree_boundary`` is the explicit term of the atomic tail of a
+    cluster's Hartree boundary (:func:`parsec_python.Hartree.variational.hartree_tail_forces`).
+    ``nuclear_gradient`` is the term of the correction of the density gradient near the nuclei
+    (:func:`parsec_python.V_xc.nuclear_gradient.correction_forces`).
     """
 
     unsymmetrized = ion_ion + local.total + nonlocal_pseudopotential
+    if nuclear_gradient is not None:
+        unsymmetrized = unsymmetrized + nuclear_gradient
+    if hartree_boundary is not None:
+        unsymmetrized = unsymmetrized + hartree_boundary
     if spin_orbit is not None:
         unsymmetrized = unsymmetrized + spin_orbit
     if hubbard is not None:
@@ -155,6 +173,8 @@ def assemble_forces(
         periodic=periodic,
         spin_orbit=spin_orbit,
         **({"net_force_kept": True} if keep_net_force else {}),
+        **({} if hartree_boundary is None else {"hartree_boundary": hartree_boundary}),
+        **({} if nuclear_gradient is None else {"nuclear_gradient": nuclear_gradient}),
     )
 
 
@@ -257,6 +277,10 @@ def compute_forces(
         operations = None
     elif operations is None:
         operations = atom_symmetry_operations(atoms)
+    from ..Hartree.variational import hartree_tail_forces
+
+    # The atomic tail of the boundary moves with the atoms (PARSEC_HARTREE_VARIATIONAL).
+    tail_term = hartree_tail_forces(system, result)
     return assemble_forces(
         positions,
         repulsion,
@@ -267,6 +291,7 @@ def compute_forces(
         point_charge=charged,
         **correction_forces(system, result),
         **({"keep_net_force": True} if embedded else {}),
+        **({} if tail_term is None else {"hartree_boundary": tail_term}),
     )
 
 
@@ -300,14 +325,20 @@ def embedding_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, bool
 
 
 def correction_forces(system, result) -> dict[str, np.ndarray]:
-    """The LDA+U and TS force terms of a result, by their field names.
+    """The LDA+U, TS and nuclear-gradient force terms of a result, by their field names.
 
-    Empty without LDA+U and without a TS correction, so the call of
+    Empty without LDA+U, without a TS correction and under
+    ``PARSEC_GGA_NUCLEAR_GRADIENT=off``, so the call of
     :func:`assemble_forces` stays what it was.  The TS forces are those of
     the correction of the converged density (an unconverged loop has none).
     """
 
     terms: dict[str, np.ndarray] = {}
+    from ..V_xc.nuclear_gradient import correction_forces as nuclear_gradient_forces
+
+    nuclear = nuclear_gradient_forces(system, result)
+    if nuclear is not None:
+        terms["nuclear_gradient"] = nuclear
     if getattr(system, "hubbard", None) is not None:
         from .hubbard_force import hubbard_forces
 
@@ -347,7 +378,8 @@ def compute_spinor_forces(
     spin-polarized case: the total density, the spin-averaged exchange-correlation potential for the core correction and
     the last ``V_out - V_in`` of the spin-averaged potential for the SCF residual.  The nonlocal term is the force of
     the Kleinman-Bylander projectors on both spin components plus that of the spin-orbit projectors
-    (:mod:`parsec_python.Forces.spin_orbit`); each spinor state holds ``occupation`` electrons.
+    (:mod:`parsec_python.Forces.spin_orbit`); each spinor state holds ``occupation`` electrons.  With
+    ``Van_Der_Waals`` the TS term of the result is added (:func:`correction_forces`).
 
     Averaging over the point group of the atoms (``symmetrize``) is valid only where the magnetization does not break
     that symmetry, so it is off unless asked for; the net force is removed in any case.
@@ -394,6 +426,9 @@ def compute_spinor_forces(
         operations = None
     elif operations is None:
         operations = atom_symmetry_operations(atoms)
+    from ..Hartree.variational import hartree_tail_forces
+
+    tail_term = hartree_tail_forces(system, result)
     return assemble_forces(
         positions,
         repulsion,
@@ -401,6 +436,9 @@ def compute_spinor_forces(
         separable,
         operations,
         seconds=perf_counter() - started,
+        # the TS term, as Forces.spin_orbit_fortran.compute_spin_orbit_forces adds it (LDA+U is refused with spinors)
+        **correction_forces(system, result),
+        **({} if tail_term is None else {"hartree_boundary": tail_term}),
     )
 
 
@@ -421,7 +459,12 @@ def compute_periodic_forces(
     symmetry operations of the atoms to average over (none by default: the Gamma-only periodic path does not
     reduce the grid by symmetry).  A k-point run on the irreducible wedge of a Monkhorst-Pack mesh (the problem
     carries the group of :func:`parsec_python.Forces.periodic.reduced_kpoint_operations`, ``PARSEC_KPOINT_FORCE_WEDGE``)
-    has its nonlocal force completed over that group and, unless ``operations`` are given, the total averaged over it.
+    has its nonlocal force completed over that group and, unless ``operations`` are given, the total averaged over it
+    (over the larger ``force_space_group`` the problem carries for a wedge that keeps the finite-difference operators of
+    an oblique grid, ``PARSEC_KPOINT_FORCE_GROUP=crystal``); its density is averaged over the group, so its local
+    terms are those of one atom per orbit turned onto the others (:func:`_periodic_local_terms`,
+    ``PARSEC_PERIODIC_LOCAL_ORBITS``).  ``phase_seconds`` holds the seconds of the
+    local terms (``local``) and, for the orbits, ``local_representatives`` and ``local_site_asymmetry`` (Ry/bohr).
     """
 
     from time import perf_counter
@@ -433,9 +476,18 @@ def compute_periodic_forces(
     lattice = np.asarray(system.input.periodic_cell.lattice_vectors, dtype=np.float64)
 
     repulsion = ewald_ion_ion_forces(atoms, system.pseudopotentials, lattice)
-    local = periodic_local_forces(
-        system.grid, atoms, system.pseudopotentials, specifications, lattice, result.density, result.xc_potential
-    )
+    completion = None
+    if getattr(result, "k_points", None) is not None:
+        from .periodic import reduced_kpoint_operations
+
+        completion = reduced_kpoint_operations(system, result)
+    mark = perf_counter()
+    local, orbits = _periodic_local_terms(system, atoms, specifications, lattice, result, completion)
+    clock = {"local": perf_counter() - mark}
+    if orbits is not None:
+        # one atom per orbit of the wedge's group (Ry/bohr, not seconds: the asymmetry of the checked atoms)
+        clock["local_representatives"] = float(orbits["representatives"])
+        clock["local_site_asymmetry"] = float(orbits["site_asymmetry"])
     if getattr(result, "k_points", None) is not None:
         # a k-point run does not keep its eigenvectors: the term was accumulated from them at the end of the SCF
         if result.nonlocal_forces is None:
@@ -443,9 +495,6 @@ def compute_periodic_forces(
                 "a k-point result needs its nonlocal forces from the SCF step: run it with compute_forces=True"
             )
         separable = np.asarray(result.nonlocal_forces, dtype=np.float64)
-        from .periodic import reduced_kpoint_operations
-
-        completion = reduced_kpoint_operations(system, result)
         if completion is not None:
             # An irreducible wedge (PARSEC_KPOINT_FORCE_WEDGE): its points stand for their stars, so the nonlocal
             # force of the wedge is averaged over its group, and the total over the same operations, which keeps the
@@ -453,6 +502,20 @@ def compute_periodic_forces(
             separable = symmetrize_forces(separable, completion)
             if operations is None:
                 operations = completion
+                averaged = getattr(system.input, "force_space_group", None)
+                if averaged is not None:
+                    # PARSEC_KPOINT_FORCE_GROUP=crystal: a wedge of the operations that keep the finite-difference
+                    # operators of an oblique grid; the total is averaged over every operation that maps the grid and
+                    # the mesh onto themselves (SinglePointInput.force_space_group), the group of the converged forces
+                    from .periodic import space_group_symmetry_operations
+
+                    operations = space_group_symmetry_operations(system.atoms, lattice, averaged)
+        elif operations is None and getattr(system.input, "force_space_group", None) is not None:
+            # the whole mesh of a structure whose operations all change the finite-difference operators of an oblique
+            # grid (PARSEC_KPOINT_FORCE_GROUP=crystal): the total averaged over them
+            from .periodic import space_group_symmetry_operations
+
+            operations = space_group_symmetry_operations(system.atoms, lattice, system.input.force_space_group)
     else:
         gradients = build_periodic_projector_gradients(
             system.grid, atoms, system.pseudopotentials, specifications, lattice
@@ -471,8 +534,42 @@ def compute_periodic_forces(
         separable,
         operations,
         seconds=perf_counter() - started,
+        phase_seconds=clock,
         periodic=True,
+        # the LDA+U and TS terms, as Forces.periodic.compute_periodic_forces adds them
+        **correction_forces(system, result),
     )
+
+
+def _periodic_local_terms(system, atoms, specifications, lattice, result, operations):
+    """``(local terms, details)`` of :func:`compute_periodic_forces`.
+
+    A run whose density is averaged over the group ``operations`` (the irreducible wedge of a k-point mesh: the
+    ``density_symmetry`` of the system, with the operations of
+    :func:`parsec_python.Forces.periodic.reduced_kpoint_operations`) has equivariant local forces: under
+    ``PARSEC_PERIODIC_LOCAL_ORBITS=auto`` they are summed for one atom per orbit and turned onto the others
+    (:func:`parsec_python.acceleration.Forces.periodic_local.orbit_local_forces`, which returns ``details``); every
+    other run, and ``off``, sums every atom (``details`` ``None``).  The values agree to round-off.
+    """
+
+    from .periodic import core_force_xc
+
+    # the potential of the core term with the average potshift removed (PARSEC_CORE_FORCE_XC)
+    fields = (
+        system.pseudopotentials,
+        specifications,
+        lattice,
+        result.density,
+        core_force_xc(system, result, result.xc_potential),
+    )
+    if operations is not None and len(operations) > 1 and getattr(system, "density_symmetry", None) is not None:
+        from ..acceleration.Forces.periodic_local import orbit_local_forces, periodic_local_orbits_setting
+
+        if periodic_local_orbits_setting() == "auto":
+            return orbit_local_forces(
+                lambda chosen: periodic_local_forces(system.grid, chosen, *fields), atoms, operations
+            )
+    return periodic_local_forces(system.grid, atoms, *fields), None
 
 
 __all__ = [

@@ -175,6 +175,24 @@ class ScanPointwiseTests(unittest.TestCase):
         self.assertEqual(off[0][1], on[0][1])
         self.assertEqual(on[2][0], 0.0)
 
+    def test_scalars_give_the_values_of_arrays(self) -> None:
+        # Python floats and 0-d arrays (whose density mask is a numpy.bool_) as one-element arrays, and a density
+        # below the threshold as zeros.
+        functional = NativeScan()
+        for rho, sigma, tau in ((0.1, 0.01, 0.05), (1e-20, 0.0, 0.0)):
+            arrays = functional.unpolarized(np.array([rho]), np.array([sigma]), np.array([tau]))
+            for scalars in ((rho, sigma, tau), tuple(np.float64(value) for value in (rho, sigma, tau)),
+                            tuple(np.array(value) for value in (rho, sigma, tau))):
+                values = functional.unpolarized(*scalars)
+                for value, expected in zip(values[:4], arrays[:4]):
+                    self.assertEqual(float(np.asarray(value).reshape(-1)[0]), float(expected[0]), scalars)
+        spin = (0.06, 0.04, 0.004, 0.001, 0.003, 0.03, 0.02)
+        arrays = functional.polarized(*(np.array([value]) for value in spin))
+        for scalars in (spin, tuple(np.array(value) for value in spin)):
+            values = functional.polarized(*scalars)
+            for value, expected in zip(values[:8], arrays[:8]):
+                self.assertEqual(float(np.asarray(value).reshape(-1)[0]), float(expected[0]))
+
     def test_two_equal_channels_are_the_unpolarized_functional(self) -> None:
         rho, sigma, tau = (np.asarray(values) for values in reference.UNPOLARIZED_INPUTS)
         functional = NativeScan()
@@ -381,8 +399,10 @@ class GridLayerTests(unittest.TestCase):
 
     def test_gradient_form_follows_the_smoothness_at_tau_w(self) -> None:
         # The orbital form puts one-orbital regions at tau = tau_W: auto takes
-        # it for functionals smooth there and the density form for a kink
-        # (an evaluator floored at tau_W, TPSS-type correlation).
+        # it for functionals smooth there and, under
+        # PARSEC_META_GGA_WEIZSAECKER_EDGE=off, the density form for a kink
+        # (an evaluator floored at tau_W, TPSS-type correlation; the edge's own
+        # rule: tests/unit/test_meta_gga_weizsaecker_edge.py).
         from types import SimpleNamespace
         from unittest import mock
 
@@ -407,7 +427,9 @@ class GridLayerTests(unittest.TestCase):
 
         self.assertFalse(module.smooth_at_weizsaecker(Clamped()))
         settings = SimpleNamespace(xc_functional="scan")
-        with mock.patch.dict("os.environ", {"PARSEC_META_GGA_GRADIENT": "auto"}):
+        with mock.patch.dict(
+            "os.environ", {"PARSEC_META_GGA_GRADIENT": "auto", "PARSEC_META_GGA_WEIZSAECKER_EDGE": "off"}
+        ):
             self.assertEqual(module.meta_gga_gradient_form(settings)[0], "orbital")
             with mock.patch.object(module, "meta_gga_evaluator", lambda _: floored):
                 module._GRADIENT_FORMS.clear()

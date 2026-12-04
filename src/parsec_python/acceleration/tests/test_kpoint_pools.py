@@ -124,6 +124,14 @@ class ColumnEigensolverTests(unittest.TestCase):
     def test_block_route_converged_first_solve(self) -> None:
         self._assert(_check("eigensolver", "chebdav", "2", "2", "route=block"), (2,))
 
+    def test_start_from_the_vectors_of_a_smaller_basis(self) -> None:
+        # PARSEC_KPOINT_SECTOR_WARM_GROWTH on the pools: the former basis laid out over the ranks as the leading
+        # columns of the new one gives the one-device solver's start (which moves the levels from a random one)
+        for route in ("rows", "block"):
+            report = _check("start", "1,2,3", f"route={route}")
+            self._assert(report, (1, 2, 3))
+            self.assertGreater(report["moved"], 1.0e-10)
+
 
 def _diamond(dimension: int, working: int):
     """The memory of a diamond cell of ``dimension`` points and ``working`` states (18 points per edge)."""
@@ -138,6 +146,13 @@ class ProjectorBuildTests(unittest.TestCase):
             self.assertTrue(result["signs"])
             # the ranks of the pool decide together whether they build (one of them lacking the projectors)
             self.assertEqual(result["any"], [True, False])
+
+    def test_the_spin_orbit_pairs_dealt_over_the_pool_give_the_whole_build(self) -> None:
+        report = _check("spin_orbit_projectors", "2")
+        self.assertEqual(report["atoms"], [0, 1])
+        for result in report["ranks"]:
+            self.assertTrue(result["same"])
+            self.assertEqual(result["atoms"], [0, 1])
 
 
 class PoolPlanTests(unittest.TestCase):
@@ -370,6 +385,20 @@ class SizePlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 assignment_mode()
 
+    def test_the_spinor_pools_setting(self) -> None:
+        # PARSEC_MPI_SPINOR_POOLS: auto (the default) or off; another value is an error (checked when an MPI run starts)
+        from unittest.mock import patch
+
+        from parsec_python.acceleration.SCF.kpoint_pools import mpi_spinor_pools_setting
+
+        with patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": ""}):
+            self.assertEqual(mpi_spinor_pools_setting(), "auto")
+        with patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "OFF"}):
+            self.assertEqual(mpi_spinor_pools_setting(), "off")
+        with patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "rows"}):
+            with self.assertRaises(ValueError):
+                mpi_spinor_pools_setting()
+
 
 class GeneralizedRitzTests(unittest.TestCase):
     def test_the_whitened_problem_and_its_audit(self) -> None:
@@ -399,6 +428,59 @@ class GeneralizedRitzTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"PARSEC_KPOINT_GENERALIZED_RITZ": "yes"}):
             with self.assertRaises(ValueError):
                 generalized_ritz_setting()
+
+    def _rows_route_solves(self, routes: str, refuse: bool = False, steps: int = 3):
+        """A first solve and SUBSPACE steps of the rows route on a pool of one rank (PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES)."""
+        import contextlib
+        from types import SimpleNamespace
+
+        from parsec_python.Eigensolvers.eigval import EigvalSettings
+        from parsec_python.acceleration.Eigensolvers import chebff_columns
+
+        class Dense:
+            def __init__(self, matrix):
+                self.matrix, self.shape = matrix, matrix.shape
+
+            def apply(self, block):
+                return self.matrix @ block
+
+        rng = np.random.default_rng(83)
+        size = 300
+        values = np.concatenate([np.linspace(-2.0, 0.0, 70), np.linspace(0.2, 30.0, size - 70)])
+        q, _ = np.linalg.qr(rng.normal(size=(size, size)) + 1j * rng.normal(size=(size, size)))
+        operator = Dense((q * values) @ q.conj().T)
+        group = chebff_columns.ColumnGroup(SimpleNamespace(rank=0, size=1), np, transport="host")
+        settings = EigvalSettings(safety_buffer=8)
+        patch = (unittest.mock.patch.object(chebff_columns, "_whitened_ritz", return_value=None)
+                 if refuse else contextlib.nullcontext())
+        results = []
+        with unittest.mock.patch.dict(os.environ, {"PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES": routes}), patch:
+            result = chebff_columns.solve_column_eigval(operator, 40, settings=settings, group=group, xp=np, route="rows")
+            results.append(result)
+            for _ in range(steps):
+                operator.matrix = operator.matrix + 1.0e-3 * np.diag(np.sin(np.arange(size)))
+                result = chebff_columns.solve_column_eigval(
+                    operator, 40, settings=settings, group=group, state=result.state, xp=np, route="rows"
+                )
+                results.append(result)
+        return results
+
+    def test_the_rows_route_takes_the_generalized_step(self) -> None:
+        former = self._rows_route_solves("block")
+        new = self._rows_route_solves("all")
+        for old, current in zip(former, new):
+            np.testing.assert_allclose(current.eigenvalues, old.eigenvalues, rtol=0.0, atol=1.0e-12)
+            np.testing.assert_allclose(current.residual_norms, old.residual_norms, rtol=0.0, atol=1.0e-12)
+            self.assertNotIn("generalized_ritz_passes", old.stats)
+        for current in new[1:]:
+            self.assertEqual(current.stats.get("generalized_ritz_passes"), 1.0)
+            self.assertNotIn("orthonormalize_seconds", current.stats)
+        # a pass the audit refuses is the pass of before, bit for bit
+        refused = self._rows_route_solves("all", refuse=True)
+        for old, current in zip(former, refused):
+            np.testing.assert_array_equal(current.eigenvalues, old.eigenvalues)
+            np.testing.assert_array_equal(current.vectors, old.vectors)
+        self.assertEqual(refused[-1].stats.get("generalized_ritz_fallbacks"), 1.0)
 
 
 class ResidualKernelTests(unittest.TestCase):
@@ -506,6 +588,161 @@ class PooledSCFTests(unittest.TestCase):
                 for result in report["pooled"][1:]:  # the replicated drivers agree bit for bit
                     self.assertEqual(result["forces"], report["pooled"][0]["forces"])
 
+    def test_spinor_drivers_on_pools(self) -> None:
+        # the spin-orbit loops (also with collinear spin) and the non-collinear loop of two Au atoms at two k-points with
+        # their spinors on the pools (PARSEC_MPI_SPINOR_POOLS=auto): the energy, the nonlocal force summed by the ranks
+        # over their columns and the moments of the states placed by their columns, against one process; one pool of
+        # several ranks and pools of one rank
+        for name, ranks, pools, forces in (
+            ("soc", 2, 1, "forces"),
+            ("soc", 2, 2, "forces"),
+            ("soc_spin_polarized", 3, 1, "forces"),
+            ("noncollinear", 3, 2, "forces"),
+            ("noncollinear", 2, 1, "none"),
+            # (three pools asked for two tasks: cut to two with a NOTE, as the row-distributed solver ignored the count)
+            ("soc", 3, 3, "none"),
+        ):
+            report = _check("spinor", name, str(ranks), str(pools), forces)
+            serial = report["serial"]
+            self.assertEqual(report["solvers"], ["MPIPoolKPointSolver"])
+            # the projectors of a k-point built by the ranks of its pool together (the two atoms dealt where the pool has
+            # two ranks; whole in a pool of one rank or of more ranks than atoms)
+            made = min(pools, 2)  # (pools of the two k-points)
+            self.assertTrue(report["pool_builds"])
+            self.assertLessEqual(set(report["pool_builds"]), {ranks // made, -(-ranks // made)}, (name, ranks, pools))
+            self.assertTrue(serial["converged"])
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
+                self.assertEqual(result["iterations"], serial["iterations"])
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
+                # (the moments of the states of a Kramers pair at Gamma depend on the basis of the pair: their sum)
+                self.assertAlmostEqual(sum(result["moments"]), sum(serial["moments"]), delta=1.0e-9)
+                self.assertEqual(len(result["moments"]), len(serial["moments"]))
+                if forces == "forces":
+                    self.assertGreater(float(np.max(np.abs(serial["forces"]))), 1.0e-2)
+                    np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=1.0e-9)
+                else:
+                    self.assertIsNone(result["forces"])
+            for result in report["pooled"][1:]:  # the replicated drivers agree bit for bit
+                self.assertEqual(result["energy"], report["pooled"][0]["energy"])
+                self.assertEqual(result["forces"], report["pooled"][0]["forces"])
+
+    def test_fortran_spinor_forces_on_pools(self) -> None:
+        # the forces of the Fortran-derived routines (Forces.spin_orbit_fortran): the Kleinman-Bylander and spin-orbit
+        # terms summed by the ranks over their columns in the last step (compute_forces "fortran") against those of
+        # the spinors of every k-point that one process keeps; also with k-points of unequal weights (a mesh reduced by
+        # its group), each force weighted by its own k-point's weight
+        for name, ranks, pools, weights in (
+            ("soc", 2, 1, "equal"),
+            ("noncollinear", 3, 2, "equal"),
+            ("noncollinear", 2, 1, "unequal"),
+            ("soc_spin_polarized", 2, 1, "unequal"),
+        ):
+            report = _check("spinor", name, str(ranks), str(pools), "forces", "fortran", weights)
+            serial = report["serial"]
+            self.assertGreater(float(np.max(np.abs(serial["forces"]))), 1.0e-2)
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
+                np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=1.0e-9)
+
+    def test_fortran_kpoint_forces_on_pools(self) -> None:
+        # the forces of the Fortran-derived routines (Forces.periodic) of the scalar and the collinear spin k-point
+        # loops: the nonlocal force summed by the ranks over their columns in the last step (compute_forces "fortran")
+        # against the orbitals of every k-point that one process keeps; k-points of unequal weights, and the sectors of
+        # the k-points as the tasks of the pools
+        for name, ranks, pools, flags in (
+            ("scalar", 2, 1, ()),
+            ("spin_polarized", 3, 2, ()),
+            ("spin_polarized", 2, 1, ("unequal",)),
+            ("spin_polarized", 3, 3, ("sectors",)),
+        ):
+            report = _check("fortranforces", name, str(ranks), str(pools), *flags)
+            serial = report["serial"]
+            self.assertTrue(serial["converged"])
+            self.assertGreater(float(np.max(np.abs(serial["forces"]))), 1.0e-2)
+            self.assertEqual(serial["tasks"] > 2.0, "sectors" in flags)
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
+                self.assertEqual(result["iterations"], serial["iterations"])
+                self.assertEqual(result["tasks"], serial["tasks"])
+                self.assertIsNotNone(result["nonlocal_forces"])
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
+                np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=1.0e-9)
+            for result in report["pooled"][1:]:  # the replicated drivers agree bit for bit
+                self.assertEqual(result["forces"], report["pooled"][0]["forces"])
+
+    def test_lda_plus_u_on_pools(self) -> None:
+        # the k-point loops with LDA+U (an Ag cell, U = 4 eV, Gamma and X), scalar and spin-polarized: the occupation
+        # matrices of the d shell summed by the ranks over their columns, against one process
+        for spin, ranks, pools in (("scalar", 2, 1), ("spin", 3, 2)):
+            report = _check("ldau", spin, str(ranks), str(pools))
+            serial = report["serial"]
+            self.assertTrue(serial["converged"])
+            self.assertGreater(serial["hubbard_energy"], 0.1)
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
+                self.assertEqual(result["iterations"], serial["iterations"])
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
+                self.assertAlmostEqual(result["hubbard_energy"], serial["hubbard_energy"], delta=1.0e-9)
+            for result in report["pooled"][1:]:
+                self.assertEqual(result["energy"], report["pooled"][0]["energy"])
+
+    def test_spinor_sectors_on_pools(self) -> None:
+        # the double-group sectors of the k-points of the spin-orbit loops and the sectors of the magnetic group of the
+        # non-collinear loop (the guard off) as the tasks of the pools: the densities with the Kramers partners of the
+        # columns of each rank, the moments of the levels and the forces of the unfolded columns, against the same
+        # sectors in one process
+        # (the magnetic spin-orbit loop in its sectors, PARSEC_SOC_SPIN_KPOINT_SECTORS=on, stalls between 1e-6 and 1e-8
+        # Ry on this cell in one process as on the pools: its SCF to 1e-6 Ry, "loose", some 115 of its 120 iterations
+        # (or all of them, by the order of the sums of a BLAS), compared at the precision of that criterion; its total
+        # moment, 4.4e-4, within 1e-4: A100 nodes gave 1.0e-5 apart after the 120 iterations)
+        # ("pairs": antiparallel moments about the inversion centre between the atoms, the Kramers pairs of the
+        # non-collinear sectors, each rank's columns and their partners at their own occupations)
+        # (The stalled magnetic loop takes the structure-factor series of the device, PARSEC_PERIODIC_SETUP_SERIES=
+        # device: the host sum, the default, moves the local potential of this cell at round-off, and the loop then
+        # stalls in another state, 5.9e-5 Ry higher with a moment of -3.0e-3, where the pools and one process end
+        # 1.2e-4 apart in the moment after their 120 iterations; on the device series one process converges to the
+        # state above in 119 and the pools end 3.7e-6 from it, the comparison this case was made for. A100.) The device
+        # series in one compiled module, PARSEC_PERIODIC_SERIES_KERNELS=auto, moves that potential at round-off as well
+        # (2.7e-14 relative): the pools then end in the other state, -134.26085279 against -134.26090158 Ry of one
+        # process; the case keeps the CuPy kernels of the series it was made with, PARSEC_PERIODIC_SERIES_KERNELS=off.
+        for name, ranks, pools, forces, tolerance, criterion in (
+            ("soc", 2, 1, "forces", 1.0e-9, "tight"),
+            ("soc", 3, 1, "none", 1.0e-9, "tight"),
+            ("soc_spin_polarized", 2, 1, "forces", 1.0e-5, "loose"),
+            ("noncollinear", 3, 2, "forces", 1.0e-9, "tight"),
+            ("noncollinear", 3, 2, "none", 1.0e-9, "pairs"),
+        ):
+            series = (
+                {"PARSEC_PERIODIC_SETUP_SERIES": "device", "PARSEC_PERIODIC_SERIES_KERNELS": "off"}
+                if criterion == "loose"
+                else {}
+            )
+            with self.subTest(name=name, ranks=ranks, pools=pools, criterion=criterion), unittest.mock.patch.dict(
+                os.environ, series
+            ):
+                self._check_spinor_sectors(name, ranks, pools, forces, tolerance, criterion)
+
+    def _check_spinor_sectors(self, name, ranks, pools, forces, tolerance, criterion) -> None:
+        report = _check("spinor", name, str(ranks), str(pools), forces, "sectors", criterion)
+        serial = report["serial"]
+        self.assertGreater(serial["sector_kpoints"], 0.0)
+        self.assertTrue(serial["converged"] or criterion == "loose")
+        for result in report["pooled"]:
+            self.assertTrue(result["converged"] or criterion == "loose")
+            self.assertEqual(result["sector_tasks"], serial["sector_tasks"])
+            if criterion != "loose":
+                self.assertEqual(result["iterations"], serial["iterations"])
+            self.assertAlmostEqual(result["energy"], serial["energy"], delta=tolerance)
+            self.assertAlmostEqual(
+                sum(result["moments"]), sum(serial["moments"]), delta=1.0e-4 if criterion == "loose" else tolerance
+            )
+            if forces == "forces":
+                np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=tolerance)
+        for result in report["pooled"][1:]:
+            self.assertEqual(result["energy"], report["pooled"][0]["energy"])
+
     def test_the_guard_retry_on_pools_of_another_layout(self) -> None:
         # the spin loop that leaves the sectors of its two k-points (the symmetry guard, after the start Hamiltonian)
         # and runs again with one task per k-point: the sectors on two pools of one rank, each rank caching the
@@ -539,6 +776,21 @@ class PooledSCFTests(unittest.TestCase):
                 self.assertGreaterEqual(result["regrowths"], 1.0)
                 self.assertGreaterEqual(result["regrown_tasks"], result["regrowths"])
                 self.assertEqual(result["rebuilds"], 0.0)
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-8)
+            for result in report["pooled"][1:]:
+                self.assertEqual(result["energy"], report["pooled"][0]["energy"])
+
+    def test_grown_sectors_start_from_their_vectors_on_pools(self) -> None:
+        # PARSEC_KPOINT_SECTOR_WARM_GROWTH=all (the device CHEBDAV of this input takes it): a grown sector whose states a
+        # SUBSPACE step refined starts from them, its columns laid out again over the ranks of its pool; the pools give
+        # the energy of one process, and the ranks of a pool agree
+        for ranks, pools in ((3, 3), (2, 1)):
+            report = _check("sectors", str(ranks), str(pools), "grow", "warm=all")
+            serial = report["serial"]
+            self.assertGreaterEqual(serial["warm_growths"], 1.0)
+            self.assertGreaterEqual(sum(result["warm_growths"] for result in report["pooled"]), 1.0)
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
                 self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-8)
             for result in report["pooled"][1:]:
                 self.assertEqual(result["energy"], report["pooled"][0]["energy"])

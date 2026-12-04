@@ -9,8 +9,9 @@ routes every combination the device paths do not carry to a path that does, by n
 * ``Dynamic_Diag_Tol`` reaches the device workers (the tolerance of the iteration, which the device
   CHEBDAV counterpart uses as its residual test);
 * the MPI-distributed solver refuses ARPACK/DIAGLA, and the accelerated CLI refuses under ``--mpi``
-  what needs whole orbitals (LDA+U, periodic or non-collinear forces/relaxation/MD, the Ylm DOS,
-  Output_GW);
+  what needs whole orbitals (the forces/relaxation/MD of a scalar Gamma point alone, of spin, of hybrids and
+  of spinors on the row-distributed solver of ``PARSEC_MPI_SPINOR_POOLS=off``, the Ylm DOS, Output_GW); LDA+U
+  and the forces of spinors on the k-point pools (both routine sets) run;
 * the fast periodic setup (index-box support, FFT local potential) is for the plain orthorhombic grid
   only: Fortran's general grid and the wire/slab grids keep the readable definitions;
 * a Gamma-only periodic spin run goes through the k-point driver on a device, except with LDA+U (a
@@ -61,9 +62,10 @@ class HostEigensolversOnDeviceWorkersTests(unittest.TestCase):
         original = DeviceBlochConverter.operator
         uploads = []
 
-        def counted(converter, hamiltonian):
+        def counted(converter, hamiltonian, **keywords):
+            # the host route asks for the complex operator (real=False, PARSEC_KPOINT_REAL_GAMMA)
             uploads.append(1)
-            return original(converter, hamiltonian)
+            return original(converter, hamiltonian, **keywords)
 
         with mock.patch.dict(os.environ, _DEVICE), mock.patch(
             "parsec_python.acceleration.SCF.kpoint_parallel.solve_spinor_eigval",
@@ -108,9 +110,10 @@ class DynamicToleranceOnDeviceWorkersTests(unittest.TestCase):
         seen = []
         original = kpoint_driver._eigval_settings
 
-        def recording(system_, degree, tolerance=None):
+        def recording(system_, degree, tolerance=None, **keywords):
+            # (keywords: the occupied level of PARSEC_FILTER_DEGREE_PLAN that the k-point loop hands on)
             seen.append(tolerance)
-            return original(system_, degree, tolerance)
+            return original(system_, degree, tolerance, **keywords)
 
         records = []
         with mock.patch.dict(os.environ, _DEVICE), mock.patch.object(
@@ -153,10 +156,12 @@ class MPIRoutingTests(unittest.TestCase):
             return SimpleNamespace(**fields)
 
         self.assertEqual(_mpi_unsupported_features(translation(problem())), [])
+        # LDA+U runs on the k-point pools (their ranks sum the occupation matrices of their columns)
+        self.assertEqual(
+            _mpi_unsupported_features(translation(problem(pseudopotentials={"Zn": SimpleNamespace(has_hubbard=True)}))),
+            [],
+        )
         cases = {
-            "LDA+U": translation(
-                problem(pseudopotentials={"Zn": SimpleNamespace(has_hubbard=True)})
-            ),
             "Eigensolver: arpack": translation(problem(eigensolver=SimpleNamespace(method="arpack"))),
             "Eigensolver: diagla": translation(problem(eigensolver=SimpleNamespace(method="diagla"))),
             "forces": translation(problem(scf=SimpleNamespace(noncollinear=False, spin_polarized=True)), compute_forces=True),
@@ -172,20 +177,63 @@ class MPIRoutingTests(unittest.TestCase):
                     self.assertEqual(len(found), 1)
                     self.assertIn(name, found[0])
             # the forces of the scalar k-point SCF are summed on the ranks of the k-point pools; those of a Gamma
-            # point alone, spin, spinors and hybrid functionals read the orbitals of one process
+            # point alone, spin and hybrid functionals read the orbitals of one process
             self.assertEqual(_mpi_unsupported_features(translation(problem(), compute_forces=True)), [])
             self.assertEqual(
                 _mpi_unsupported_features(translation(problem(), relaxation=object())), []
             )
-            for scf in (
+            spinors = (
                 SimpleNamespace(noncollinear=True),
                 SimpleNamespace(noncollinear=False, self_consistent_spin_orbit=True),
-                SimpleNamespace(noncollinear=False, is_hybrid=True, xc_functional="pbe0"),
-            ):
-                found = _mpi_unsupported_features(translation(problem(scf=scf), compute_forces=True))
+            )
+            for scf in spinors + (SimpleNamespace(noncollinear=False, is_hybrid=True, xc_functional="pbe0"),):
+                # the spinors on the k-point pools (PARSEC_MPI_SPINOR_POOLS=off: the row-distributed solver of before)
+                with mock.patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "off"}):
+                    found = _mpi_unsupported_features(translation(problem(scf=scf), compute_forces=True))
                 self.assertEqual(sum("forces" in item for item in found), 1)
+            for scf in spinors:
+                # under the default the ranks of the pools sum the forces of the spinors over their columns, on both
+                # routine sets
+                for fortran in (False, True):
+                    with mock.patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "auto"}):
+                        found = _mpi_unsupported_features(
+                            translation(problem(scf=scf), compute_forces=True,
+                                        routines=SimpleNamespace(fortran=fortran))
+                        )
+                    self.assertEqual(found, [])
+            # collinear spin with k-points: the Fortran-derived routines sum the nonlocal force of their columns on the
+            # pools (compute_forces "fortran"); the default routines refuse it in one process too
+            spin = SimpleNamespace(noncollinear=False, spin_polarized=True)
+            fortran = translation(problem(scf=spin), compute_forces=True, routines=SimpleNamespace(fortran=True))
+            self.assertEqual(_mpi_unsupported_features(fortran), [])
+            self.assertEqual(
+                _mpi_unsupported_features(
+                    translation(problem(scf=spin), compute_forces=True, routines=SimpleNamespace(fortran=False))
+                )[0][:6],
+                "forces",
+            )
+            # (spin-orbit species, perturbative: their forces come from the spinor drivers)
+            soc_species = problem(scf=spin, pseudopotentials={"Au": SimpleNamespace(has_hubbard=False, spin_orbit=True)})
+            self.assertEqual(
+                len(_mpi_unsupported_features(
+                    translation(soc_species, compute_forces=True, routines=SimpleNamespace(fortran=True))
+                )),
+                1,
+            )
         with mock.patch.object(accelerated_cli, "_gamma_point_only", lambda problem: True):
             self.assertEqual(len(_mpi_unsupported_features(translation(problem(), compute_forces=True))), 1)
+        # collinear spin at the Gamma point on the Fortran-derived routines: the 1x1x1 k-point run where
+        # PARSEC_SPIN_IONIC_KPOINT takes it (parsec_python.cli.spin_ionic_kpoint_sampling), refused otherwise
+        import parsec_python.cli as reference_cli
+
+        gamma = translation(
+            problem(scf=SimpleNamespace(noncollinear=False, spin_polarized=True), has_kpoint_sampling=False),
+            compute_forces=True, routines=SimpleNamespace(fortran=True),
+        )
+        for sampling, expected in (((np.zeros((1, 3)), np.ones(1)), 0), (None, 1)):
+            with mock.patch.object(reference_cli, "spin_ionic_kpoint_sampling", lambda *a, **k: sampling), \
+                    mock.patch.object(accelerated_cli, "_gamma_point_only", lambda problem: True):
+                self.assertEqual(len(_mpi_unsupported_features(gamma)), expected)
         # a cluster's forces do not run through the distributed k-point solver
         cluster = problem(periodic_cell=None, has_kpoint_sampling=False)
         self.assertEqual(_mpi_unsupported_features(translation(cluster, compute_forces=True)), [])
@@ -224,7 +272,9 @@ class FastPeriodicSetupGridsTests(unittest.TestCase):
             grids.append(build_general_periodic_grid(cell, settings))
         return grids
 
-    def test_general_grids_keep_the_dense_support_and_the_direct_ewald_sum(self) -> None:
+    def test_general_grids_keep_the_dense_rows_and_take_the_split_by_default(self) -> None:
+        # Up to 2026-11-22 (PARSEC_PERIODIC_OBLIQUE_SPLIT=auto) the local potential of linear species on these grids
+        # was the direct Ewald sum (no provider); the default fast takes the split for every species.
         from parsec_python.acceleration.V_ion import periodic_setup_fortran as periodic_setup
         from parsec_python.V_ion.ionic_potential import dense_support
 
@@ -236,11 +286,13 @@ class FastPeriodicSetupGridsTests(unittest.TestCase):
                 expected = dense_support(grid, centre, 2.3)
                 for value, reference in zip(found, expected):
                     np.testing.assert_array_equal(value, reference)
-                self.assertIsNone(
-                    periodic_setup.fft_local_ionic_potential(
-                        grid, [], {}, {}, grid.cell.lattice_vectors, None, 1.0e-8
+                arguments = (grid, [], {}, {}, grid.cell.lattice_vectors, None, 1.0e-8)
+                with mock.patch.dict(os.environ, {"PARSEC_PERIODIC_OBLIQUE_SPLIT": "auto"}):
+                    self.assertIsNone(periodic_setup.fft_local_ionic_potential(*arguments))
+                with mock.patch.dict(os.environ, {"PARSEC_PERIODIC_OBLIQUE_SPLIT": ""}):
+                    np.testing.assert_array_equal(
+                        periodic_setup.fft_local_ionic_potential(*arguments), np.zeros(grid.size)
                     )
-                )
 
     def test_local_forces_differentiate_the_potential_the_scf_used(self) -> None:
         # The FFT provider returns the converged Ewald sum on the plain orthorhombic grid: the

@@ -75,21 +75,56 @@ def orbital_term_margin(operator: Any) -> float:
     random vector does not see them and the Chebyshev filter would amplify
     them.  The bounds add Gershgorin's bound of the term
     (``spectral_margin``): ``lambda_max(H_0 + M) <= lambda_max(H_0) + m``.
-    ``PARSEC_META_GGA_FILTER_BOUND``: ``gershgorin`` (default) or ``lanczos``
-    (no margin: the Lanczos bound alone, for a comparison of its cost); the
-    host bounds take ``targeted`` (a device policy,
-    :func:`parsec_python.acceleration.Eigensolvers.spectral_bounds.with_orbital_term`)
-    as ``gershgorin``.
+    ``PARSEC_META_GGA_FILTER_BOUND`` (:func:`filter_bound_policy`): ``lanczos``
+    gives 0 (the Lanczos bound alone); ``gershgorin`` and ``targeted`` the
+    margin (``targeted`` replaces it by a second Lanczos run where the
+    operator has a start vector, :func:`_with_orbital_term`).
     """
 
-    import os
-
-    choice = os.environ.get("PARSEC_META_GGA_FILTER_BOUND", "gershgorin").strip().lower()
-    if choice not in ("targeted", "gershgorin", "lanczos"):
-        raise ValueError("PARSEC_META_GGA_FILTER_BOUND must be targeted, gershgorin or lanczos")
-    if choice == "lanczos":
+    if filter_bound_policy() == "lanczos":
         return 0.0
     return float(getattr(operator, "spectral_margin", 0.0) or 0.0)
+
+
+def filter_bound_policy() -> str:
+    """``PARSEC_META_GGA_FILTER_BOUND``: ``targeted`` (default since 2026-11-29), ``gershgorin`` or ``lanczos``.
+
+    The upper bound of the Chebyshev filter of an operator with a meta-GGA's orbital term: ``targeted`` the
+    larger of the Lanczos bound and a second Lanczos bound from the term's Gershgorin row sums with random signs
+    (``spectral_start_vector``), which overlap the localized eigenvectors of a spike of ``vtau``
+    (``gershgorin`` where the operator has no start vector); ``gershgorin`` (the default before) the larger of the
+    Lanczos bound and the bound without the term plus the term's Gershgorin bound, safe but four to five times the
+    top of the spectrum where the spikes are wide (Si at the Gamma point, TPSS: 2300-2500 Ry against a top of
+    515-530 at h = 0.25 bohr), which slows the filter (a moved triclinic Si2 cell with SCAN on an A100: 123 SCF
+    iterations against 35); ``lanczos`` the Lanczos bound alone.  The operators of the CPU backends carry the term
+    to the bounds under ``targeted`` only (under the others the Lanczos bound alone, as before); the operators of
+    k-point sectors have no start vector and keep ``gershgorin``.
+    """
+
+    from parsec_python.fortran_numerics import switch_value
+
+    # (read through switch_value: PARSEC_FORTRAN_NUMERICS=on takes gershgorin, the bound of before)
+    choice = switch_value("PARSEC_META_GGA_FILTER_BOUND", "targeted") or "targeted"
+    if choice not in ("targeted", "gershgorin", "lanczos"):
+        raise ValueError("PARSEC_META_GGA_FILTER_BOUND must be targeted, gershgorin or lanczos")
+    return choice
+
+
+_TARGETED_SIGNS: dict = {}
+
+
+def targeted_signs(size: int) -> np.ndarray:
+    """The random signs (normal deviates, seed 20261108) of the targeted start vector of ``size`` values, drawn
+    once per size and kept (the start vector is the term's row sums times these)."""
+
+    signs = _TARGETED_SIGNS.get(int(size))
+    if signs is None:
+        if len(_TARGETED_SIGNS) > 16:
+            _TARGETED_SIGNS.clear()
+        signs = np.random.default_rng(20261108).standard_normal(int(size))
+        signs.setflags(write=False)
+        _TARGETED_SIGNS[int(size)] = signs
+    return signs
 
 
 def _square_operator_size(operator: Any) -> int:
@@ -533,6 +568,13 @@ def _with_orbital_term(core, operator, initial_vector, steps, rng) -> LanczosBou
     margin = orbital_term_margin(operator)
     if margin <= 0.0:
         return bound
+    start = getattr(operator, "spectral_start_vector", None) if filter_bound_policy() == "targeted" else None
+    if start is not None:
+        # PARSEC_META_GGA_FILTER_BOUND=targeted: a second recurrence from the rows where the term is large
+        signs = targeted_signs(int(np.asarray(start).shape[0]))
+        targeted = core(operator, np.asarray(start, dtype=np.float64) * signs, steps, rng=rng)
+        upper = max(float(bound.upper_bound), float(targeted.upper_bound))
+        return replace(bound, upper_bound=float(upper))
     strip = getattr(operator, "without_orbital_term", None)
     if callable(strip):
         bare = core(strip(), initial_vector, steps, rng=rng).upper_bound

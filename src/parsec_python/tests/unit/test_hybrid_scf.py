@@ -18,10 +18,12 @@ Independent references:
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from scipy.sparse.linalg import eigsh
@@ -627,9 +629,11 @@ class HybridInputTests(_Inputs, unittest.TestCase):
             )
         )
         # The device Fock loop needs the CuPy backend in one process
-        # (acceleration/tests/test_hybrid_device.py runs it).
-        with self.assertRaisesRegex(NotImplementedError, "CuPy backend"):
-            accelerated_driver.prepare_single_point(translation.problem, backend="scipy")
+        # (acceleration/tests/test_hybrid_device.py runs it); a CPU backend takes the host Fock loop of its sectors
+        # (PARSEC_CPU_HYBRID_SECTORS=auto, acceleration/tests/test_host_sectors.py), and refuses it under off.
+        with mock.patch.dict(os.environ, {"PARSEC_CPU_HYBRID_SECTORS": "off"}):
+            with self.assertRaisesRegex(NotImplementedError, "CuPy backend"):
+                accelerated_driver.prepare_single_point(translation.problem, backend="scipy")
         with self.assertRaisesRegex(NotImplementedError, "MPI"):
             accelerated_driver.prepare_single_point(translation.problem, mpi_context=object())
 

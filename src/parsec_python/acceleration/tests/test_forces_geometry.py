@@ -35,6 +35,7 @@ from parsec_python.tests.force_reference import (
     load_cases,
     write_case,
 )
+from parsec_python.tests.parsec15_tables import start_parsec15_tables
 
 
 def _hybrid_available() -> bool:
@@ -212,6 +213,12 @@ class DeviceLocalForceTests(unittest.TestCase):
 @unittest.skipUnless(_hybrid_available(), "CUDA runtime or native extension is unavailable")
 class FortranReferenceTests(unittest.TestCase):
     """Every force table of PARSEC for low-symmetry structures."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # PARSEC 1.5's numbers: its tables
+        start_parsec15_tables(cls)
+        super().setUpClass()
 
     def _run(self, name: str) -> None:
         case = load_cases()[name]
@@ -411,9 +418,12 @@ class MovedAtomTests(unittest.TestCase):
                     forces.total,
                     warm.energies.total,
                     driver.compute_forces(moved, warm, symmetrize=False).total,
+                    (result.iterations, warm.iterations),
                 )
         sector, grid = outcomes["on"], outcomes["auto"]
-        self.assertAlmostEqual(sector[0], grid[0], delta=1e-9)
+        # The sector keeps the states of the full grid (PARSEC_IDENTITY_SECTOR_STATES): the same SCF steps.
+        self.assertEqual(sector[4], grid[4])
+        self.assertAlmostEqual(sector[0], grid[0], delta=1e-10)
         np.testing.assert_allclose(sector[1], grid[1], rtol=0, atol=1e-7)
         self.assertAlmostEqual(sector[2], grid[2], delta=1e-8)
         np.testing.assert_allclose(sector[3], grid[3], rtol=0, atol=1e-6)

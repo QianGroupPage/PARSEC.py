@@ -7,6 +7,7 @@ potentials are in Rydberg unless a field explicitly says otherwise.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
+import os
 from pathlib import Path
 import re
 from typing import Literal, Mapping, Sequence
@@ -378,10 +379,10 @@ class SpeciesPotential:
         """Validate what the input adds to a pseudopotential file."""
 
         pseudo_format = str(self.pseudopotential_format).strip().lower()
-        if pseudo_format not in {"martins_new", "martins_old", "martins_wang", "fhipp"}:
+        if pseudo_format not in {"martins_new", "martins_old", "martins_wang", "fhipp", "upf"}:
             raise ValueError(
                 "pseudopotential_format must be 'martins_new', 'martins_old', "
-                "'martins_wang' or 'fhipp'"
+                "'martins_wang', 'fhipp' or 'upf'"
             )
         object.__setattr__(self, "pseudopotential_format", pseudo_format)
         if self.nonlinear_core_correction and pseudo_format != "fhipp":
@@ -389,6 +390,17 @@ class SpeciesPotential:
                 "nonlinear_core_correction belongs to an fhipp pseudopotential; "
                 "the other formats say in their file whether the core is corrected"
             )
+        if pseudo_format == "upf":
+            # a norm-conserving UPF table (Pseudopotential.upf): its valence density is the file's PP_RHOATOM (its
+            # PP_CHI need not hold every occupied orbital), its local potential takes the channel l_max + 1
+            if any(value is not None for value in (self.number_of_channels, self.electrons_per_orbital,
+                                                     self.core_cutoff_radius)):
+                raise ValueError(
+                    "number_of_channels, electrons_per_orbital and core_cutoff_radius belong to a martins_old "
+                    "pseudopotential; a upf file holds its own"
+                )
+            object.__setattr__(self, "read_valence_density", True)
+            return
         given = (
             self.number_of_channels,
             self.electrons_per_orbital,
@@ -876,6 +888,67 @@ class HartreeSettings:
         object.__setattr__(self, "direct_chunk_size", direct_chunk_size)
 
 
+FIXED_STATES_BUFFER_SWITCH = "PARSEC_FIXED_STATES_BUFFER"
+
+
+def fixed_states_buffer_setting() -> str:
+    """``PARSEC_FIXED_STATES_BUFFER``: what ``Fix_Number_Eigenvalues`` keeps in the symmetry sectors of the
+    accelerated driver.
+
+    ``auto`` (the default since 2026-11-21): the sectors (``CuPySymmetrySCFEigensolver``) work with the
+    eigensolver's working buffer (``Subspace_Buffer_Size``) and the state counts each sector finds for itself, as
+    a run without the keyword; the restart file must still hold ``States_Num`` levels (PARSEC error 404).
+    ``off``: as before, no buffer and the sector counts of the first solve of the run, frozen.  Every other route
+    (the full grid, the reference solver, the k-point drivers) keeps PARSEC's ``nn = nec``
+    (``eigval.F90:679-685``) under both values: ``States_Num`` working vectors, no buffer
+    (:attr:`EigensolverSettings.working_buffer`).  A restart never reads the stored orbitals (``restart_run.F90``
+    resets the computed states to zero), so the first solve of a restart starts anew; in the sectors its
+    counts are those of an unconverged solve where the first solver is CHEBFF, and frozen without a buffer they
+    lost occupied levels: a 1095-atom nanodiamond with six empty states ended 2.1 to 4.8 Ry above its ground
+    state under ``off``.
+    """
+
+    value = os.environ.get(FIXED_STATES_BUFFER_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{FIXED_STATES_BUFFER_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def fixed_states_keep_parsec_counts(eigensolver) -> bool:
+    """Whether the symmetry sectors of ``eigensolver`` (:class:`EigensolverSettings`) freeze the counts of their
+    first solve: ``Fix_Number_Eigenvalues`` under ``PARSEC_FIXED_STATES_BUFFER=off``."""
+
+    return bool(getattr(eigensolver, "fixed_state_count", False)) and fixed_states_buffer_setting() == "off"
+
+
+def fixed_states_sector_buffer(eigensolver) -> int:
+    """The working buffer the symmetry sectors of ``eigensolver`` (:class:`EigensolverSettings`) take back under
+    ``Fix_Number_Eigenvalues`` (``PARSEC_FIXED_STATES_BUFFER=auto``): ``subspace_buffer``, the buffer of a run
+    without the keyword; 0 without the keyword, under ``off`` and with ``exact_state_count``."""
+
+    if not bool(getattr(eigensolver, "fixed_state_count", False)) or bool(
+        getattr(eigensolver, "exact_state_count", False)
+    ):
+        return 0
+    if fixed_states_buffer_setting() == "off":
+        return 0
+    return int(getattr(eigensolver, "subspace_buffer", 0))
+
+
+def fixed_states_note(eigensolver) -> str | None:
+    """The NOTE of a run in the symmetry sectors with ``Fix_Number_Eigenvalues`` under
+    ``PARSEC_FIXED_STATES_BUFFER=auto``, else ``None``."""
+
+    if not bool(getattr(eigensolver, "fixed_state_count", False)) or fixed_states_buffer_setting() == "off":
+        return None
+    return (
+        "Fix_Number_Eigenvalues in the symmetry sectors: the state counts of the sectors and the working buffer "
+        "are those of a run without the keyword (PARSEC_FIXED_STATES_BUFFER=auto); only the check that the restart "
+        "file holds States_Num levels (PARSEC error 404) applies.  PARSEC_FIXED_STATES_BUFFER=off keeps the counts "
+        "of the first solve, frozen, without a buffer"
+    )
+
+
 @dataclass(frozen=True)
 class EigensolverSettings:
     """PARSEC eigensolver controls retained by the pure-Python port.
@@ -908,7 +981,10 @@ class EigensolverSettings:
     the restart file gave (``nn = nec`` of ``restart_run.F90``, the stored
     ``States_Num`` levels; ``eigval.F90:679-685`` resets ``nn = nec = mm``
     after every solve), so the eigensolver works with ``States_Num`` vectors
-    and no ``subspace_buffer`` (see :attr:`working_buffer`).  The new fields
+    and no ``subspace_buffer`` (see :attr:`working_buffer`); the symmetry
+    sectors of the accelerated driver take the buffer back and keep their
+    own counts under ``PARSEC_FIXED_STATES_BUFFER=auto``
+    (:func:`fixed_states_buffer_setting`).  The new fields
     print nothing at their defaults, so the text of the settings of every
     earlier calculation is unchanged (it enters cache keys of the
     accelerated driver).
@@ -944,7 +1020,11 @@ class EigensolverSettings:
     ``filter_restart`` is ``(Filter_Restart_After, Restart_Cheb_Remained_Times,
     Remained_Times_Atomic_Chrg_Den)`` of PARSEC 1.5 for relaxation and
     molecular dynamics (:mod:`parsec_python.SCF.filter_restart`), ``None``
-    without it.
+    without it.  ``atomic_first_solve`` (a CHEBDAV input without an
+    ``Eigensolver`` line under ``PARSEC_DEFAULT_FIRST_SOLVE=auto``,
+    :mod:`parsec_python.Input.first_solve_default`): a first solve of the
+    accelerated driver that the pseudo-atomic start of ``PARSEC_ATOMIC_START``
+    fills runs CHEBFF from it in place of CHEBDAV.
     """
 
     method: EigensolverName = "chebff"
@@ -970,6 +1050,7 @@ class EigensolverSettings:
     lanczos_bounds: str = "parsec"
     lanczos_bound_steps: int = 10
     filter_restart: tuple[int, int, int] | None = None
+    atomic_first_solve: bool = False
 
     def __repr__(self) -> str:
         # Hidden at their defaults: the text of these settings is hashed by
@@ -988,6 +1069,7 @@ class EigensolverSettings:
             "lanczos_bounds": self.lanczos_bounds == "parsec",
             "lanczos_bound_steps": self.lanczos_bound_steps == 10,
             "filter_restart": self.filter_restart is None,
+            "atomic_first_solve": not self.atomic_first_solve,
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -1014,7 +1096,10 @@ class EigensolverSettings:
 
         ``subspace_buffer``, or none with ``fixed_state_count``
         (``Fix_Number_Eigenvalues``: PARSEC keeps the stored number of
-        eigenpairs, ``States_Num``, in every solve).
+        eigenpairs, ``States_Num``, in every solve) and with
+        ``exact_state_count``.  The symmetry sectors of the accelerated
+        driver take the buffer back under ``PARSEC_FIXED_STATES_BUFFER=auto``
+        (:func:`fixed_states_sector_buffer`).
         """
 
         return 0 if self.fixed_state_count or self.exact_state_count else self.subspace_buffer
@@ -1144,8 +1229,11 @@ class EigensolverSettings:
 MIXING_METHODS = ("anderson", "broyden", "msecant1", "msecant2", "msecant3")
 #: ``Mixing_Preconditioner`` (PARSEC.py; PARSEC has none): ``none`` mixes the
 #: residual as it is, ``kerker`` filters it in G-space first
-#: (:mod:`parsec_python.Mixer.preconditioner`, 3-D periodic cells only).
-MIXING_PRECONDITIONERS = ("none", "kerker")
+#: (:mod:`parsec_python.Mixer.preconditioner`; a slab, wire or cluster on the
+#: box of its grid, :mod:`parsec_python.Mixer.ldos_preconditioner`), ``ldos``
+#: takes the step of the LDOS model of the response (Herbst and Levitt,
+#: :mod:`parsec_python.Mixer.ldos_preconditioner`).
+MIXING_PRECONDITIONERS = ("none", "kerker", "ldos")
 #: ``Kerker_Wavevector`` q0 (bohr^-1) of ``Mixing_Preconditioner: kerker``.
 DEFAULT_KERKER_WAVEVECTOR = 1.0
 
@@ -1179,12 +1267,20 @@ class MixingSettings:
     of this port and are refused for the others.
 
     ``preconditioner`` (``Mixing_Preconditioner``, PARSEC.py only) is
-    ``none`` or ``kerker``: the residual ``V_out - V_in`` of a 3-D periodic
-    cell filtered by ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`` before the
-    mixer sees it, with ``q0 = kerker_wavevector`` (bohr^-1,
-    ``Kerker_Wavevector``) and ``eps = kerker_dielectric_constant``
-    (``Kerker_Dielectric_Constant``, infinite for Kerker's form
-    ``G^2/(G^2 + q0^2)``); see :mod:`parsec_python.Mixer.preconditioner`.
+    ``none``, ``kerker`` or ``ldos``: with ``kerker`` the residual
+    ``V_out - V_in`` is filtered by ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)``
+    before the mixer sees it (a slab, wire or cluster on the box of its grid),
+    with ``q0 = kerker_wavevector`` (bohr^-1, ``Kerker_Wavevector``) and
+    ``eps = kerker_dielectric_constant`` (``Kerker_Dielectric_Constant``,
+    infinite for Kerker's form ``G^2/(G^2 + q0^2)``); see
+    :mod:`parsec_python.Mixer.preconditioner`.  With ``ldos`` the mixer sees
+    the step ``(1 - v_c chi0)^-1 (V_out - V_in)`` of the local density of
+    states at the Fermi level (:mod:`parsec_python.Mixer.ldos_preconditioner`).
+    ``class_rule`` ``bulk_metal`` (``Mixing_Preconditioner: auto`` of a 3-D
+    cell under ``PARSEC_BULK_METAL_PRECONDITIONER=auto``, with ``preconditioner``
+    ``none``) lets the run filter the residual by Kerker's form at its own
+    Thomas-Fermi wavevector where its state screens as a metal
+    (:mod:`parsec_python.Mixer.metal_class`).
     """
 
     parameter: float = 0.30
@@ -1204,6 +1300,12 @@ class MixingSettings:
     preconditioner: str = "none"
     kerker_wavevector: float = DEFAULT_KERKER_WAVEVECTOR
     kerker_dielectric_constant: float = float("inf")
+    #: ``bulk_metal``: ``Mixing_Preconditioner: auto`` of a 3-D cell under PARSEC_BULK_METAL_PRECONDITIONER=auto
+    #: (Mixer/metal_class.py: Kerker's filter where the run's state is a screening metal); ``none``: no rule.
+    class_rule: str = "none"
+    #: The k-point mesh a supercell stands for (Grid/SCF kpoint_supercell): the class rule judges the cell's longest
+    #: wavelength, the supercell's grid divided by these repeats.
+    class_cell_repeats: tuple = (1, 1, 1)
 
     def __repr__(self) -> str:
         # The text of these settings is hashed by the cache keys of the
@@ -1221,6 +1323,8 @@ class MixingSettings:
             "preconditioner": "none",
             "kerker_wavevector": DEFAULT_KERKER_WAVEVECTOR,
             "kerker_dielectric_constant": float("inf"),
+            "class_rule": "none",
+            "class_cell_repeats": (1, 1, 1),
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -1307,6 +1411,16 @@ class MixingSettings:
             raise ValueError("the Kerker dielectric constant must be at least 1 (inf for Kerker's form)")
         object.__setattr__(self, "kerker_wavevector", wavevector)
         object.__setattr__(self, "kerker_dielectric_constant", dielectric)
+        rule = str(self.class_rule).strip().lower()
+        if rule not in ("none", "bulk_metal"):
+            raise ValueError(f"unknown mixing class rule {self.class_rule!r}; the rules are none, bulk_metal")
+        if rule != "none" and preconditioner != "none":
+            raise ValueError("the mixing class rule stands for Mixing_Preconditioner: auto (no preconditioner given)")
+        object.__setattr__(self, "class_rule", rule)
+        repeats = tuple(int(value) for value in self.class_cell_repeats)
+        if len(repeats) != 3 or min(repeats) < 1:
+            raise ValueError("the cell repeats of the mixing class rule are three positive integers")
+        object.__setattr__(self, "class_cell_repeats", repeats)
 
 
 #: ``Exx_Max_Iter``: outer (Fock) iterations of a hybrid SCF.  100 is the cap of
@@ -1531,8 +1645,8 @@ class SCFSettings:
     symmetrize_density: bool = False
     van_der_waals: bool = False
     hirshfeld_cells: tuple[int, int, int] = (0, 0, 0)
-    # ``Convergence_Criterion_Approach`` (Ry): ``None`` is PARSEC's default
-    # ``100 * Convergence_Criterion`` (usrinputfile.F90), see
+    # ``Convergence_Criterion_Approach`` (Ry): ``None`` is the default
+    # multiple of ``Convergence_Criterion`` (``PARSEC_APPROACH_CRITERION``), see
     # :attr:`approach_criterion`.
     convergence_criterion_approach: float | None = None
     ionization_energy_difference: float = 0.0
@@ -1639,14 +1753,19 @@ class SCFSettings:
         beyond the fourth (:attr:`degree_decrease_after`) and the weighted SRE
         (the larger of the spin channels) falls below it, the later-SCF
         Chebyshev degree drops by one per iteration, down to 10.  The default
-        ``100 * vconv`` follows the criterion of this loop
-        (``Relaxation_SCF_Upscale`` replaces it); PARSEC 1.5's default is
-        ``2 * vconv`` (usrinputfile.F90:2596-2601 of 1.5), which an explicit
-        ``Convergence_Criterion_Approach`` gives.
+        follows the criterion of this loop (``Relaxation_SCF_Upscale``
+        replaces it): ``100 * vconv`` (PARSEC 1.4) under
+        ``PARSEC_APPROACH_CRITERION=off``, the default; opt-in ``10 * vconv``
+        under ``auto`` and PARSEC 1.5's ``2 * vconv``
+        (usrinputfile.F90:2596-2601 of 1.5) under ``fortran``
+        (:func:`parsec_python.SCF.filter_degree.approach_factor`); an
+        explicit ``Convergence_Criterion_Approach`` holds under every value.
         """
 
         if self.convergence_criterion_approach is None:
-            return 100.0 * self.convergence_criterion
+            from .SCF.filter_degree import approach_factor
+
+            return approach_factor() * self.convergence_criterion
         return self.convergence_criterion_approach
 
     def __post_init__(self) -> None:
@@ -2281,8 +2400,65 @@ class SinglePointInput:
     kpoint_time_reversal: bool = False
     """Whether the SCF runs the pairs ``k``, ``-k`` of the equal-weight mesh ``kpoints`` (one point of each with
     twice the weight, :func:`~parsec_python.Grid.kpoints.time_reversal_reduced`): set by the input reader for the
-    whole mesh that forces and moving atoms of scalar or collinear-spin orbitals keep
-    (``PARSEC_KPOINT_TIME_REVERSAL``)."""
+    whole mesh that forces and moving atoms of scalar or collinear-spin orbitals or of non-magnetic spin-orbit
+    coupling keep (``PARSEC_KPOINT_TIME_REVERSAL``, ``PARSEC_SOC_KPOINT_WEDGE``)."""
+    kpoint_shortest_representatives: bool = False
+    """Whether the representatives of the irreducible wedge of ``monkhorst_pack_shift`` are the shortest images of
+    the folded points modulo the reciprocal lattice (:func:`~parsec_python.Grid.kpoints.fold_to_shortest`): set by
+    the input reader for the default routines under ``PARSEC_KPOINT_FOLD=shortest``, and for a mesh whose free level
+    is below zero on Fortran-derived routines that were not requested (``PARSEC_KPOINT_MESH_GUARD``).  ``False``: folded into
+    ``(-1/2, 1/2]`` (:func:`~parsec_python.Grid.kpoints.fold_to_centered_zone`)."""
+    kpoint_tie_images: bool = False
+    """Whether a point of the Monkhorst-Pack mesh of the default routines on an oblique cell with several shortest
+    images on the zone boundary runs as all of them, each with an equal share of its weight: every point of
+    ``kpoints`` (the whole mesh in shortest images, :func:`~parsec_python.Grid.kpoints.tie_shared_points` in
+    :func:`~parsec_python.Grid.kpoints.kpoint_sampling`) and the stars of the wedge of ``monkhorst_pack_shift``, split
+    into the orbits of exact images (:func:`~parsec_python.Grid.kpoints.irreducible_monkhorst_pack` with ``ties``).
+    Set by the input reader under ``PARSEC_KPOINT_FOLD=shortest`` except for a hybrid (whose exchange needs one point
+    per class) and for ``Create_DOS`` and ``Output_GW`` (one point per mesh point, BerkeleyGW's unfolding), and for a
+    ``Kpoint_List`` that ``PARSEC_KPOINT_LIST_FOLD`` moves to its shortest images (``auto``, ``shared``)."""
+    kpoint_written_ties: bool = False
+    """Whether the ties of ``kpoint_tie_images`` are those of a written ``Kpoint_List``, found up to the precision of
+    the input (:func:`~parsec_python.Grid.kpoints.written_tie_images`) instead of to round-off."""
+    kpoint_wedge_list: bool = False
+    """Whether ``kpoints`` is the irreducible wedge of a k-point grid under ``space_group`` (its points stand for
+    their stars), whatever its weights: set by the input reader for the forces of a generalized grid's wedge
+    (``PARSEC_GENERALIZED_FORCE_WEDGE``), whose nonlocal forces are completed over the group
+    (:func:`~parsec_python.Forces.periodic.reduced_kpoint_operations`)."""
+    force_space_group: object | None = None
+    """The operations the forces and the moved positions are averaged over where they are more than those of
+    ``space_group`` (a :class:`~parsec_python.Grid.space_group.SpaceGroup`): the operations that map the grid and the
+    mesh onto themselves, of which a wedge of the default routines keeps those that keep the grid's finite-difference
+    operators (``PARSEC_KPOINT_FORCE_GROUP=crystal``, :func:`parsec_python.Forces.periodic.periodic_force_operations`).
+    ``None``: those of ``space_group``."""
+    density_stage_group: object | None = None
+    """The subgroup of ``space_group`` a single point continues with after its SCF has converged with the density
+    averaged over ``space_group``: from that state the loop runs again with the density averaged over this group
+    (``PARSEC_KPOINT_LIST_DENSITY_GROUP=staged``, a ``Kpoint_List`` whose stars are complete on an oblique grid,
+    :func:`parsec_python.Grid.list_density_group.list_density_group`).  ``None``: one SCF."""
+    hybrid_kpoint_wedge: bool = False
+    """Whether the Monkhorst-Pack mesh of a hybrid single point runs as its irreducible wedge under the operations of
+    ``space_group`` that map the mesh onto itself and the grid's finite-difference operators onto themselves (and time
+    reversal), with the density symmetrized over them, its semilocal start included: set by the input reader under
+    ``PARSEC_HYBRID_KPOINT_WEDGE=on``, the default since 2026-11-23
+    (:func:`parsec_python.Grid.kpoints.hybrid_wedge_group`, :func:`parsec_python.SCF.hybrid_periodic.hybrid_mesh_stars`).
+    ``False``: the time-reversal pairs of the mesh (or the deferred wedge of ``auto``, below)."""
+    kpoint_superlattice: tuple | None = None
+    """The generalized regular grid whose irreducible wedge ``kpoints`` is for a hybrid (``Kpoint_Method:
+    generalized`` with ``hybrid_kpoint_wedge``): ``(H, t)``, the Hermite normal form of the superlattice (the rows of
+    the 3x3 integer matrix whose columns are the superlattice vectors in lattice coordinates) and the bits of its shift
+    ``H^-T t/2``, of which the exchange
+    reaches every point through the images of the wedge (:func:`parsec_python.SCF.hybrid_periodic.hybrid_mesh_stars`).
+    ``None``: a Monkhorst-Pack mesh or no wedge."""
+    hybrid_kpoint_wedge_deferred: object | None = None
+    """The wedge a hybrid single point takes after its semilocal start (``PARSEC_HYBRID_KPOINT_WEDGE=auto``, a
+    :class:`parsec_python.Grid.kpoints.DeferredHybridWedge`): the input is that of the time-reversal pairs (``off``),
+    and the Fock loop moves to the wedge where the start fills every state to 0 or 1
+    (:meth:`parsec_python.SCF.hybrid_periodic.BlochExchange.after_start`).  ``None``: no such wedge."""
+    kpoint_cheap_wedge: object | None = None
+    """The wedge of the whole space group that a single point of an oblique Fortran-route mesh starts on and checks
+    against the exact wedge this input holds (``PARSEC_FORTRAN_MESH_WEDGE=check``, a
+    :class:`parsec_python.SCF.wedge_check.CheapWedge`).  ``None``: the input's wedge alone."""
     bands: BandStructureSettings | None = None
     """Non-self-consistent band structure to compute after the SCF (periodic
     systems only); see :class:`BandStructureSettings`."""
@@ -2308,6 +2484,17 @@ class SinglePointInput:
     embedding: EmbeddingSettings | None = None
     """PARSEC 1.5's frozen-density embedding (``Potential_Field``) of an
     isolated, spin-unpolarized tip run; ``None`` without it."""
+    forces_wanted: bool = False
+    """Whether the forces of the structures are wanted (a relaxation,
+    molecular dynamics, manual movements without ``Skip_Force: true``,
+    ``Calculate_Force``), which the input reader records.
+    ``PARSEC_HARTREE_VARIATIONAL=auto`` can give such a cluster the Hartree
+    potential that is the derivative of its Hartree energy
+    (:mod:`parsec_python.Hartree.variational`)."""
+    ionic_loop: bool = field(default=False, compare=False)
+    """Whether the structure is one of an ionic loop (``Minimization``, also manual movements and their restarts, or
+    molecular dynamics), which the input reader records: ``PARSEC_FOCK_SPIN_FLIP=auto`` tests single points only
+    (:mod:`parsec_python.SCF.fock_stability`).  Not in the repr, nor in comparisons of inputs."""
 
     def __repr__(self) -> str:
         # Point charges and charged sheets that are not there, and the
@@ -2320,6 +2507,16 @@ class SinglePointInput:
             "monkhorst_pack_shift": self.monkhorst_pack_shift is None,
             "space_group": self.space_group is None,
             "embedding": self.embedding is None,
+            "kpoint_shortest_representatives": not self.kpoint_shortest_representatives,
+            "kpoint_tie_images": not self.kpoint_tie_images,
+            "kpoint_written_ties": not self.kpoint_written_ties,
+            "kpoint_wedge_list": not self.kpoint_wedge_list,
+            "kpoint_superlattice": self.kpoint_superlattice is None,
+            "kpoint_cheap_wedge": self.kpoint_cheap_wedge is None,
+            "force_space_group": self.force_space_group is None,
+            "density_stage_group": self.density_stage_group is None,
+            "forces_wanted": not self.forces_wanted,
+            "ionic_loop": True,
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -2426,8 +2623,12 @@ class BandStructureResult:
     over the segments; ``segment_counts[i]`` consecutive k-points belong to
     segment ``i`` (``segment_names[i]``).  ``fermi_level`` is the SCF Fermi
     level in the same energy zero.  ``residual_norms`` (channel, k) is the
-    largest ``|H v - e v|`` over the reported states: the Fortran CHEBFF
-    solver has no convergence test, so this is the quality diagnostic.
+    largest ``|H v - e v|`` over the reported states (the Fortran CHEBFF
+    solver has no convergence test, so this is the quality diagnostic); at a
+    k-point solved in sectors under ``PARSEC_BAND_REPORTED_RESIDUALS=off`` it
+    also covers the margin states of the sectors, which are not reported.
+    ``residual_scope`` is ``"reported levels"`` where those margin states were
+    left out of the sector test (``auto``), ``None`` otherwise.
     ``spin_expectation`` (spinor Hamiltonians) is ``<sigma_x,y,z>`` of every
     state, shape ``(1, n_kpoints, n_states, 3)``.
     """
@@ -2444,6 +2645,15 @@ class BandStructureResult:
     attempts: np.ndarray | None = None
     """Diagonalization attempts per ``(channel, k-point)``: 1 unless the CHEBDAV
     re-solve with a larger block was needed (see :mod:`parsec_python.SCF.bands`)."""
+    residual_scope: str | None = None
+    residual_tested: np.ndarray | None = None
+    """``(channel, k)`` mask of the k-points whose solve applied ``residual_test`` (``None``: all of them); the host
+    CHEBDAV locks its pairs against its running Ritz values instead."""
+    residual_test: float | None = None
+    """The relative residual test of the converged first solve of the k-points (``Diag_Tolerance``), ``None`` where
+    the first solve made fixed cycles (``PARSEC_BAND_CONVERGENCE=off``); a k-point whose largest residual exceeds it
+    times the largest ``|e|`` of its levels did not converge
+    (:func:`parsec_python.SCF.bands.unconverged_band_points`)."""
 
     @property
     def segment_index(self) -> np.ndarray:
@@ -2530,6 +2740,43 @@ class HybridEnergyBreakdown(EnergyBreakdown):
 
 
 @dataclass(frozen=True)
+class HybridMeshRouteRecord:
+    """The mesh the Fock loop of a hybrid single point runs on after its semilocal start
+    (``PARSEC_HYBRID_KPOINT_WEDGE=auto``, :meth:`parsec_python.SCF.hybrid_periodic.BlochExchange.after_start`).
+
+    ``route`` ``wedge``: the start filled every state to 0 or 1, and the Fock loop runs on the ``points``
+    representatives of the irreducible wedge of the ``mesh_points`` mesh under ``operations`` operations (the start
+    ran on its ``pairs_points`` time-reversal pairs); ``pairs``: ``partly_filled`` states of the start lay within
+    ``tolerance`` of neither 0 nor 1 (the largest ``min(f, 1 - f)`` is ``largest_fractional_occupation``), and the
+    run keeps the pairs, as ``off`` (``points`` the k-points of the wedge ``on`` would run, 0 where unknown), or the
+    wedge could not be made (``reason``).  At the end of a Fock loop whose last inner loop has ``partly_filled``
+    states (a metal; :meth:`parsec_python.SCF.hybrid_periodic.BlochExchange.after_loop`, a NOTE that changes
+    nothing): ``wedge_partly_filled`` on the wedge of ``points`` k-points (``reason`` ``wedge`` for a run on the wedge
+    from its start, ``PARSEC_HYBRID_KPOINT_WEDGE=on``; ``start`` after an insulating start under ``auto``;
+    ``carried`` for a later structure of a relaxation that kept the wedge of the structure before);
+    ``pairs_partly_filled`` on the ``points`` time-reversal pairs of the mesh.  ``instability`` is the outer iteration
+    at which dexx rose tenfold above its smallest earlier value (the state the loop approached was unstable), ``None``
+    where it did not; ``start_partly_filled`` the partly filled states of the semilocal start (a metal whose Fock loop
+    ends with every state 0 or 1 has ``partly_filled`` 0); ``level_change`` the largest change of the density matrix
+    of a k-point of the wedge by the average over the operations its images need at the last inner loop
+    (``PARSEC_HYBRID_WEDGE_LEVELS``, :mod:`parsec_python.SCF.wedge_levels`).  It is no SCF iteration and carries no
+    levels of its own."""
+
+    route: str
+    points: int
+    mesh_points: int
+    pairs_points: int
+    operations: int
+    partly_filled: int
+    largest_fractional_occupation: float
+    tolerance: float
+    reason: str = ""
+    instability: int | None = None
+    start_partly_filled: int = 0
+    level_change: float = 0.0
+
+
+@dataclass(frozen=True)
 class SpinSectorFallbackRecord:
     """A spin-polarized loop in the symmetry sectors left them (``Spin_Symmetry_Sectors``).
 
@@ -2553,8 +2800,47 @@ class SpinSectorFallbackRecord:
     measure: str = "largest min(f, 1-f)"
     # ``spin``: the sectors of a cluster (Spin_Symmetry_Sectors), the run starts again on the full grid;
     # ``kpoint``: the sectors of the k-points of a periodic loop (PARSEC_KPOINT_SECTOR_GUARD), the loop starts
-    # again with one task per k-point.
+    # again with one task per k-point; ``weighted``: the weighted sectors of a subgroup (a spin guard that fired, or
+    # occup.in with unequal occupations of partners), the run starts again in the sectors of the abelian group;
+    # ``spin_flip``: a loop of a system prepared with PARSEC_SPIN_FLIP_SYMMETRY=auto solves both channels
+    # (SCF.spin_polarized: ``reason`` why, ``largest_fractional_occupation`` the deviation that ``measure`` names,
+    # against ``tolerance``; ``measure`` empty where the reason has none), said before the loop starts;
+    # ``spin_flip_late``: a loop of PARSEC_SPIN_FLIP_SYMMETRY=late takes the route from ``stage`` on, or (``stage`` the
+    # end of the loop) its channels stayed apart and it solved both throughout; ``spin_flip_continued``: a start below
+    # the state of the route and what the loop without the flip from it ended in (PARSEC_SPIN_FLIP_CONTINUATION=auto);
+    # ``spin_flip_stable``: the state of such a loop passed the test of PARSEC_SPIN_FLIP_STABILITY=auto and is kept
+    # (``largest_fractional_occupation`` the largest eigenvalue of the response, ``multiplets`` the summary);
+    # ``kpoint_stable``: the state of a non-collinear loop in the sectors of its k-points passed the stability test of
+    # PARSEC_NONCOLLINEAR_SECTOR_STABILITY=auto and is kept (the same fields);
+    # ``kpoint_continued``: which state an unstable loop of those sectors kept after the loop without sectors continued
+    # from it, displaced (``largest_fractional_occupation`` the free energy of that loop below the sectors'), or after
+    # a line search along the direction of the instability whose gain does not pay that loop (PARSEC_NONCOLLINEAR_
+    # SECTOR_CONTINUATION=auto: ``largest_fractional_occupation`` the gain, ``tolerance`` the gain it takes);
+    # ``spin_stable``, ``spin_unstable`` and ``spin_continued``: the state of a collinear spin run in the sectors
+    # tested on the full grid (PARSEC_SPIN_SECTOR_STABILITY=auto, acceleration.SCF.sector_stability): kept, unstable
+    # (the loop on the full grid follows), and which state was kept after it (or after a line search that did not pay,
+    # or against the result of the guard's route where a guard had fired); ``spin_stability_skipped``: the note of a
+    # spin run under that switch that does not take the test (``reason`` why); ``spin_full_grid_stable``,
+    # ``spin_full_grid_unstable`` and ``spin_full_grid_continued``: the same for the state of a spin run on the full
+    # grid (PARSEC_SPIN_FULL_GRID_STABILITY=auto, acceleration.SCF.full_grid_stability); ``spin_constrained``: the
+    # penalty on the local moments of PARSEC_SPIN_CONSTRAINED_START=auto released (SCF.moment_constraint);
+    # ``doublet``, ``sector_doublet`` and ``kpoint_doublet`` (the k-point sectors): the note of a kept result
+    # (PARSEC_SPIN_GUARD_DOUBLETS); ``symmetric_level``: the note of an unpolarized run of weighted sectors that ends
+    # with a partly filled degenerate level at the Fermi level, kept (acceleration.driver._say_symmetric_level);
+    # ``weighted_hybrid``: an unpolarized hybrid in the weighted sectors with a partly filled degenerate level after
+    # ``stage``, which starts again in the sectors of the abelian group (PARSEC_ORBITAL_GROUP_HYBRID,
+    # ``acceleration/SCF/hybrid.WeightedHybridAbandoned``).
     route: str = "spin"
+    # Where the full grid of the ``spin`` route goes (the accelerated driver's plan, PARSEC_SPIN_FALLBACK_SHARED):
+    # ``on the full grid of one device (...)``, ``as one sector of the identity whose basis ... share (...)``, or
+    # ``none`` where no layout fits and the run stops; empty where no plan was made (the reference solver).
+    layout: str = ""
+    # (route ``weighted``) the sectors of the abelian group would stop the same state, and the run goes straight to
+    # the full grid, whose own record follows (PARSEC_WEIGHTED_GUARD_SHORTCUT=auto)
+    abelian_skipped: bool = False
+    # what was found is a doublet whose partners are states of one sector (PARSEC_SPIN_GUARD_DOUBLETS); with ``route``
+    # ``doublet`` the run keeps its result and this record is only the note of it
+    doublet: bool = False
 
 
 @dataclass(frozen=True)
@@ -2690,6 +2976,9 @@ class RunTimings:
     detail: dict[str, float] = field(default_factory=dict)
     """Seconds and counters of the parts of a stage that a driver measures inside its eigensolver
     workers (k-point drivers); worker seconds are summed over the workers."""
+    notes: dict[str, str] = field(default_factory=dict)
+    """Lines of text a driver's solver reports beside ``detail`` (``kpoint_symmetry_detection``: the cell group of
+    the k-point sectors and its atom tolerance, or why there are none)."""
 
 
 @dataclass(frozen=True)
@@ -2746,6 +3035,12 @@ class SCFIteration:
     # on the same V_in, whose eigensolver passes converge the levels; the loop
     # converged at the iteration before (its residual is the loop's).
     level_refinement: bool = field(default=False, repr=False)
+    # PARSEC_STATES_CLOSE_MULTIPLET (SCF/state_extension.py): the NOTE of an iteration after which the loop takes
+    # more states, empty otherwise.
+    state_count_note: tuple[str, ...] = field(default=(), repr=False)
+    # PARSEC_FILTER_DEGREE_STALL (SCF/filter_degree.py): the NOTE of an iteration after which a stalled loop takes its
+    # starting later-SCF degree back, empty otherwise.
+    filter_degree_note: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def spin_polarized(self) -> bool:
@@ -2771,7 +3066,11 @@ class SpinChannelResult:
     fields of the same names of :class:`SinglePointResult`.
     ``electron_count`` is the sum of the occupations (``totel`` of
     ``flevel.f90``).  ``eigensolver_state`` is the buffered eigensubspace of
-    the channel.
+    the channel.  ``sector_states``: where the weighted symmetry sectors of
+    a subgroup solved the channel (the lists above then hold every partner
+    of a weighted state), the states they solved as ``(representations,
+    occupations times weights, weights)``, as
+    :attr:`SinglePointResult.sector_states`; ``None`` otherwise.
     """
 
     eigenvalues: np.ndarray
@@ -2785,6 +3084,7 @@ class SpinChannelResult:
     next_effective_potential: np.ndarray
     electron_count: float
     eigensolver_state: object | None = None
+    sector_states: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -2819,6 +3119,8 @@ class SpinPolarizedSCFIteration:
     # loop): the iteration after the converged one, on the same V_in, as in
     # SCFIteration.
     level_refinement: bool = field(default=False, repr=False)
+    # PARSEC_FILTER_DEGREE_STALL, as in SCFIteration.
+    filter_degree_note: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -3010,6 +3312,10 @@ class SpinPolarizedSinglePointResult:
     meta_gga: object | None = field(default=None, repr=False)
     """A meta-GGA with k-points: the :class:`parsec_python.SCF.meta_gga.MetaGGARecord` of the loop (as
     :class:`SinglePointResult`); ``None`` otherwise."""
+    nonlocal_forces: np.ndarray | None = None
+    """``(atoms, 3)`` nonlocal force of both channels of a k-point loop that keeps no orbitals (the MPI k-point pools,
+    ``compute_forces="fortran"`` of :func:`parsec_python.SCF.kpoints.run_scf_kpoints_spin_polarized`), summed from the
+    orbitals of every task in its last step; ``None`` otherwise."""
 
     @property
     def magnetic_moment(self) -> float:
@@ -3066,6 +3372,8 @@ class SelfConsistentSOCIteration:
     diagonalization_seconds: float = 0.0
     total_seconds: float = 0.0
     """Seconds of this iteration's diagonalization and of the whole iteration (0 where not measured)."""
+    # PARSEC_FILTER_DEGREE_STALL, as in SCFIteration.
+    filter_degree_note: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass

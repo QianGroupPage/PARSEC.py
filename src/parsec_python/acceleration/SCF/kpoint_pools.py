@@ -20,6 +20,14 @@ occupations agree on all ranks; the density (and every other part of ``accumulat
 states) is formed by each rank from its columns and summed over ``COMM_WORLD`` (``Allreduce``).  The
 orbitals are not gathered (``vectors`` is an empty block), which the drivers that need them refuse.
 
+The two-component spinors of the spin-orbit and non-collinear drivers (``KPointJob.spinor``: ``2 N_grid`` rows) take
+the pools as well under ``PARSEC_MPI_SPINOR_POOLS=auto`` (:func:`mpi_spinor_pools_setting`, the default; ``off``: the
+row-distributed solver of :mod:`.kpoint_mpi`, as before): their extras, the ``<S_z>`` of the states and the nonlocal
+force, are formed by every rank from its columns (``extras_by_columns``, the moments placed at their states), and so
+are those of the double-group sectors of their k-points (``accumulate_by_columns``: the occupations of the Kramers
+partners of a rank's columns).  The memory of the SCF step beside the subspaces (``resident_device_bytes``, the
+multicollinear frame) is taken off the usable memory of a device.
+
 The number of pools.  ``PARSEC_KPOINT_POOLS`` (``--kpoint-pools``) sets it; by default it is the one
 that balances the work best, the largest of the equally balanced counts (fewer ranks per pool, less
 exchange), among the counts whose memory per GPU (:func:`pool_memory_bytes`) fits 90 % of the device:
@@ -61,6 +69,7 @@ from parsec_python.SCF.kpoint_solver import (
     KPointJob,
     device_solver_supports,
     job_eigval_settings,
+    pool_building,
     residual_max,
     resized_job,
     task_rows,
@@ -78,6 +87,7 @@ from ..Eigensolvers.chebff_columns import (
 from ..Eigensolvers.chebff_spinor import _filter_columns
 from ..Eigensolvers.mpi_shared_basis import exchange_bytes
 from ..Parallel import mpi
+from .kpoint_real import matched_state, psi_gauge_for
 
 POOLS_ENV = "PARSEC_KPOINT_POOLS"
 ASSIGN_ENV = "PARSEC_KPOINT_POOL_ASSIGN"
@@ -103,6 +113,37 @@ _SPARSE_TASK_BYTES_PER_POINT = 36 * 12
 _CONTEXT_BYTES = 3 << 29  # CUDA context, cuBLAS/cuSOLVER work spaces
 
 
+class RankStatesMismatch(NotImplementedError):
+    """:class:`RankStates` that the pools of a solver cannot take: laid out by pools of another plan or Ritz route, or
+    without a task of this rank (the same decision on every rank)."""
+
+
+class RankStates(dict):
+    """The Ritz states of the tasks of one rank of the MPI k-point pools (its column shares of each task), with the
+    plan of the pools and the Ritz route that laid them out (:meth:`MPIPoolKPointSolver.export_rank_states`).
+
+    A solver of the same job takes them back (:meth:`MPIPoolKPointSolver.import_states`) where its pools are formed
+    alike: the opt-in spin stability tests of the k-point loops under ``--mpi`` (``PARSEC_SPIN_STABILITY_MPI``,
+    :mod:`.kpoint_spin_stability`), whose probes and continuation start from the states of the loop on every rank.  The
+    states of the other ranks stay there.  Truthy on every rank (also one that holds no task), so that every rank
+    imports alike."""
+
+    def __init__(self, states=(), *, plan, route) -> None:
+        super().__init__(states)
+        self.plan = plan
+        self.route = route
+
+    def __bool__(self) -> bool:
+        return True
+
+    def copy(self) -> "RankStates":
+        return RankStates(self, plan=self.plan, route=self.route)
+
+    def empty(self) -> "RankStates":
+        """An empty mapping of the same plan (for copies of the states)."""
+        return RankStates((), plan=self.plan, route=self.route)
+
+
 def _round_width(dimension: int) -> int:
     """Columns per rank in a round of the block route (:meth:`.chebff_columns.ColumnGroup.block_rounds`)."""
     return max(1, exchange_bytes() // (16 * max(int(dimension), 1)))
@@ -123,6 +164,23 @@ def assignment_mode() -> str:
     text = os.environ.get(ASSIGN_ENV, "").strip().lower() or "auto"
     if text not in ("auto", "cyclic"):
         raise ValueError(f"{ASSIGN_ENV} must be auto or cyclic, not {text!r}")
+    return text
+
+
+SPINOR_POOLS_ENV = "PARSEC_MPI_SPINOR_POOLS"
+
+
+def mpi_spinor_pools_setting() -> str:
+    """``PARSEC_MPI_SPINOR_POOLS``: ``auto`` (the default) solves the two-component spinors of the spin-orbit and
+    non-collinear k-point drivers of an MPI run on these pools, as the scalar k-points (their moments and nonlocal
+    forces summed by the ranks over their columns, so that the forces and the double-group sectors of the k-points run
+    under ``--mpi``); ``off`` keeps them on the row-distributed solver of :mod:`.kpoint_mpi`, every task split by blocks
+    of grid rows over all ranks, as before (forces refused, sectors skipped).  Another value is an error before the
+    SCF."""
+
+    text = os.environ.get(SPINOR_POOLS_ENV, "auto").strip().lower() or "auto"
+    if text not in ("auto", "off"):
+        raise ValueError(f"{SPINOR_POOLS_ENV} must be auto or off, not {text!r}")
     return text
 
 
@@ -579,6 +637,7 @@ class MPIPoolKPointSolver:
         backend: str | None = None,
         context=None,
         pools: int | None = None,
+        real_gamma: bool | None = None,
         **_ignored,
     ) -> None:
         from ..Hamiltonian.device_bloch import DeviceBlochConverter, NumpyArrayBackend
@@ -604,6 +663,18 @@ class MPIPoolKPointSolver:
             self.converter = plan.converter(context.local_rank)
             # the local term in one kernel where the grid is an orthorhombic periodic one (.bloch_stencil)
             self.converter.fused_stencil = True
+            # the Gamma point in real arithmetic (PARSEC_KPOINT_REAL_GAMMA): given by a solver of sectors (decided on
+            # the k-points it splits), else decided on this job (.kpoint_real.real_gamma_applies; the same on every
+            # rank: the job and the environment)
+            from .kpoint_real import real_gamma_applies
+
+            self.converter.real_gamma = (
+                real_gamma_applies(job, self.problem_size) if real_gamma is None else bool(real_gamma)
+            )
+        # the psi gauge of the time-reversal invariant points in the Bloch form (PARSEC_KPOINT_TRIM_REAL,
+        # .kpoint_real.PsiGauge), by task: only on the GPU (the CPU ranks keep the route of before)
+        self.gauges: dict[int, Any] = {}
+        self._psi = plan is not None
         self.backend = self.converter.backend
         self.xp = self.backend.xp
         self.n_workers = context.size
@@ -629,7 +700,10 @@ class MPIPoolKPointSolver:
             return float("inf")
         self.backend.use()
         _, total = self.backend.cp.cuda.runtime.memGetInfo()
-        return _USABLE_FRACTION * float(total)
+        # what the SCF step holds on this device beside the subspaces (the multicollinear XC of a non-collinear loop)
+        resident = getattr(self.job, "resident_device_bytes", None) or {}
+        held = float(resident.get(int(self.backend.cp.cuda.Device().id), 0))
+        return _USABLE_FRACTION * float(total) - held
 
     def _set_up(self, settings) -> None:
         """Form the pools (collective: every rank calls it at its first solve)."""
@@ -709,6 +783,12 @@ class MPIPoolKPointSolver:
         self.group = ColumnGroup(comm, self.xp, sync=sync, mpi=getattr(context, "MPI", None))
         self.route = route
         self.group.route = route
+        pending = getattr(self, "_pending_states", None)
+        if pending is not None:
+            # the states of a solver of the same job, imported before the first solve (import_states): they take the
+            # columns of these pools where the plans agree (the same on every rank: both plans came from the root)
+            self._pending_states = None
+            self._install_rank_states(pending)
 
     # ------------------------------------------------------------------- steps
     def solve(
@@ -741,20 +821,36 @@ class MPIPoolKPointSolver:
             kept = getattr(self, "_kept", None)
             if kept is not None and kept not in wanted and kept in self.states:
                 self._spill(kept, self.states[kept])  # host storage keeps one subspace on the device: the next
+        from parsec_python.Eigensolvers.eigval import first_solve_converges
+
         for task in order:
             requested = task_states(self.job, task)
             start = time.perf_counter()
-            hamiltonian = self.job.make_hamiltonian(task, potentials)
+            # every rank of the pool makes the Hamiltonian of this task here: the spinor drivers build its Bloch projectors
+            # with the atoms dealt over them (pool_building, spin_orbit_projector_builder)
+            with pool_building(self):
+                hamiltonian = self.job.make_hamiltonian(task, potentials)
             self._tick("hamiltonian", start)  # the Bloch projectors of a k-point on first use
             start = time.perf_counter()
+            gauge = psi_gauge_for(self.job, task, hamiltonian, self.gauges) if self._psi else None
+            if gauge is not None:
+                hamiltonian = gauge.hamiltonian(hamiltonian)
             operator = self.converter.operator(hamiltonian)
             self._tick("upload", start)
             if not self.static_bytes:
                 self.static_bytes = _static_device_bytes(operator)
             state = self.states.pop(task, None)
+            # a real subspace into a complex solve (the exchange loop of a hybrid after its real semilocal start at
+            # Gamma), or a complex one dropped before a real solve (.kpoint_real)
+            state = matched_state(
+                state, bool(getattr(operator, "real_arithmetic", False)), None if gauge is None else "psi"
+            )
             self._release_cached()
             self._resident(state)
             state = self._carried(state, requested, settings, operator)
+            # a task that grew starts its first solve from the columns of its former basis
+            # (PARSEC_KPOINT_SECTOR_WARM_GROWTH; the same decision on every rank of the pool)
+            grown = self._growth_start(task, state, settings, operator, None if gauge is None else "psi")
             start = time.perf_counter()
             result = solve_column_eigval(
                 operator,
@@ -764,13 +860,15 @@ class MPIPoolKPointSolver:
                 state=state,
                 xp=self.xp,
                 sync=backend.synchronize,
-                converge_first=settings.initial_method == "chebdav",
+                converge_first=first_solve_converges(settings),
                 route=self.route,
+                start=grown,
             )
-            del state
+            del state, grown
             self._tick("solve", start)
             for name, value in result.stats.items():
                 self._stats[name] = self._stats.get(name, 0.0) + value
+            result.state.gauge = None if gauge is None else "psi"
             self.states[task] = result.state
             if self.group.is_root:
                 found[task] = np.asarray(result.eigenvalues, dtype=np.float64)
@@ -811,11 +909,70 @@ class MPIPoolKPointSolver:
             if not bool(self.context.bcast(fits, root=0)):
                 return False
         self.job = job
-        for task in counts:
-            self.states.pop(task, None)
+        from .kpoint_sectors import kpoint_sector_warm_growth_setting, refined_state
+
+        warm = kpoint_sector_warm_growth_setting() != "off" and self.group is not None
+        starts = getattr(self, "_growth_starts", None)
+        if starts is None:
+            starts = self._growth_starts = {}
+        for task in sorted(counts):
+            state = self.states.pop(task, None)
+            starts.pop(task, None)
             if getattr(self, "_kept", None) == task:
                 self._kept = None
+            if not warm or task not in self.tasks:
+                continue
+            # PARSEC_KPOINT_SECTOR_WARM_GROWTH: the columns of a refined state wait on the host for the first solve of
+            # the new count; the ranks of the pool (the same tasks, in this order) agree that every one of them has
+            # its columns, or all start from random vectors
+            saved = self._stage_growth(state) if refined_state(state) and state.layout is not None else None
+            agreed = saved is not None
+            if self.group.size > 1:
+                agreed = all(self._pool_comm.allgather(saved is not None))
+            if agreed:
+                starts[task] = (state.layout, saved, getattr(state, "gauge", None))
+            del state, saved
         return True
+
+    def _stage_growth(self, state):
+        """This rank's columns of ``state`` on the host (a spilled subspace as it is), or ``None`` where the host has
+        no room for them or the copy fails."""
+        from ..Eigensolvers.sector_growth import host_room
+
+        vectors = state.vectors
+        if isinstance(vectors, np.ndarray):
+            return vectors
+        with host_room(int(vectors.nbytes)) as fits:
+            if not fits:
+                self._stats["kpoint_warm_growth_no_room"] = self._stats.get("kpoint_warm_growth_no_room", 0.0) + 1.0
+                return None
+            try:
+                return _download(self.backend, vectors)
+            except Exception:  # noqa: BLE001 - any failure of the copy falls back to random vectors
+                self._stats["kpoint_warm_growth_failed"] = self._stats.get("kpoint_warm_growth_failed", 0.0) + 1.0
+                return None
+
+    def _growth_start(self, task: int, state, settings, operator, gauge):
+        """``(layout, columns)`` of the former basis of ``task`` (:meth:`resize_tasks`) for its first solve, or
+        ``None``; every rank of the pool decides alike (the same state, settings, gauge and operator)."""
+        from .kpoint_sectors import warm_growth_takes
+
+        starts = getattr(self, "_growth_starts", None) or {}
+        saved = starts.pop(task, None)
+        if saved is None:
+            return None
+        layout, columns, saved_gauge = saved
+        real = bool(getattr(operator, "real_arithmetic", False))
+        if (
+            state is not None
+            or not warm_growth_takes(settings)
+            or saved_gauge != gauge
+            or int(columns.shape[0]) != int(operator.shape[0])
+            or (real and np.iscomplexobj(columns))
+        ):
+            return None
+        self._stats["kpoint_warm_growths"] = self._stats.get("kpoint_warm_growths", 0.0) + 1.0
+        return layout, columns
 
     def trim_tasks(self, counts: dict) -> bool:
         """Fewer states for the tasks of ``counts`` (task -> states, each at most its present count), collective.
@@ -891,13 +1048,19 @@ class MPIPoolKPointSolver:
             vectors = self._device_vectors(state)
             values = np.asarray(occupations[task], dtype=np.float64)
             count = min(requested, values.size)
+            # the indices of the columns among the states of the task, where the job asks for them
+            # (KPointJob.accumulate_by_columns: the Kramers partners of the spinor sectors)
+            by_columns = bool(getattr(self.job, "accumulate_by_columns", False))
             if getattr(state, "layout", None) is None:
-                add(self.job.accumulate(task, vectors[:, :count], values[:count], xp=self.xp))
+                keywords = {"columns": np.arange(count, dtype=np.int64)} if by_columns else {}
+                add(self.job.accumulate(task, vectors[:, :count], values[:count], xp=self.xp, **keywords))
             else:
                 for first, local, width in requested_spans(state.layout, self.group.rank, count):
+                    keywords = {"columns": np.arange(first, first + width, dtype=np.int64)} if by_columns else {}
                     add(
                         self.job.accumulate(
-                            task, vectors[:, local : local + width], values[first : first + width], xp=self.xp
+                            task, vectors[:, local : local + width], values[first : first + width], xp=self.xp,
+                            **keywords,
                         )
                     )
             del vectors
@@ -1100,6 +1263,40 @@ class MPIPoolKPointSolver:
             sp.hstack(matrices, format="csc"), np.concatenate(signs), tuple(labels)
         )
 
+    def spin_orbit_projector_builder(self, grid, atoms, potentials, specifications, lattice_vectors=None, k_point=None):
+        """:func:`parsec_python.Eigensolvers.perturbative_soc.build_spin_orbit_projectors` with the atoms dealt over the
+        ranks of the pool, as :meth:`projector_builder` deals those of the Kleinman-Bylander projectors: each rank builds
+        the pairs of its contiguous share of the atoms (the pair of an atom does not depend on the others) and the pool
+        gathers them in atom order, the list of one whole build.
+
+        The spinor drivers build both where the ranks of a pool make a k-point's Hamiltonian together
+        (:func:`parsec_python.SCF.kpoint_solver.building_pool`); each rank built them whole before (Ge64 with spin-orbit
+        coupling, 2x2x2 k-points on 16 A100: 10.5 s of the 23.2 s of the run, and four nodes no faster than two).
+        """
+        from parsec_python.Eigensolvers.perturbative_soc import AtomSpinOrbitProjectors, build_spin_orbit_projectors
+
+        atoms = list(atoms)
+        group = self.group
+        if group is None or group.size == 1 or len(atoms) < group.size:
+            return build_spin_orbit_projectors(grid, atoms, potentials, specifications, lattice_vectors, k_point=k_point)
+        start = time.perf_counter()
+        first = len(atoms) * group.rank // group.size
+        last = len(atoms) * (group.rank + 1) // group.size
+        part = build_spin_orbit_projectors(
+            grid, atoms[first:last], potentials, specifications, lattice_vectors, k_point=k_point
+        )
+        pieces = self._pool_comm.allgather(
+            (first, [(item.atom_index, item.support_rows, item.v_ion, item.v_so, tuple(item.sign)) for item in part])
+        )
+        built = []
+        for offset, entries in sorted(pieces, key=lambda piece: piece[0]):
+            for index, rows, v_ion, v_so, sign in entries:
+                built.append(AtomSpinOrbitProjectors(
+                    atom_index=int(index) + int(offset), support_rows=rows, v_ion=v_ion, v_so=v_so, sign=tuple(sign)
+                ))
+        self._tick("projector_build", start)
+        return built
+
     def extras(self) -> list[Any]:
         """The job's extras of every task (``extras_by_columns``: the nonlocal forces), the same on every rank.
 
@@ -1125,12 +1322,12 @@ class MPIPoolKPointSolver:
             for first, local, width in spans:
                 if width <= 0:
                     continue
+                block = vectors[:, local : local + width]
+                gauge = self.gauges.get(task)
+                if gauge is not None:  # the psi gauge: the forces take the u gauge
+                    block = gauge.to_u(block, self.xp)
                 piece = np.asarray(
-                    _host(
-                        self.job.extras(
-                            task, vectors[:, local : local + width], xp=self.xp, columns=np.arange(first, first + width)
-                        )
-                    ),
+                    _host(self.job.extras(task, block, xp=self.xp, columns=np.arange(first, first + width))),
                     dtype=np.float64,
                 )
                 part = piece if part is None else part + piece
@@ -1151,8 +1348,8 @@ class MPIPoolKPointSolver:
         stacked = flat.reshape(stacked.shape)
         return [stacked[task] for task in range(self.job.n_tasks)]
 
-    def vectors(self, task: int) -> np.ndarray:
-        """Orbitals are not gathered: an empty block of the right number of rows."""
+    def vectors(self, task: int, columns: int | None = None) -> np.ndarray:
+        """Orbitals are not gathered: an empty block of the right number of rows (``columns`` changes nothing)."""
         return np.empty((self.problem_size, 0), dtype=np.complex128)
 
     def export_states(self) -> dict[int, Any]:
@@ -1161,11 +1358,41 @@ class MPIPoolKPointSolver:
             "runs without --mpi)"
         )
 
-    def import_states(self, states: dict[int, Any]) -> None:
-        raise NotImplementedError(
-            "the MPI k-point pools start from their own first solve (a hybrid functional's Fock loop runs "
-            "without --mpi)"
+    def export_rank_states(self) -> RankStates:
+        """The Ritz states of the tasks of this rank (its column shares) with the plan of the pools (:class:`RankStates`);
+        the solver keeps them.  Collective in no way: every rank exports its own."""
+        if self.plan is None:
+            raise NotImplementedError("the MPI k-point pools hold no Ritz states before their first solve")
+        return RankStates(
+            {task: self.states[task] for task in self.tasks if task in self.states}, plan=self.plan, route=self.route
         )
+
+    def import_states(self, states: dict[int, Any]) -> None:
+        """Take the :class:`RankStates` of a solver of the same job (another mapping is refused, as before): at once
+        where the pools are formed, else at their forming in the first solve; the plans must agree."""
+        if not isinstance(states, RankStates):
+            raise NotImplementedError(
+                "the MPI k-point pools start from their own first solve (a hybrid functional's Fock loop runs "
+                "without --mpi)"
+            )
+        if self.plan is None:
+            self._pending_states = states
+            return
+        self._install_rank_states(states)
+
+    def _install_rank_states(self, states: RankStates) -> None:
+        """The states of ``states`` as those of the tasks of this rank (the same decision on every rank: the plans of
+        both solvers came from the root)."""
+        if states.plan != self.plan or states.route != self.route:
+            raise RankStatesMismatch(
+                "the Ritz states of the MPI k-point pools were laid out by pools of another plan or Ritz route "
+                f"({states.plan.pools} pool(s), {states.route} route, against {self.plan.pools}, {self.route})"
+            )
+        missing = [task for task in self.tasks if task not in states]
+        if missing:
+            raise RankStatesMismatch(f"the imported Ritz states of the MPI k-point pools lack the tasks {missing}")
+        self.states = {task: states[task] for task in self.tasks}
+        self._kept = None
 
     def stats(self) -> dict[str, float]:
         """Eigensolver counters and seconds of this rank and its pool's exchanges; the plan."""
@@ -1203,6 +1430,7 @@ class MPIPoolKPointSolver:
 
     def close(self) -> None:
         self.states.clear()
+        self._pending_states = None
         comm, self._pool_comm = self._pool_comm, None
         free = getattr(comm, "Free", None)
         if free is not None:
@@ -1229,6 +1457,8 @@ def _static_device_bytes(operator) -> int:
             total += sum(int(getattr(value, part).nbytes) for part in ("data", "indices", "indptr"))
         elif hasattr(value, "nbytes"):
             total += int(value.nbytes)
+    # the kernel of the local term (its coefficients; the table of a sector of a k-point)
+    total += int(getattr(getattr(operator, "stencil", None), "device_bytes", 0) or 0)
     return total
 
 
@@ -1237,6 +1467,8 @@ __all__ = [
     "MPIPoolKPointSolver",
     "POOLS_ENV",
     "PoolPlan",
+    "RankStates",
+    "RankStatesMismatch",
     "assignment_mode",
     "plan_pools",
     "plan_pools_by_size",

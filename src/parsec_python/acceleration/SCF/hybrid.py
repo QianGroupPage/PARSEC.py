@@ -48,6 +48,62 @@ from ..Hamiltonian.exchange_device import (
 )
 
 
+#: The stage the Fock loop names for the guard after its semilocal start (SCF/hybrid.py).
+SEMILOCAL_START_STAGE = "the semilocal start of the Fock loop"
+
+
+class WeightedHybridAbandoned(RuntimeError):
+    """An unpolarized hybrid in the weighted sectors of a point group found a partly filled degenerate level.
+
+    The weighted sectors give every partner of a level one occupation and keep the density of the full group, so the
+    exact exchange cannot split such a level there, while the sectors of the abelian group and the full grid can: from
+    the symmetric ensemble, a saddle of the hybrid functional, they reach a lower state (PBE0 at 80 K, SCF 1e-10 Ry:
+    the C atom of Oh 0.108 Ry lower, CH4+ of Td 0.026, unpolarized O2 0.089).  ``stage`` names the loop, ``report``
+    (:class:`.spin_sectors.FractionalOccupations`) the levels; the driver starts the calculation again in the sectors
+    of the abelian group (``driver._SpinSectorFallback``), with a NOTE.
+    """
+
+    def __init__(self, stage: str, report) -> None:
+        self.stage = stage
+        self.report = report
+        # the warm start of the run of the abelian sectors (a cell after its semilocal start), None otherwise
+        self.warm_start = None
+        super().__init__(
+            f"weighted sectors of a hybrid: {report.reason} after {stage} "
+            f"({report.measure} = {report.largest:.3e} >= {report.tolerance:.0e}): " + "; ".join(report.lines)
+        )
+
+
+#: The reason of :func:`partly_filled_partner_levels`.
+PARTLY_FILLED_LEVEL_REASON = "a partly filled degenerate level"
+
+
+def partly_filled_partner_levels(result, tolerance: float | None = None):
+    """The partly filled degenerate levels of an unpolarized result of weighted sectors
+    (:class:`.spin_sectors.FractionalOccupations`), ``None`` where there are none, the result has no weighted sectors
+    or two channels (the guard of the spin sectors tests them).
+
+    The levels of :func:`.spin_sectors.weighted_partly_filled_levels`, which the NOTE of a semilocal run in the
+    weighted sectors reads too (``driver._say_symmetric_level``): every listed partner of a solved state of weight
+    ``w`` is a level of its own label, so a run of levels within :data:`.spin_sectors.MULTIPLET_WIDTH` over two or
+    more labels, one of whose occupations has ``min(f, 1 - f)`` of ``tolerance``
+    (:data:`.spin_sectors.SPIN_SECTOR_OCCUPATION_TOLERANCE` by default) or more, is partly filled; degenerate states
+    of one label mix as on the full grid and do not count.  The report names :data:`PARTLY_FILLED_LEVEL_REASON` and
+    the electrons of both spins of a level.
+    """
+
+    from .spin_sectors import SPIN_SECTOR_OCCUPATION_TOLERANCE, weighted_partly_filled_levels
+
+    if getattr(result, "spin", None) is not None:
+        return None
+    return weighted_partly_filled_levels(
+        result,
+        SPIN_SECTOR_OCCUPATION_TOLERANCE if tolerance is None else float(tolerance),
+        reason=PARTLY_FILLED_LEVEL_REASON,
+        both_spins=True,
+    )
+
+
 @dataclass(frozen=True)
 class DeviceFockOperator(FockOperator):
     """:class:`parsec_python.SCF.hybrid.FockOperator` whose channels live on devices.
@@ -105,6 +161,8 @@ class DeviceExchange:
         self.multipole_order = int(multipole_order)
         self.batch_size = int(batch_size)
         self.expansions: dict = {}
+        # the exchange of the weighted sectors of each point group (PARSEC_ORBITAL_GROUP_HYBRID), by reduction
+        self.weightings: dict = {}
         self._solvers: dict = {}
         self.bound: object | None = None
 
@@ -127,16 +185,27 @@ class DeviceExchange:
             volume_element,
             expansions=self.expansions,
             sector_devices=self._sector_devices(),
+            weightings=self.weightings,
         )
+
+    @staticmethod
+    def _solved_occupations(result):
+        """The occupations of the states ``result`` solved: those of the SCF loop, times their weights, for weighted
+        sectors (``sector_states``, whose ``occupations`` list every partner), else ``result.occupations``."""
+
+        solved = getattr(result, "sector_states", None)
+        if solved is not None:
+            return np.asarray(solved[1], dtype=np.float64)
+        return result.occupations
 
     def orbital_sets(self, result):
         """The channels of an SCF result, where its orbitals are: one set or two."""
 
         channels = getattr(result, "spin", None)
         if channels is None:
-            return (self.channel(result.wavefunctions, result.occupations, 2.0),)
+            return (self.channel(result.wavefunctions, self._solved_occupations(result), 2.0),)
         return tuple(
-            self.channel(channel.wavefunctions, channel.occupations, 1.0) for channel in channels
+            self.channel(channel.wavefunctions, self._solved_occupations(channel), 1.0) for channel in channels
         )
 
     # ----- the term in the Hamiltonians -------------------------------------
@@ -182,10 +251,14 @@ class DeviceExchange:
         states and the exchange do not fit together.  The window of the outer
         DIIS (``Exx_Outer_Mixing: diis``) is not in it: it takes what the
         devices have free while the loop runs (:func:`~.fock_device.window_fits`).
+        With ``PARSEC_FOCK_ISDF`` the pair tiles give way to the build of the
+        interpolation (:meth:`_with_interpolation`).
         """
 
         from ..Hamiltonian.exchange_device import estimated_box_points, planned_exchange_bytes
+        from ..Hamiltonian.exchange_isdf import fock_isdf_setting
 
+        rank = fock_isdf_setting()
         grid = reference.grid
         kernels = [kernel for kernel, _fraction, _omega in definition.terms]
         parity = self._planned_parity(grid, kernels)
@@ -219,7 +292,61 @@ class DeviceExchange:
             channels=2 if spin else 1,
             batch_size=self.batch_size,
             parity=parity,
+            pair_tiles=rank is None,
         )
+        if rank is not None:
+            counts = self._with_interpolation(counts, reference, parity, states, rank)
+        return counts
+
+    def require_interpolation_memory(self, reference, definition: HybridDefinition, states: int) -> None:
+        """``PARSEC_FOCK_ISDF`` on the full grid (no sectors, whose memory rules take :meth:`planned_device_bytes`):
+        the plan of the exchange with the build of the interpolation, refused before the SCF where it cannot fit a
+        device; nothing with the switch off."""
+
+        from ..Hamiltonian.exchange_device import estimated_box_points, planned_exchange_bytes
+        from ..Hamiltonian.exchange_isdf import fock_isdf_setting
+
+        rank = fock_isdf_setting()
+        if rank is None:
+            return
+        grid = reference.grid
+        kernels = [kernel for kernel, _fraction, _omega in definition.terms]
+        spin = bool(getattr(reference.input.scf, "spin_polarized", False))
+        counts = planned_exchange_bytes(
+            full_size=int(grid.size),
+            box_points=estimated_box_points(grid, kernels, self.multipole_order),
+            kernels=kernels,
+            sector_rows={None: int(grid.size)},
+            sector_devices={None: int(self.devices[0])},
+            devices=self.devices,
+            states=int(states),
+            channels=2 if spin else 1,
+            batch_size=self.batch_size,
+            parity=None,
+            pair_tiles=False,
+        )
+        self._with_interpolation(counts, reference, None, states, rank)
+
+    def _with_interpolation(self, counts: dict, reference, parity, states: int, rank: float) -> dict[int, int]:
+        """``counts`` (what stays of the exchange under PARSEC_FOCK_ISDF: the ACE projectors, the expansions and the
+        plans of the pair solver) with the build of the interpolation on every device of the process, refused where
+        a device cannot hold it."""
+
+        from ..Hamiltonian.exchange_isdf import isdf_planned_bytes, planned_layout, require_isdf_memory
+
+        rows, order = planned_layout(parity, periodic=_periodic_reference(reference) is not None)
+        planned = isdf_planned_bytes(
+            full_size=int(reference.grid.size),
+            rows=rows,
+            group_order=order,
+            states=int(states),
+            rank=float(rank),
+            weighted=hasattr(getattr(getattr(self.sectors, "decomposition", None), "reduction", None), "coset_images"),
+        )
+        counts = {int(device): int(count) for device, count in counts.items()}
+        for device in self.devices:
+            counts[int(device)] = counts.get(int(device), 0) + int(planned)
+        require_isdf_memory(counts)
         return counts
 
     def _planned_parity(self, grid, kernels):
@@ -319,14 +446,23 @@ def _periodic_reference(system):
     """The prepared reference system of a periodic cell, or ``None`` (an isolated system).
 
     ``system`` is an accelerated system (its ``reference``), a reference
-    system, or what only names a grid (the exchange service of an MPI rank,
-    ``SCF/hybrid_mpi.py``, which has no input: always a cluster, since a
-    periodic cell with an MPI context is refused by the driver).
+    system, or what only names a grid (the exchange service of an MPI rank
+    of a cluster, ``SCF/hybrid_mpi.py``, which has no input; the service of a
+    periodic cell passes its reference system since 2026-11-22).
     """
 
     reference = getattr(system, "reference", system)
     problem = getattr(reference, "input", None)
     return reference if getattr(problem, "periodic_cell", None) is not None else None
+
+
+def _grid_coordinates(system) -> np.ndarray:
+    """Cartesian coordinates (bohr) of the rows of the pair solver's grid: the reference grid of a periodic cell, the
+    system's grid of a cluster (the Kronecker solver's, :meth:`DeviceExchange.pair_solvers`)."""
+
+    reference = _periodic_reference(system)
+    grid = reference.grid if reference is not None else system.grid
+    return np.asarray(grid.coordinates, dtype=np.float64)
 
 
 def _new_loop_state(solver, state, index: int | None = None):
@@ -350,10 +486,73 @@ class DeviceFockEngine:
         self.device = exchange
         self.definition = definition
         self.solvers = exchange.pair_solvers(system, definition)
+        scf = getattr(getattr(system, "input", None), "scf", None)
+        # occup.in fills the partners of a weighted state alike (Occupations.weighted_fixed_occupations): its equal
+        # fractional occupations are the input's, which the abelian sectors keep too
+        self.fixed_occupations = getattr(scf, "fixed_occupations", None) is not None
+        # a periodic cell (PARSEC_ORBITAL_GROUP_HYBRID_CELL): a guard that fires after its semilocal start hands the
+        # converged potential of that start to the run of the abelian sectors (weighted_guard)
+        self.cell = _periodic_reference(system) is not None
+        # PARSEC_FOCK_ISDF: the pair densities interpolated (Hamiltonian/exchange_isdf.py), points kept for this loop
+        from ..Hamiltonian.exchange_isdf import IsdfExchange, fock_isdf_setting
+
+        rank = fock_isdf_setting()
+        # (the K-means of a new structure starts from the points of the one before: the memory of the run's exchange)
+        memory = exchange.__dict__.setdefault("isdf_memory", {})
+        self.isdf = None if rank is None else IsdfExchange(rank, _grid_coordinates(system), memory)
+
+    def weighted_guard(self, result, stage: str) -> None:
+        """Raise :class:`WeightedHybridAbandoned` where an unpolarized ``result`` of weighted sectors has a partly
+        filled degenerate level (:func:`partly_filled_partner_levels`).
+
+        :func:`parsec_python.SCF.hybrid.run_hybrid_scf` asks after its semilocal start and after every inner loop.
+        Nothing for orbitals of other sectors or of the full grid, for two channels (the guard of the spin sectors
+        tests them, ``SCF/spin_sectors.py``) and for the occupations of ``occup.in``.
+        """
+
+        if self.fixed_occupations:
+            return
+        report = partly_filled_partner_levels(result)
+        if report is not None:
+            error = WeightedHybridAbandoned(stage, report)
+            if getattr(self, "cell", False) and stage == SEMILOCAL_START_STAGE:
+                # A cell (a smeared metal, fcc Mg108 with PBE0 at 1000 K, paid its semilocal start twice): the run of
+                # the abelian sectors starts from the converged potential of this start (full-grid fields).
+                from parsec_python.SCF.single_point import SCFWarmStart
+
+                error.warm_start = SCFWarmStart(
+                    input_potential=np.asarray(result.next_effective_potential, dtype=np.float64),
+                    hartree_potential=np.asarray(result.hartree_potential, dtype=np.float64),
+                )
+            raise error
 
     @property
     def description(self) -> str:
         return self.solvers.description
+
+    def take_exchange_paths(self):
+        """The paths the builds took since the last call (counts: the parity classes or the full grid of a
+        cluster's sector orbitals, the translation classes of a periodic cell's (``PARSEC_CUPY_EXCHANGE_TRANSLATIONS``),
+        its pooled block or its fallback to the sector tiles, ``PARSEC_CUPY_EXCHANGE_POOL``), forgotten here; ``None``
+        where the pair solvers keep no such record.
+
+        The pair solvers are cached for the run of the driver (``DeviceExchange._solvers``): the Fock loop takes
+        the record at its start, after each of its steps and names those builds in its records
+        (:func:`parsec_python.SCF.hybrid.run_hybrid_scf`), so a later structure does not inherit them.
+        """
+
+        take = getattr(self.solvers, "take_paths", None)
+        return take() if callable(take) else None
+
+    def describe_exchange(self, paths) -> str:
+        """The pair solvers' description of the builds of ``paths`` (from :meth:`take_exchange_paths`)."""
+
+        describe = getattr(self.solvers, "describe", None)
+        text = str(describe(paths) if callable(describe) else self.solvers.description)
+        isdf = getattr(self, "isdf", None)
+        if isdf is not None and paths and int(paths.get("isdf", 0)) > 0:
+            text += "; " + isdf.describe()
+        return text
 
     def start_system(self, system, definition):
         return self.device.start_system(system, definition)
@@ -459,6 +658,19 @@ class DeviceFockEngine:
         return self.device.devices
 
     def exchange(self, sets, *, columns: str = "occupied", known=None):
+        if getattr(self, "isdf", None) is not None:
+            # Every column in one build (the occupied call too: its completion returns it), on every device.
+            return [
+                self.isdf.apply(
+                    (index, len(sets)),
+                    orbitals,
+                    self.solvers,
+                    self.device.devices,
+                    columns=columns,
+                    known=None if known is None else known[index],
+                )
+                for index, orbitals in enumerate(sets)
+            ]
         return [
             apply_device_exchange(
                 orbitals,
@@ -500,7 +712,8 @@ class DeviceFockEngine:
         """
 
         for orbitals in sets:
-            for sector in orbitals.sectors:
+            # (and the coset images of weighted sectors, which read the same bases)
+            for sector in orbitals.all_sources():
                 sector.vectors = None
         if result is not None:
             channels = getattr(result, "spin", None)
@@ -574,11 +787,28 @@ def device_exchange_for(
         else selected_device_ids(int(cp.cuda.Device().id))
     )
     hybrid_functional_of(scf)  # the input's overrides are valid
-    from ..Hamiltonian.exchange_device import exchange_parity_box_setting, exchange_parity_setting
+    from ..Hamiltonian.exchange_device import (
+        exchange_parity_box_setting,
+        exchange_parity_setting,
+        exchange_pool_setting,
+        weighted_exchange_images_setting,
+    )
 
-    # The switches of the parity classes are refused here when wrong.
+    from ..Hamiltonian.exchange_translations import exchange_column_update_setting, exchange_translation_setting
+
+    # The switches of the parity classes, of the pooled block of periodic sector orbitals and of their translation
+    # classes (PARSEC_CUPY_EXCHANGE_POOL, PARSEC_CUPY_EXCHANGE_TRANSLATIONS and the update of their W by column,
+    # PARSEC_CUPY_EXCHANGE_COLUMN_UPDATE, read by the builds of such orbitals only) are refused here when wrong.
+    from ..Hamiltonian.exchange_isdf import fock_isdf_setting
+
     exchange_parity_setting()
     exchange_parity_box_setting()
+    exchange_pool_setting()
+    fock_isdf_setting()
+    exchange_translation_setting()
+    exchange_column_update_setting()
+    # (and the form of the sectors in the exchange of weighted sectors, PARSEC_WEIGHTED_EXCHANGE_IMAGES)
+    weighted_exchange_images_setting()
     return DeviceExchange(
         backend=backend,
         sectors=sectors,
@@ -594,5 +824,8 @@ __all__ = [
     "DeviceExchange",
     "DeviceFockEngine",
     "DeviceFockOperator",
+    "PARTLY_FILLED_LEVEL_REASON",
+    "WeightedHybridAbandoned",
     "device_exchange_for",
+    "partly_filled_partner_levels",
 ]

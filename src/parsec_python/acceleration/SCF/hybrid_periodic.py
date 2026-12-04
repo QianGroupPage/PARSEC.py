@@ -37,14 +37,14 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from parsec_python.SCF.fock_diis import OccupiedBlock, array_module
+from parsec_python.SCF.fock_diis import OccupiedBlock, array_module, window_occupation_floor
 from parsec_python.SCF.hybrid_periodic import (
     BlochChannelExchange,
     BlochExchange,
     PeriodicFockOperator,
+    wedge_states,
 )
 from parsec_python.V_xc.bloch_exchange import BlochOrbitalSet, time_reversal_partners
-from parsec_python.V_xc.exact_exchange import OCCUPATION_THRESHOLD
 
 from ..Hamiltonian.bloch_exchange_device import (
     DevicePeriodicBox,
@@ -182,15 +182,27 @@ class DeviceBlochExchange(BlochExchange):
             description=str(describe()) if callable(describe) else "",
         )
         self.volume_element = float(box.volume_element)
+        self._place_tasks()
+        self._device_part = (
+            f"; W = V_x U by cuFFT on {len(self.devices)} GPU(s), ACE of every k-point on the GPU of its eigensolver"
+        )
+        self.description = f"{self.description}{self._device_part}"
+        self._channels: dict[int, tuple] = {}
+
+    def _place_tasks(self) -> None:
         tasks = self.k_points.shape[0] * (2 if self.spin_polarized else 1)
         workers = max(1, min(len(self.devices), tasks))
         # Worker i of the pool runs on devices[i] and owns the tasks i::workers (Parallel/pool.py).
         self.owners = _Owners(tuple(self.devices[index % workers] for index in range(workers)))
-        self.description = (
-            f"{self.description}; W = V_x U by cuFFT on {len(self.devices)} GPU(s), "
-            "ACE of every k-point on the GPU of its eigensolver"
-        )
-        self._channels: dict[int, tuple] = {}
+
+    def _take_wedge(self, plan) -> None:
+        """The wedge of an insulating start (``PARSEC_HYBRID_KPOINT_WEDGE=auto``): its tasks on the workers of the
+        pool of its k-points, the channels of the pairs forgotten."""
+
+        super()._take_wedge(plan)
+        self._place_tasks()
+        self.description = f"{self.description}{self._device_part}"
+        self._channels = {}
 
     # -- the SCF loops ------------------------------------------------------
 
@@ -264,6 +276,13 @@ class DeviceBlochExchange(BlochExchange):
                 block = _on_device(cp, np.ascontiguousarray(block) if array_module(block) is np else block, device)
             blocks.append(block)
         values = tuple(np.asarray(item, dtype=np.float64) for item in occupations)
+        if self.stars is not None:
+            # the irreducible wedge of the mesh (PARSEC_HYBRID_KPOINT_WEDGE): the points of the mesh are the images
+            # of the representatives (V_xc.bloch_exchange.MeshStars)
+            return BlochOrbitalSet(
+                self.k_points, self.k_weights, tuple(blocks), values, float(spin_weight),
+                np.asarray(self.stars.partners, dtype=bool), int(self.stars.mesh_size), self.stars,
+            )
         partners = time_reversal_partners(self.k_points, self.box.reciprocal)
         return BlochOrbitalSet(
             self.k_points,
@@ -279,12 +298,19 @@ class DeviceBlochExchange(BlochExchange):
         vectors = getattr(result, "k_wavefunctions", None)
         if vectors is None:
             raise ValueError("the k-point result holds no orbitals (keep_wavefunctions)")
+        # (on a wedge the partly filled states of a representative take the average of their density matrix over the
+        # operations its images need, PARSEC_HYBRID_WEDGE_LEVELS; the change at the last inner loop: after_loop)
+        changes: list = []
         if hasattr(result, "occupations_up"):
-            return tuple(
-                self._set(blocks, _split(pooled, blocks), 1.0, spin)
-                for spin, (blocks, pooled) in enumerate(zip(vectors, (result.occupations_up, result.occupations_down)))
-            )
-        return (self._set(vectors, _split(result.occupations, vectors), 2.0, 0),)
+            sets = []
+            for spin, (blocks, pooled) in enumerate(zip(vectors, (result.occupations_up, result.occupations_down))):
+                blocks, values = wedge_states(blocks, pooled, self.stars, self.box, changes)
+                sets.append(self._set(blocks, values, 1.0, spin))
+            self._level_change = max(changes, default=0.0)
+            return tuple(sets)
+        blocks, values = wedge_states(vectors, result.occupations, self.stars, self.box, changes)
+        self._level_change = max(changes, default=0.0)
+        return (self._set(blocks, values, 2.0, 0),)
 
     def _channel(self, orbital_set, spin: int = 0):
         """The device channel of a set, made once (an application and its completion share it).
@@ -312,16 +338,19 @@ class DeviceBlochExchange(BlochExchange):
     # -- the exchange --------------------------------------------------------
 
     def exchange(self, sets, *, columns: str = "occupied", known=None):
-        return [
+        applications = [
             apply_device_bloch_exchange(
                 self._channel(orbital_set, index),
                 self.solvers,
                 self.devices,
                 columns=columns,
                 known=None if known is None else known[index],
+                little_group_budget=self.little_group_budget(),
             )
             for index, orbital_set in enumerate(sets)
         ]
+        self.note_little_groups(applications, known)
+        return applications
 
     def fock_operator(self, sets, applications, fraction: float) -> PeriodicFockOperator:
         channels = []
@@ -386,7 +415,7 @@ class DeviceBlochExchange(BlochExchange):
         for orbital_set in sets:
             for block, values in zip(orbital_set.orbitals, orbital_set.occupations):
                 device = int(block.device.id)
-                occupied = int(np.count_nonzero(np.asarray(values) > OCCUPATION_THRESHOLD))
+                occupied = int(np.count_nonzero(np.asarray(values) > window_occupation_floor()))
                 # the copy, and the build of an extrapolated operator (three sets of the states)
                 needed[device] = needed.get(device, 0) + 16 * int(block.shape[0]) * (occupied + 3 * int(block.shape[1]))
         for device, count in needed.items():
@@ -397,7 +426,8 @@ class DeviceBlochExchange(BlochExchange):
         return True
 
     def occupied_blocks(self, sets) -> list | None:
-        """Copies of the occupied Bloch factors of each set, one block per k-point, on its device."""
+        """Copies of the occupied Bloch factors of each set, one block per k-point, on its device (occupations above
+        :func:`~parsec_python.SCF.fock_diis.window_occupation_floor`)."""
 
         from ..backends.cupy import require_cupy
 
@@ -408,13 +438,13 @@ class DeviceBlochExchange(BlochExchange):
         for orbital_set in sets:
             channel = {}
             for t, (block, values) in enumerate(zip(orbital_set.orbitals, orbital_set.occupations)):
-                occupied = np.flatnonzero(np.asarray(values) > OCCUPATION_THRESHOLD)
+                occupied = np.flatnonzero(np.asarray(values) > window_occupation_floor())
                 if not occupied.size:
                     continue
                 with cp.cuda.Device(int(block.device.id)):
                     copy = cp.array(block[:, cp.asarray(occupied)], dtype=cp.complex128, copy=True)
                 channel[t] = DeviceBlochOccupiedBlock(
-                    copy, np.array(np.asarray(values)[occupied]), 2.0 if orbital_set.partners[t] else 1.0
+                    copy, np.array(np.asarray(values)[occupied]), float(orbital_set.point_counts[t])
                 )
             blocks.append(channel)
         return blocks
@@ -431,7 +461,7 @@ class DeviceBlochExchange(BlochExchange):
             for t, (block, values) in enumerate(zip(orbital_set.orbitals, orbital_set.occupations)):
                 device = int(block.device.id)
                 with cp.cuda.Device(device):
-                    empty_index = np.flatnonzero(np.asarray(values) <= OCCUPATION_THRESHOLD)
+                    empty_index = np.flatnonzero(np.asarray(values) <= window_occupation_floor())
                     empty = block[:, cp.asarray(empty_index)]
                     phi, numbers = blocks.get(t, (None, np.zeros(0)))
                     if phi is None:

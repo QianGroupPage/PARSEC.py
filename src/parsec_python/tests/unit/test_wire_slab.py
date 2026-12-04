@@ -56,6 +56,7 @@ from parsec_python.V_ion.wire_slab import (
     wire_ion_ion_energy_and_forces,
     wire_pair_energy_and_force,
 )
+from parsec_python.tests.parsec15_tables import start_parsec15_tables
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 HYDROGEN = DATA / "water_H_POTRE.DAT"
@@ -589,6 +590,12 @@ SLAB_CELL = " 5.0 0.0 0.0\n 0.0 5.5 0.0"
 class SlabRecentringTests(unittest.TestCase):
     """PARSEC moves a slab so that its highest and lowest atoms are as far from z = 0."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        # PARSEC 1.5's energy and forces of the lifted slab: its tables
+        start_parsec15_tables(cls)
+        super().setUpClass()
+
     def setUp(self) -> None:
         self.directory = Path(tempfile.mkdtemp())
         shutil.copy(HYDROGEN, self.directory / "H_POTRE.DAT")
@@ -677,12 +684,26 @@ class SlabRecentringTests(unittest.TestCase):
         from parsec_python.SCF.single_point import run_scf
         from parsec_python.SCF.wire_slab import prepare_wire_slab_single_point
 
+        import os
+        from unittest import mock
+
         results = []
+        # Fortran's solve of the Gaussian potential (at the Hartree tolerance of the run) and its form of the force of
+        # the Gaussian charges: PARSEC_WIRE_SLAB_GAUSSIAN_SOLVE=off, PARSEC_WIRE_SLAB_GAUSSIAN_FORCE=gradient
+        fortran = {"PARSEC_WIRE_SLAB_GAUSSIAN_SOLVE": "off", "PARSEC_WIRE_SLAB_GAUSSIAN_FORCE": "gradient"}
         for first, second in (("1.65", "0.25"), ("0.7", "-0.7")):
-            system = prepare_wire_slab_single_point(self.parse(first, second).problem)
-            result = run_scf(system)
-            self.assertTrue(result.converged)
-            results.append((result.energies.total, compute_forces(system, result).total))
+            with mock.patch.dict(os.environ, fortran):
+                system = prepare_wire_slab_single_point(self.parse(first, second).problem)
+                result = run_scf(system)
+                self.assertTrue(result.converged)
+                results.append((result.energies.total, compute_forces(system, result).total))
+        # the defaults: the tight solve moves the energy by the error of Fortran's (6e-8 Ry here), and the analytic slope
+        # of the Gaussians the forces by up to 6.3e-4 Ry/bohr on this coarse grid (h 0.5; closer to the forces of
+        # h 0.15 at h 0.5 to 0.2)
+        system = prepare_wire_slab_single_point(self.parse("1.65", "0.25").problem)
+        default = run_scf(system)
+        self.assertAlmostEqual(default.energies.total, results[0][0], delta=1.0e-6)
+        np.testing.assert_allclose(compute_forces(system, default).total, results[0][1], rtol=0, atol=1.0e-3)
         # Fortran: -2.45542804 Ry for both inputs, forces of atom 1 printed as
         # (0.041473, 0.005703, 0.080488) Ry/bohr after the net force is removed.
         self.assertAlmostEqual(results[0][0], -2.45542804, delta=2.0e-8)
@@ -720,13 +741,13 @@ def hydrogen_problem(
 class SCFTests(unittest.TestCase):
     def test_wire_local_potential_is_the_image_sum(self) -> None:
         from parsec_python.SCF.wire_slab import prepare_wire_slab_single_point
-        from parsec_python.V_ion import load_pseudopotentials
 
         atoms = [Atom("H", (0.2, 0.3, 0.7)), Atom("H", (-0.4, 0.0, -0.6))]
         system = prepare_wire_slab_single_point(
             hydrogen_problem(1, atoms=atoms, spacing=0.25, order=12, radius=4.0)
         )
-        potentials = load_pseudopotentials(system.input.pseudopotentials)
+        # the tables of the run (filtered to the grid by default, PARSEC_LOCAL_FILTER)
+        potentials = system.pseudopotentials
         grid = system.grid
         # Differences between two points converge in a direct image sum.
         first = int(np.argmin(np.linalg.norm(grid.coordinates - [0.0, 1.5, 0.0], axis=1)))
@@ -741,6 +762,54 @@ class SCFTests(unittest.TestCase):
         self.assertAlmostEqual(
             system.ionic_potential[first] - system.ionic_potential[second], direct, places=5
         )
+
+    def test_an_atom_on_a_grid_point_keeps_its_gaussian_terms(self) -> None:
+        # forcloc.f90 skips every term of a grid point within rs(2), also the Gaussian compensation charge, which is
+        # largest there; PARSEC_WIRE_SLAB_GAUSSIAN=auto keeps the Gaussian terms at every point
+        import os
+        from unittest import mock
+
+        from parsec_python.Forces import compute_forces
+        from parsec_python.SCF.single_point import run_scf
+        from parsec_python.SCF.wire_slab import prepare_wire_slab_single_point
+
+        probe = prepare_wire_slab_single_point(hydrogen_problem(2, atoms=[Atom("H", (0.3, 0.1, 0.65)), Atom("H", (-0.2, 0.0, -0.75))]))
+        coordinates = np.asarray(probe.grid.coordinates)
+        point = coordinates[int(np.argmin(np.linalg.norm(coordinates - [0.3, 0.1, 0.65], axis=1)))]
+
+        def run(atoms):
+            system = prepare_wire_slab_single_point(hydrogen_problem(2, atoms=atoms))
+            result = run_scf(system)
+            self.assertTrue(result.converged)
+            return system, result
+
+        atoms = [Atom("H", tuple(point)), Atom("H", (-0.2, 0.0, -0.75))]
+        system, result = run(atoms)
+        forces = {}
+        for setting in ("auto", "off"):
+            with mock.patch.dict(os.environ, {"PARSEC_WIRE_SLAB_GAUSSIAN": setting}):
+                forces[setting] = compute_forces(system, result, symmetrize=False)
+        with mock.patch.dict(os.environ, {"PARSEC_WIRE_SLAB_GAUSSIAN_FORCE": "gradient"}):
+            # the finite-difference form of the force of the Gaussian charges, which off keeps
+            forces["gradient"] = compute_forces(system, result, symmetrize=False)
+        # the atom away from every grid point: the same bits; the atom on the point: its Gaussian term changes
+        np.testing.assert_array_equal(forces["gradient"].local.gaussian[1], forces["off"].local.gaussian[1])
+        self.assertGreater(
+            float(np.max(np.abs(forces["gradient"].local.gaussian[0] - forces["off"].local.gaussian[0]))), 1.0e-6
+        )
+        step = 2.0e-3
+        energies = []
+        for sign in (1.0, -1.0):
+            moved = list(atoms)
+            moved[0] = Atom("H", tuple(np.asarray(point) + [0.0, 0.0, sign * step]))
+            energies.append(run(moved)[1].energies.total)
+        slope = -(energies[0] - energies[1]) / (2.0 * step)
+        auto_error = abs(float(forces["auto"].unsymmetrized[0, 2]) - slope)
+        off_error = abs(float(forces["off"].unsymmetrized[0, 2]) - slope)
+        self.assertLess(auto_error, 0.2 * off_error)
+        with mock.patch.dict(os.environ, {"PARSEC_WIRE_SLAB_GAUSSIAN": "on"}):
+            with self.assertRaisesRegex(ValueError, "PARSEC_WIRE_SLAB_GAUSSIAN"):
+                compute_forces(system, result, symmetrize=False)
 
     def test_slab_scf_forces_are_the_energy_derivative(self) -> None:
         from parsec_python.Forces import compute_forces

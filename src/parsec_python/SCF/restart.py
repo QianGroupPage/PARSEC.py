@@ -55,6 +55,77 @@ from .single_point import SCFWarmStart
 
 #: ``tol`` of ``restart_run.F90`` for the spacing and the cell vectors (bohr).
 RESTART_TOLERANCE = 1.0e-10
+#: Relative half-width of the shell around a cluster's sphere whose grid points the rules of ``PARSEC_SPHERE_TIES``
+#: may decide otherwise (a few units in the last place of ``|r|^2``; the points off the sphere lie at least a part in
+#: about ``(R/h)^2`` away).
+SPHERE_TIE_SHELL = 1.0e-9
+
+
+def _on_cluster_sphere(grid, integer_points) -> np.ndarray:
+    """Whether each of ``integer_points`` (``k`` of the position ``(k + shift) h``) lies on the sphere of the cluster
+    domain of ``grid``, to :data:`SPHERE_TIE_SHELL` of ``R^2``."""
+
+    settings = grid.settings
+    positions = (np.asarray(integer_points, dtype=np.float64).reshape(-1, 3) + np.asarray(settings.shift)) * float(
+        settings.spacing
+    )
+    limit = float(settings.radius) ** 2
+    return np.abs(np.einsum("ij,ij->i", positions, positions) - limit) <= SPHERE_TIE_SHELL * limit
+
+
+def sphere_tie_difference(grid, missing_rows, extra_points) -> tuple[int, int] | None:
+    """``(missing, extra)`` where a file of the same spacing and radius differs from ``grid`` only on its sphere.
+
+    ``missing_rows``: the rows of ``grid`` without a stored value; ``extra_points``: the integer coordinates of the
+    stored points that are no point of ``grid``.  A cluster sphere whose grid passes through points exactly on the
+    sphere holds those points or not by the rule of ``PARSEC_SPHERE_TIES`` (``Grid/cluster.py``): a file of this code
+    before 2026-11-24 (``dot``) or of PARSEC 1.5 (``fortran``) holds other ones than the default ``symmetric``.  Where
+    every differing point lies on the sphere the file restarts the run (the missing points take zero, the extra ones
+    are dropped); ``None`` where the grid is no cluster sphere, nothing differs, or a differing point lies off the
+    sphere (another grid, which stays an error).
+    """
+
+    settings = getattr(grid, "settings", None)
+    if _is_periodic(grid) or settings is None or getattr(settings, "domain_shape", "sphere") != "sphere":
+        return None
+    missing_rows = np.asarray(missing_rows, dtype=np.int64).reshape(-1)
+    extra_points = np.asarray(extra_points, dtype=np.int64).reshape(-1, 3)
+    if missing_rows.size == 0 and extra_points.shape[0] == 0:
+        return None
+    candidates = np.concatenate([np.asarray(grid.integer_coordinates)[missing_rows].reshape(-1, 3), extra_points])
+    if not bool(np.all(_on_cluster_sphere(grid, candidates))):
+        return None
+    return int(missing_rows.size), int(extra_points.shape[0])
+
+
+def _parsec_dat_tie_difference(data: ParsecDat, grid) -> tuple[int, int] | None:
+    """:func:`sphere_tie_difference` of a ``parsec.dat`` (its wedge unfolded with its own operations)."""
+
+    if _is_periodic(grid):
+        return None
+    try:
+        mapping = grid_rows_of_file(data, grid)
+    except ValueError:
+        return None
+    used = np.zeros(int(np.asarray(data.points).shape[0]), dtype=bool)
+    used[mapping.point_of_row[mapping.point_of_row >= 0]] = True
+    return sphere_tie_difference(
+        grid, np.flatnonzero(mapping.point_of_row < 0), np.asarray(data.points, dtype=np.int64)[~used]
+    )
+
+
+def sphere_tie_note(missing: int, extra: int, name: str = "parsec.dat") -> str:
+    """The line of the output for a restart file that differs from the grid of the run only on its sphere."""
+
+    from ..Grid.cluster import sphere_ties_setting
+
+    return (
+        f" NOTE: {name} decides the grid points exactly on the sphere otherwise than this run "
+        f"(PARSEC_SPHERE_TIES={sphere_ties_setting()}): {missing} points of this grid take a stored density and "
+        f"potential of zero and {extra} stored points are dropped. A file of this code before 2026-11-24 holds the "
+        "grid of PARSEC_SPHERE_TIES=dot, one of PARSEC 1.5 that of fortran, one of this code since then that of "
+        "symmetric (the default); the file's value restarts it on its own grid"
+    )
 
 
 class RestartError(ValueError):
@@ -83,7 +154,7 @@ class RestartFields:
     ``file_operations`` the points and symmetry operations of the file.
     ``stored_states`` is the smallest number of levels the file holds for a
     channel and k-point (``nec`` of ``restart_run.F90``), ``None`` where it
-    is not known.
+    is not known; ``stored_kpoints`` the k-points of the file.
     """
 
     date_label: str
@@ -96,6 +167,10 @@ class RestartFields:
     file_points: int
     file_operations: int
     stored_states: int | None = None
+    stored_kpoints: int | None = None
+    # ``(missing, extra)`` where the file differs from the grid of the run only by the points exactly on the sphere
+    # (:func:`sphere_tie_difference`), ``None`` otherwise
+    sphere_ties: tuple[int, int] | None = None
 
     @property
     def total_density(self) -> np.ndarray:
@@ -117,8 +192,13 @@ def check_restart_file(
     spin_count: int,
     complex_wavefunctions: bool,
     spinors: bool = False,
+    fortran_counts=None,
 ) -> bool:
     """The sanity checks of ``restart_run.F90``; returns ``ixtrpflg``.
+
+    ``fortran_counts``: a function that gives the points along the lattice vectors of the grid the Fortran-derived
+    routines build for the input of this run (:func:`fortran_routine_counts`), asked for only where the grid of the
+    file differs from this run's (error 364), so that the message can say that the file is one of those routines.
 
     Raises :class:`RestartError` with PARSEC's error number where the file
     belongs to another kind of calculation or another grid.  ``spinors``
@@ -185,7 +265,8 @@ def check_restart_file(
         if np.max(np.abs(np.asarray(data.step) - steps)) > RESTART_TOLERANCE:
             raise RestartError(
                 f"the grid spacing of parsec.dat {np.asarray(data.step).tolist()} "
-                f"differs from that of this run {steps.tolist()}",
+                f"differs from that of this run {steps.tolist()}"
+                + _grid_difference(data, grid, steps, fortran_counts),
                 364,
             )
         stored = np.asarray(data.periodic.lattice_vectors)
@@ -214,7 +295,8 @@ def check_restart_file(
         # compares its radius (l.265) as a cluster does.
         return False
     same_radius = abs(radius - float(data.rmax)) <= 1.0e-12 * max(1.0, radius)
-    if same_radius and data.ndim != grid.size:
+    # (a file whose points differ from the grid's only on the sphere restarts the run: restart_fields)
+    if same_radius and data.ndim != grid.size and _parsec_dat_tie_difference(data, grid) is None:
         raise RestartError(
             "despite the same grid spacing and sphere radius, parsec.dat holds "
             f"{data.ndim} grid points and this run {grid.size}",
@@ -229,6 +311,117 @@ def check_restart_file(
     return not same_radius
 
 
+def _grid_difference(data: ParsecDat, grid, steps: np.ndarray, fortran_counts=None) -> str:
+    """Why a periodic restart builds another grid than the file's, and what keeps one grid (error 364).
+
+    The counts of both grids along the lattice vectors, the rule of this run's grid (the Fortran-derived routines,
+    with the fractional translations of the space group that ``adjust_step`` makes the counts commensurate with; or
+    this port's default routines) and the spacing that gives this run's counts.  ``Restart_Run`` chooses no routines
+    under ``PARSEC_FILE_KEYWORD_ROUTINES=neutral`` (the default), so a restart of the input that wrote the file builds
+    its grid; under ``fortran`` it selects the Fortran-derived ones, whose grid can differ from that of the default
+    routines (the case this message was written for).  A file those routines wrote (an input that chose them; before
+    2026-11-23 also the first run's ``Restart_Run``, ``nscf_*`` or output keywords; ``PARSEC_FILE_KEYWORD_ROUTINES=
+    fortran``) and that a run of the default routines reads: the message names the switch and
+    ``Use_Fortran_Routines: .true.``, and says so where ``fortran_counts()`` (the counts those routines build for this
+    input) are the file's.
+    """
+
+    lengths = np.linalg.norm(np.asarray(grid.cell.lattice_vectors, dtype=float), axis=1)
+    stored = np.asarray(data.step, dtype=float)
+    stored_counts = [int(round(value)) for value in lengths / np.where(stored > 0.0, stored, np.inf)]
+    counts = [int(value) for value in np.asarray(getattr(grid, "points_per_axis", ()), dtype=np.int64)]
+    settings = getattr(grid, "settings", None)
+    fortran = bool(getattr(settings, "fortran_routines", False))
+    translations = [
+        sorted({round(float(value), 6) for value in direction})
+        for direction in (getattr(settings, "fractional_translations", ()) or ())
+    ]
+    if fortran:
+        from ..Input.routines import file_keyword_routines_setting
+
+        rule = (
+            "this run builds the grid of the Fortran-derived routines (adjust_step of inipbc.f90; Restart_Run "
+            "selects these routines)"
+            if file_keyword_routines_setting() == "fortran"
+            # (PARSEC_FILE_KEYWORD_ROUTINES=neutral: the input chose them, not Restart_Run)
+            else "this run builds the grid of the Fortran-derived routines (adjust_step of inipbc.f90)"
+        )
+        if any(translations):
+            rule += (
+                ", whose counts the fractional translations of the space group divide (per lattice direction "
+                f"{translations})"
+            )
+    else:
+        rule = "this run builds the grid of the default routines"
+    if np.allclose(steps, steps[0], rtol=1.0e-9, atol=0.0):
+        # one step along every lattice vector: that spacing gives these counts to either routine set
+        remedy = f"Grid_Spacing {float(steps[0]):.6f} bohr in the run that writes it gives it to both routine sets"
+    else:
+        remedy = (
+            "the run that writes it with the routines of this one (Use_Fortran_Routines: "
+            f"{'.true.' if fortran else '.false.'}) builds it"
+        )
+    text = (
+        f": parsec.dat holds {stored_counts} points along the lattice vectors, this run {counts}; {rule}, and the run "
+        "that wrote the file built another one (the other routine set, or a symmetry search that kept the identity "
+        f"alone, whose grid takes no translation). Write the file on this run's grid ({remedy}) or restart with the "
+        "input of the run that wrote it"
+    )
+    if fortran:
+        return text
+    # a file of the Fortran-derived routines read on the default routines (PARSEC_FILE_KEYWORD_ROUTINES=neutral): the
+    # input of its run chose those routines, or its keywords of the files did before 2026-11-23
+    theirs = None
+    if fortran_counts is not None:
+        try:
+            theirs = fortran_counts()
+        except Exception:  # noqa: BLE001 - a hint of the message only
+            theirs = None
+    switch = "PARSEC_FILE_KEYWORD_ROUTINES=fortran or Use_Fortran_Routines: .true."
+    if theirs is not None and [int(value) for value in theirs] == stored_counts:
+        return (
+            f": parsec.dat holds {stored_counts} points along the lattice vectors, this run {counts}; {rule}. The "
+            "file's are the counts the Fortran-derived routines build for this input: it is one of theirs (written "
+            "before 2026-11-23, when Restart_Run, the nscf keywords and the output keywords chose those routines, or "
+            f"under PARSEC_FILE_KEYWORD_ROUTINES=fortran); restart it with {switch}, or write it on this run's grid "
+            f"({remedy})"
+        )
+    return text + (
+        "; a file of the Fortran-derived routines (written before 2026-11-23, when Restart_Run, the nscf keywords and "
+        f"the output keywords chose them) restarts with {switch}"
+    )
+
+
+def fortran_routine_counts(translation):
+    """The points along the lattice vectors of the grid the Fortran-derived routines build for the input of
+    ``translation`` (its input parsed as with ``Use_Fortran_Routines: .true.``), ``None`` for an input already on
+    those routines, a cluster, a wire or slab, or where that parse or count fails.  The hint of the message of error
+    364 (:func:`check_restart_file`), asked for only there."""
+
+    import warnings
+
+    choice = getattr(translation, "routines", None)
+    cell = getattr(translation.problem, "periodic_cell", None)
+    if choice is None or choice.fortran or cell is None or int(getattr(cell, "dimensions", 3) or 3) != 3:
+        return None
+    try:
+        from ..Grid.pbc import fortran_grid_counts
+        from ..Input.parsec_input import _parse_parsec_input
+        from ..Input.routines import RoutineChoice
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            theirs = _parse_parsec_input(
+                translation.source,
+                pseudopotential_directory=getattr(translation, "pseudopotential_directory", None),
+                routines=RoutineChoice(fortran=True, requested=True),
+            )
+        counts, _ = fortran_grid_counts(theirs.problem.periodic_cell, theirs.problem.grid)
+        return [int(value) for value in counts]
+    except Exception:  # noqa: BLE001 - a hint of the message only
+        return None
+
+
 def restart_fields(
     data: ParsecDat,
     grid,
@@ -236,8 +429,11 @@ def restart_fields(
     spin_count: int,
     complex_wavefunctions: bool = False,
     spinors: bool = False,
+    fortran_counts=None,
 ) -> RestartFields:
     """Check ``data`` and put its potentials and densities on ``grid``.
+
+    ``fortran_counts``: see :func:`check_restart_file`.
 
     A spin-orbit file gives the potentials and densities of its two spin
     components (``vold(:,1:2)``, ``rho(:,2:3)``).
@@ -249,16 +445,22 @@ def restart_fields(
         spin_count=spin_count,
         complex_wavefunctions=complex_wavefunctions,
         spinors=spinors,
+        fortran_counts=fortran_counts,
     )
     if spinors:
         spin_count = 2
     mapping = grid_rows_of_file(data, grid)
-    if not extrapolate and mapping.missing:
-        raise RestartError(
-            f"{mapping.missing} points of this grid have no value in parsec.dat "
-            "although the spacing and the sphere radius are the same",
-            367,
-        )
+    ties = None
+    if not extrapolate and (mapping.missing or data.ndim != grid.size or mapping.dropped):
+        # the points exactly on a cluster's sphere decided by another rule of PARSEC_SPHERE_TIES: the missing ones
+        # take zero, the extra ones are dropped (sphere_tie_difference); any other difference is another grid
+        ties = _parsec_dat_tie_difference(data, grid)
+        if ties is None and mapping.missing:
+            raise RestartError(
+                f"{mapping.missing} points of this grid have no value in parsec.dat "
+                "although the spacing and the sphere radius are the same",
+                367,
+            )
     return RestartFields(
         date_label=data.date_label,
         potentials=tuple(mapping.field(values) for values in data.potentials[:spin_count]),
@@ -273,10 +475,14 @@ def restart_fields(
             (int(block.energies.size) for channel in data.levels for block in channel),
             default=None,
         ),
+        stored_kpoints=len(data.levels[0]) if data.levels else None,
+        sphere_ties=ties,
     )
 
 
-def check_fixed_state_count(stored_states: int | None, number_of_states: int) -> None:
+def check_fixed_state_count(
+    stored_states: int | None, number_of_states: int, *, stored_kpoints: int | None = None
+) -> None:
     """``Fix_Number_Eigenvalues``: the restart file must hold ``States_Num`` levels.
 
     PARSEC then keeps the stored number of eigenpairs (``restart_run.F90``
@@ -284,15 +490,28 @@ def check_fixed_state_count(stored_states: int | None, number_of_states: int) ->
     solve.  With fewer than ``States_Num`` the final test of ``eigval.F90``
     (l.700-716, ierr 404) is meant to stop the run; the Fortran binary
     instead repeats its diagonalization loop without work and crashes.
+    The message of a file of several k-points (``stored_kpoints``) also names
+    the remedy for one written after a k-point mesh solved as its supercell,
+    whose k-points can hold fewer levels than ``States_Num``
+    (:mod:`parsec_python.SCF.supercell_levels`).
     """
 
     if stored_states is None or stored_states >= int(number_of_states):
         return
+    supercell = (
+        "; a parsec.dat written after a k-point mesh solved as its supercell "
+        "(PARSEC_KPOINT_SUPERCELL) holds at each k-point only the levels its "
+        f"Bloch phases give it: take States_Num {int(stored_states)} or fewer, or "
+        "write the file with PARSEC_KPOINT_SUPERCELL=off or with a few more levels per k-point "
+        "(PARSEC_KPOINT_SUPERCELL_STATES)"
+        if stored_kpoints is not None and int(stored_kpoints) > 1
+        else ""
+    )
     raise RestartError(
         "Fix_Number_Eigenvalues: not enough eigenstates are computed! "
         f"{int(number_of_states)} eigenstates requested but only {int(stored_states)} "
         "found in the restart file (keep States_Num of the run that wrote it, "
-        "or remove Fix_Number_Eigenvalues)",
+        f"or remove Fix_Number_Eigenvalues{supercell})",
         404,
     )
 
@@ -372,16 +591,19 @@ def restart_report_lines(fields: RestartFields) -> list[str]:
             f"and {fields.file_operations} symmetry operations; Python unfolds it "
             "onto the full grid"
         )
-    if fields.missing_points:
-        lines.append(
-            f" {fields.missing_points} grid points lie outside the stored domain: "
-            "their stored density and potential are zero"
-        )
-    if fields.dropped_points:
-        lines.append(
-            f" {fields.dropped_points} stored points lie outside the current domain "
-            "and are dropped"
-        )
+    if fields.sphere_ties is not None:
+        lines.append(sphere_tie_note(*fields.sphere_ties))
+    else:
+        if fields.missing_points:
+            lines.append(
+                f" {fields.missing_points} grid points lie outside the stored domain: "
+                "their stored density and potential are zero"
+            )
+        if fields.dropped_points:
+            lines.append(
+                f" {fields.dropped_points} stored points lie outside the current domain "
+                "and are dropped"
+            )
     lines.append(
         " The first SCF iteration solves the eigenproblem of the stored potential "
         "from scratch; the stored wavefunctions are not read (restart_run.F90)"
@@ -396,6 +618,7 @@ def load_restart(
     spin_count: int | None = None,
     complex_wavefunctions: bool = False,
     spinors: bool = False,
+    fortran_counts=None,
 ) -> tuple[RestartFields, SCFWarmStart]:
     """Read ``path`` and return its fields and the warm start of ``system``.
 
@@ -416,6 +639,7 @@ def load_restart(
         spin_count=spin_count,
         complex_wavefunctions=complex_wavefunctions,
         spinors=spinors,
+        fortran_counts=fortran_counts,
     )
     if spinors:
         if fields.extrapolate:
@@ -464,6 +688,29 @@ class WfnDatRestart:
     eigenvalues: tuple[np.ndarray, ...]
 
 
+def _wfn_dat_targets(data, grid) -> np.ndarray:
+    """The row of ``grid`` of every point of ``wfn.dat``, ``-1`` for a point that is none of the grid."""
+
+    from ..Output.parsec_dat import fortran_integer_coordinates
+
+    rows = {
+        tuple(int(value) for value in point): row
+        for row, point in enumerate(fortran_integer_coordinates(grid))
+    }
+    return np.array([rows.get(tuple(int(v) for v in point), -1) for point in data.points], dtype=np.int64)
+
+
+def _wfn_dat_tie_difference(data, grid, targets=None) -> tuple[int, int] | None:
+    """:func:`sphere_tie_difference` of a ``wfn.dat`` of the full grid."""
+
+    if _is_periodic(grid):
+        return None
+    targets = _wfn_dat_targets(data, grid) if targets is None else targets
+    held = np.zeros(int(grid.size), dtype=bool)
+    held[targets[targets >= 0]] = True
+    return sphere_tie_difference(grid, np.flatnonzero(~held), np.asarray(data.points, dtype=np.int64)[targets < 0])
+
+
 def check_wfn_dat(data, grid) -> bool:
     """The checks of ``restart.F90`` (errors 321-329); returns ``ixtrpflg``.
 
@@ -507,7 +754,10 @@ def check_wfn_dat(data, grid) -> bool:
                 324,
             )
         same = abs(float(data.rmax) - radius) <= 1.0e-12 * max(1.0, radius)
-        if same and (data.ndim != grid.size or data.nwedge != grid.size):
+        # (a file whose points differ from the grid's only on the sphere restarts the run: load_wfndat_restart)
+        if same and (data.ndim != grid.size or data.nwedge != grid.size) and (
+            data.ndim != data.nwedge or _wfn_dat_tie_difference(data, grid) is None
+        ):
             raise RestartError(
                 "despite the same grid spacing and sphere size, the stored "
                 "Hamiltonian size is incompatible with the current one",
@@ -596,7 +846,6 @@ def load_wfndat_restart(
     empty.
     """
 
-    from ..Output.parsec_dat import fortran_integer_coordinates
     from ..Output.wfn_dat import read_wfn_dat
     from .single_point import _number_of_states
 
@@ -610,19 +859,19 @@ def load_wfndat_restart(
         source, periodic=_is_periodic(grid), spin_count=spin_count, complex_values=False
     )
     extrapolate = check_wfn_dat(data, grid)
-    rows = {
-        tuple(int(value) for value in point): row
-        for row, point in enumerate(fortran_integer_coordinates(grid))
-    }
-    targets = np.array([rows.get(tuple(int(v) for v in point), -1) for point in data.points])
+    targets = _wfn_dat_targets(data, grid)
     present = targets >= 0
     dropped = int(np.count_nonzero(~present))
     missing = int(grid.size - np.count_nonzero(present))
-    if not extrapolate and missing:
-        raise RestartError(
-            f"{missing} points of this grid have no value in wfn.dat although the "
-            "spacing and the domain are the same"
-        )
+    ties = None
+    if not extrapolate and (missing or dropped):
+        # the points exactly on a cluster's sphere decided by another rule of PARSEC_SPHERE_TIES
+        ties = _wfn_dat_tie_difference(data, grid, targets)
+        if ties is None and missing:
+            raise RestartError(
+                f"{missing} points of this grid have no value in wfn.dat although the "
+                "spacing and the domain are the same"
+            )
 
     def on_grid(values):
         values = np.asarray(values)
@@ -642,6 +891,7 @@ def load_wfndat_restart(
         dropped_points=dropped,
         file_points=data.nwedge,
         file_operations=1,
+        sphere_ties=ties,
     )
     wavefunctions = tuple(on_grid(channel.wavefunctions[:, :keep]) for channel in data.channels)
     eigenvalues = tuple(np.asarray(channel.energies[:keep]) for channel in data.channels)
@@ -676,7 +926,9 @@ def wfndat_report_lines(restart: WfnDatRestart) -> list[str]:
             " stored data for a smaller sphere.",
             "",
         ]
-    if fields.dropped_points:
+    if fields.sphere_ties is not None:
+        lines.append(sphere_tie_note(*fields.sphere_ties, name="wfn.dat"))
+    elif fields.dropped_points:
         lines.append(
             f" {fields.dropped_points} stored points lie outside the current domain "
             "and are dropped"
@@ -713,6 +965,7 @@ def with_first_warm_start(backend, warm_start: SCFWarmStart):
 
 __all__ = [
     "RESTART_TOLERANCE",
+    "SPHERE_TIE_SHELL",
     "RestartError",
     "RestartFields",
     "WfnDatRestart",
@@ -723,6 +976,8 @@ __all__ = [
     "restart_fields",
     "restart_report_lines",
     "restart_warm_start",
+    "sphere_tie_difference",
+    "sphere_tie_note",
     "spin_orbit_start",
     "wfndat_report_lines",
     "with_first_warm_start",

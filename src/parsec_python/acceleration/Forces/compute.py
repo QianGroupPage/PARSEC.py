@@ -142,6 +142,12 @@ def _spin_nonlocal_forces(system, channels, operator, atom_count: int) -> np.nda
     its device or in the result.
     """
 
+    # PARSEC_SPIN_FLIP_SYMMETRY: a down channel taken from the up channel has no
+    # subspace; its forces are those of the up channel carried by the operation.
+    down_state = getattr(channels[1], "eigensolver_state", None) if len(channels) == 2 else None
+    if getattr(down_state, "spin_flip_channel", False):
+        up = _spin_nonlocal_forces(system, channels[:1], operator, atom_count)
+        return up + down_state.operation.down_forces(up)
     sectors = getattr(system.backend, "symmetry_eigensolver", None)
     if sectors is not None:
         # Both channels in the symmetry sectors (Spin_Symmetry_Sectors): each
@@ -149,11 +155,17 @@ def _spin_nonlocal_forces(system, channels, operator, atom_count: int) -> np.nda
         selections = []
         for channel in channels:
             representations = np.asarray(channel.representations, dtype=np.int32) - 1
+            occupations = np.asarray(channel.occupations, dtype=np.float64)
+            solved = getattr(channel, "sector_states", None)
+            if solved is not None:
+                # Weighted sectors: the states they solved, each with its occupation times its weight.
+                representations = np.asarray(solved[0], dtype=np.int32) - 1
+                occupations = np.asarray(solved[1], dtype=np.float64)
             selections.append(
                 (
                     representations,
                     sector_columns(representations),
-                    0.5 * np.asarray(channel.occupations, dtype=np.float64),
+                    0.5 * occupations,
                 )
             )
         return _sector_atom_forces(
@@ -195,27 +207,35 @@ def _spin_nonlocal_forces(system, channels, operator, atom_count: int) -> np.nda
 
 
 def correction_forces(system, result) -> dict[str, np.ndarray]:
-    """The LDA+U and TS force terms of an accelerated result, by their field names.
+    """The LDA+U, TS and nuclear-gradient force terms of an accelerated result, by their field names.
 
-    Empty without LDA+U and TS, so that :func:`assemble_forces` is called as
-    before.  The LDA+U term is formed where the orbitals are
+    Empty without LDA+U and TS and under ``PARSEC_GGA_NUCLEAR_GRADIENT=off``, so that :func:`assemble_forces` is
+    called as before.  The LDA+U term is formed where the orbitals are
     (``system.hubbard_device``, Hamiltonian.hubbard_device) or, on the CPU
     backends, by :func:`parsec_python.Forces.total.correction_forces` from
     the host orbitals; the TS forces are those of the correction of the
     converged density.
     """
 
+    from parsec_python.V_xc.nuclear_gradient import correction_forces as nuclear_gradient_forces
+
     device = getattr(system, "hubbard_device", None)
     if device is None:
         if getattr(system, "hubbard", None) is None and getattr(result, "dispersion", None) is None:
-            return {}
+            # PARSEC_GGA_NUCLEAR_GRADIENT: the term of the correction of the density gradient near the nuclei
+            nuclear = nuclear_gradient_forces(system, result)
+            return {} if nuclear is None else {"nuclear_gradient": nuclear}
         from parsec_python.Forces.total import correction_forces as host_correction_forces
 
+        # (the host terms hold the nuclear-gradient term too)
         return host_correction_forces(system, result)
+    nuclear = nuclear_gradient_forces(system, result)
     terms = {"hubbard": device.forces(system, result)}
     dispersion = getattr(result, "dispersion", None)
     if dispersion is not None:
         terms["dispersion"] = np.asarray(dispersion.forces, dtype=np.float64)
+    if nuclear is not None:
+        terms["nuclear_gradient"] = nuclear
     return terms
 
 
@@ -231,6 +251,35 @@ def _array_module(system):
 
     cp, _ = require_cupy()
     return cp, erf, local_force_device_ids(system)[0]
+
+
+def _abelian_local_operations(system, abelian=None):
+    """``H`` of the Abelian sectors of a periodic cell for its local forces (:func:`.sector_symmetry.
+    abelian_cell_operations`, or ``abelian`` where the caller has them), or ``None``: no such sectors, a group whose
+    operations do not map the atoms (the sums of every atom then), or ``PARSEC_PERIODIC_LOCAL_ORBITS=off``."""
+
+    from .periodic_local import periodic_local_orbits_setting
+    from .sector_symmetry import abelian_cell_operations
+
+    if periodic_local_orbits_setting() == "off":
+        return None
+    if abelian is None:
+        try:
+            abelian = abelian_cell_operations(system)
+        except ValueError:
+            return None
+    return abelian if abelian is not None and len(abelian) > 1 else None
+
+
+def _left_spin_sectors(system) -> bool:
+    """Whether ``system`` is the full grid that a spin-polarized run in the sectors went back to (its guard fired).
+
+    ``driver._SpinSectorFallback`` names that in the ``spin_symmetry_sectors`` detail of the replaced system
+    (``auto: left the sectors after ...``), which moved structures carry on.
+    """
+
+    details = dict(getattr(getattr(system, "backend_info", None), "details", ()) or ())
+    return str(details.get("spin_symmetry_sectors", "")).startswith("auto: left the sectors")
 
 
 def compute_periodic_forces(
@@ -254,7 +303,11 @@ def compute_periodic_forces(
     averaged over ``G``, so its local terms are those of one atom per orbit of ``G`` turned onto the others
     (:func:`.periodic_local.orbit_periodic_local_forces`, ``PARSEC_PERIODIC_SECTOR_LOCAL_FORCES``), and
     ``phase_seconds["local_ewald_asymmetry"]`` (Ry/bohr) reports how much the average over the group changed the
-    Ewald and local terms.
+    Ewald and local terms.  A cell in the sectors of an Abelian group ``H`` (every level solved, the density and
+    exchange-correlation potential those of the orbits of ``H``) takes the local terms of one atom per orbit of ``H``
+    (``PARSEC_PERIODIC_LOCAL_ORBITS``, :func:`.sector_symmetry.abelian_cell_operations`), with
+    ``phase_seconds["local_representatives"]`` and ``["local_site_asymmetry"]`` (Ry/bohr).  The ball sums of the
+    local terms run batched on the GPU (``PARSEC_PERIODIC_LOCAL_BALLS``).
     """
 
     from .sector_symmetry import abelian_cell_operations, sector_force_operations
@@ -263,10 +316,29 @@ def compute_periodic_forces(
     # A cell in the sectors of an Abelian group solves every level: its forces need no completion, but a relaxation
     # averages them (and its moved positions) over that group, so that atoms the group fixes stay on it.
     abelian = abelian_cell_operations(system) if completion is None and (symmetrize or operations) else None
-    if (symmetrize or operations) and completion is None and abelian is None:
+    # A spin-polarized cell that left its sectors for the full grid (its guard fired, driver._SpinSectorFallback):
+    # a relaxation keeps averaging over the operations of its first structure, which its moved positions keep; a
+    # single point gives the forces of the full grid as they are (its state may break that group).
+    kept = None
+    if (symmetrize or operations) and completion is None and abelian is None and _left_spin_sectors(system):
+        kept = tuple(operations) if operations else ()
+    if (symmetrize or operations) and completion is None and abelian is None and kept is None:
+        from ..SCF.gamma_hybrid_route import full_grid_forces_averaged
+
+        if full_grid_forces_averaged(system):
+            # A Gamma hybrid on the full grid below the floor of its sectors (PARSEC_GAMMA_HYBRID_SECTOR_FORCES=auto):
+            # its forces averaged over the operations of the cell, those the ionic loop found for the first structure
+            # (which its moved positions keep) or, for a single point, those the Fortran-derived routines take on the
+            # full grid (periodic_force_operations).
+            from parsec_python.Forces.periodic import periodic_force_operations
+
+            kept = tuple(operations) if operations else tuple(periodic_force_operations(system, None))
+    if (symmetrize or operations) and completion is None and abelian is None and kept is None:
         raise ValueError(
             "a periodic cell has no symmetrized forces: its structure is not reduced by space-group operations"
         )
+    from parsec_python.Forces.periodic import core_force_xc
+
     from .periodic_local import (
         fast_periodic_local_forces,
         orbit_periodic_local_forces,
@@ -290,16 +362,22 @@ def compute_periodic_forces(
         system.input.pseudopotentials,
         lattice,
         result.density,
-        result.xc_potential,
+        # the potential of the core term with the average potshift removed (PARSEC_CORE_FORCE_XC)
+        core_force_xc(system, result, result.xc_potential),
     )
     # In sectors the density and the exchange-correlation potential are averaged over G (PARSEC_PERIODIC_SECTOR_
     # LOCAL_FORCES=orbits): the local terms of one atom per orbit of G, turned onto the others.
     orbits = completion is not None and periodic_sector_local_forces_setting() == "orbits"
+    # Abelian sectors: the density and the exchange-correlation potential are those of the orbits of H
+    # (PARSEC_PERIODIC_LOCAL_ORBITS=auto): the local terms of one atom per orbit of H.
+    abelian_orbits = None if completion is not None else _abelian_local_operations(system, abelian)
     site_asymmetry = 0.0
 
     def local_terms():
         if orbits:
             return orbit_periodic_local_forces(*arguments, completion, xp=xp, erf=erf)
+        if abelian_orbits is not None:
+            return orbit_periodic_local_forces(*arguments, abelian_orbits, xp=xp, erf=erf)
         if device is None:
             return fast_periodic_local_forces(*arguments), None
         return fast_periodic_local_forces(*arguments, xp=xp, erf=erf), None
@@ -311,6 +389,10 @@ def compute_periodic_forces(
             local, details = local_terms()
     if details is not None:
         site_asymmetry = details["site_asymmetry"]
+        if abelian_orbits is not None:
+            # Ry/bohr, not seconds: the checked atoms against their turned values (round-off)
+            clock["local_representatives"] = float(details["representatives"])
+            clock["local_site_asymmetry"] = float(site_asymmetry)
     clock["local"] = perf_counter() - mark
     mark = perf_counter()
     separable = _nonlocal_forces(system, result, clock)
@@ -320,9 +402,16 @@ def compute_periodic_forces(
         averaged_over = tuple(operations) if operations else completion
     elif abelian is not None:
         averaged_over = tuple(operations) if operations else abelian
+    elif kept:
+        averaged_over = kept
     clock["nonlocal"] = perf_counter() - mark
+    mark = perf_counter()
+    # the LDA+U and TS terms, as the Fortran-derived routines (periodic_device) and Forces.compute_periodic_forces add them
+    corrections = correction_forces(system, result)
+    if corrections:
+        clock["corrections"] = perf_counter() - mark
     forces = assemble_forces(
-        positions, repulsion, local, separable, averaged_over, phase_seconds=clock, periodic=True
+        positions, repulsion, local, separable, averaged_over, phase_seconds=clock, periodic=True, **corrections
     )
     if completion is not None:
         # What the average over the group changed (Ry/bohr, not seconds): the asymmetry of the Ewald and local terms
@@ -359,14 +448,21 @@ def compute_forces(
             and int(decomposition.reduction.group_order) > 1
             and uses_fortran_routines(system.grid)
         ):
-            # The Fortran-derived routines read the orbitals and density of a cell on the full grid.
-            raise NotImplementedError(
-                "the forces of a periodic cell of the Fortran-derived routines solved in the sectors of its point "
-                "group are not implemented: prepare it with symmetry='off' or PARSEC_PERIODIC_SYMMETRY=off"
-            )
+            from .sector_symmetry import fortran_sector_forces_setting
+
+            if fortran_sector_forces_setting() == "off":
+                # The Fortran-derived routines read the orbitals and density of a cell on the full grid.
+                raise NotImplementedError(
+                    "the forces of a periodic cell of the Fortran-derived routines solved in the sectors of its point "
+                    "group are not computed under PARSEC_FORTRAN_SECTOR_FORCES=off: prepare it with symmetry='off' "
+                    "or PARSEC_PERIODIC_SYMMETRY=off"
+                )
         if uses_fortran_routines(system.grid):
             # The Fortran-derived routines (Use_Fortran_Routines): the device builders of
-            # their Ewald terms and projectors with their lattice images.
+            # their Ewald terms and projectors with their lattice images; in the sectors of
+            # the point group of the cell (PARSEC_FORTRAN_SECTOR_FORCES=auto) the local terms
+            # read the fields the sectors expand to the full grid and the nonlocal term is
+            # contracted in the sectors.
             from .periodic_device import compute_device_periodic_forces
 
             return compute_device_periodic_forces(
@@ -402,10 +498,18 @@ def compute_forces(
         residual,
         xc_potential,
     )
-    if system.backend_info.selected == "cupy":
+    from parsec_python.Pseudopotential.radial_derivatives import linear_slope_setting
+
+    # PARSEC_LINEAR_TABLE_SLOPES=interpolant: the device kernels interpolate the slope tables of pseudo.f90; the
+    # slopes of the linear interpolants of a species with linear tables are summed by the readable routine
+    host_slopes = linear_slope_setting() == "interpolant" and any(
+        not specifications[atom.symbol].use_spline for atom in atoms
+    )
+    if system.backend_info.selected == "cupy" and not host_slopes:
         from .local_device import (
             cupy_local_forces,
             cupy_wedge_local_forces,
+            group_wedge,
             local_force_device_ids,
             local_force_sums_setting,
         )
@@ -413,16 +517,25 @@ def compute_forces(
         devices = local_force_device_ids(system)
         sectors = getattr(system.backend, "symmetry_eigensolver", None)
         reduction = getattr(getattr(sectors, "decomposition", None), "reduction", None)
+        sums = local_force_sums_setting()
         if (
             reduction is not None
             and reduction.group_order > 1
-            and local_force_sums_setting() == "wedge"
+            and sums in ("orbits", "wedge")
         ):
-            local = cupy_wedge_local_forces(*fields, reduction, device_ids=devices)
-            clock["local_points"] = float(reduction.wedge_size)
+            # PARSEC_LOCAL_FORCE_SUMS=orbits: one point per orbit of the full group of weighted sectors
+            grouped = group_wedge(reduction) if sums == "orbits" else None
+            local = cupy_wedge_local_forces(
+                *fields, reduction, device_ids=devices, full_group=grouped is not None
+            )
+            clock["local_points"] = float(reduction.wedge_size if grouped is None else grouped[0].size)
         else:
             local = cupy_local_forces(*fields, device_ids=devices)
             clock["local_points"] = float(system.grid.size)
+        # the tail of the UPF tables beyond their split (local_forces adds it on the host route)
+        from parsec_python.V_ion.upf_tail import with_tail_forces
+
+        local = with_tail_forces(local, system.grid, atoms, system.pseudopotentials, specifications, density)
     else:
         local = local_forces(*fields)
     clock["local"] = perf_counter() - mark
@@ -442,6 +555,13 @@ def compute_forces(
     if corrections:
         clock["corrections"] = perf_counter() - mark
     mark = perf_counter()
+    from parsec_python.Hartree.variational import hartree_tail_forces
+
+    # The atomic tail of the Hartree boundary moves with the atoms (PARSEC_HARTREE_VARIATIONAL).
+    tail_term = hartree_tail_forces(system, result)
+    if tail_term is not None:
+        clock["hartree_boundary"] = perf_counter() - mark
+    mark = perf_counter()
     if not symmetrize:
         operations = None
     elif operations is None:
@@ -456,6 +576,7 @@ def compute_forces(
         **corrections,
         **({} if charged is None else {"point_charge": charged}),
         **({"keep_net_force": True} if embedded else {}),
+        **({} if tail_term is None else {"hartree_boundary": tail_term}),
     )
     clock["symmetrization"] = perf_counter() - mark
     return replace(forces, seconds=perf_counter() - started)

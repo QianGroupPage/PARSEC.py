@@ -46,11 +46,17 @@ from ..Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
 from ..Pseudopotential.radial_derivatives import (
     evaluate_density_derivative,
     evaluate_local_potential_derivative,
+    linear_projector_slope,
+    linear_slope_setting,
     radial_projector_with_derivative,
+    separable_channel_slopes,
+    smooth_center_radius,
     spline_derivative,
+    spline_force_center_setting,
 )
 from ..V_ion.ionic_potential import _projector_support_radius
 from ..V_ion.wire_slab import gaussian_width
+from ..Pseudopotential.local_filter import filtered_local_reach
 from .local import LocalForceTerms, species_force_tables
 from .nonlocal_force import (
     NonlocalProjectorGradients,
@@ -81,10 +87,91 @@ class WireSlabLocalForceTerms(LocalForceTerms):
 class WireSlabForceResult(ForceResult):
     """A :class:`~parsec_python.Forces.ForceResult` of a wire or slab.
 
-    PARSEC prints no torque for a periodic system.
+    PARSEC prints no torque for a periodic system.  ``hartree_variational`` says how the SCF of a slab that ran with
+    the derivative of its Hartree energy as its Hartree potential took it (``PARSEC_HARTREE_VARIATIONAL``), ``None``
+    for the potential of the Poisson solve.
     """
 
     omit_torque = True
+    hartree_variational: str | None = None
+
+
+#: The switch of the Gaussian compensation terms of the local forces of a wire or slab (:func:`wire_slab_gaussian_setting`).
+WIRE_SLAB_GAUSSIAN_ENV = "PARSEC_WIRE_SLAB_GAUSSIAN"
+
+
+def wire_slab_gaussian_setting() -> str:
+    """``PARSEC_WIRE_SLAB_GAUSSIAN``: the grid points within the first radial sample ``rs(2)`` of an atom in the Gaussian
+    terms of the local forces of a wire or slab.
+
+    ``forcloc.f90`` skips every term of such a point (``if (r1 < rmin) cycle``), also the two terms of the Gaussian
+    compensation charge, which are analytic: the Gaussian density ``Z exp(-r^2/sigma^2)/(pi^1.5 sigma^3)`` is largest
+    at ``r = 0`` and the slope of ``2 Z erf(r/sigma)/r`` is smooth there.  An atom on a grid point then misses the
+    term of that point: 2.1e-3 Ry/bohr in F_z of B (FHI table) in an hBN slab.
+
+    ``auto`` (default): the Gaussian terms at every point (a deliberate departure from ``forcloc.f90``); the terms of
+    the radial tables keep the skip.  ``off``: the skip of ``forcloc.f90`` for every term, bit for bit as before.
+    """
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(WIRE_SLAB_GAUSSIAN_ENV, "auto")
+    if value not in ("auto", "off"):
+        raise ValueError(f"{WIRE_SLAB_GAUSSIAN_ENV} must be auto or off, not {value!r}")
+    return value
+
+
+#: The switch of the form of the force of the Gaussian charges of a wire or slab (:func:`wire_slab_gaussian_force_setting`).
+WIRE_SLAB_GAUSSIAN_FORCE_ENV = "PARSEC_WIRE_SLAB_GAUSSIAN_FORCE"
+
+
+def wire_slab_gaussian_force_setting() -> str:
+    """``PARSEC_WIRE_SLAB_GAUSSIAN_FORCE``: the form of ``F_g``, the force on the Gaussian charge of an atom of a wire or
+    slab in the Hartree field of the electrons.
+
+    The energy holds ``-dV sum_r rho(r) V_G(r)``, ``V_G = G n_g`` the potential of the Gaussian charges; with the
+    Hartree operator ``G`` of the wire or slab symmetric (to 1e-10 relative on an hBN slab) its derivative is
+    ``F_g = dV sum_r V_H(r) dn_g(r - R)/dR``, ``V_H = G rho``.  Where the density reaches the edge of the domain ``G``
+    is not symmetric (2.5e-6 relative on a Ge2 slab at a half-height of 6 bohr) and the derivative takes ``G^T rho``,
+    which a slab under ``PARSEC_HARTREE_VARIATIONAL`` uses (:func:`compute_wire_slab_forces`).
+
+    * ``auto`` (default since 2026-11-22): that sum with the analytic derivative of the Gaussian,
+      ``dn_g/dR = n_g 2 (r - R)/sigma^2``: the central difference of ``-dV rho . V_G`` within 1.5e-7 to 7.7e-7 Ry/bohr
+      on hydrogen slabs and wires at h 0.2 to 0.6 bohr (fixed density, tight solves).  A deliberate departure from
+      PARSEC 1.5.
+    * ``gradient``: ``dV sum_r grad V_H(r) n_g(r - R)`` with the finite-difference gradient of the grid
+      (``forcloc_slab.f90``'s ``gradmvs``), as before: it is that derivative only where the stencil resolves the
+      Gaussian (sigma = rcore/2): off by 2.2e-3, 2.5e-4, 8.9e-6 and 6e-7 Ry/bohr at h 0.6, 0.4, 0.3 and 0.2 for
+      hydrogen (sigma 0.66 bohr).
+
+    ``PARSEC_WIRE_SLAB_GAUSSIAN=off`` (the skip of ``forcloc.f90``) keeps the gradient form.
+    """
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(WIRE_SLAB_GAUSSIAN_FORCE_ENV, "auto")
+    if value not in ("auto", "gradient"):
+        raise ValueError(f"{WIRE_SLAB_GAUSSIAN_FORCE_ENV} must be auto or gradient, not {value!r}")
+    return value
+
+
+def _erf_slope_over_radius(charge: float, radius: np.ndarray, sigma: float) -> np.ndarray:
+    """``(d/dr [2 Z erf(r/sigma)/r]) / r`` at every distance, ``r = 0`` included (its limit ``-8 Z/(3 sqrt(pi) sigma^3)``).
+
+    Below ``r/sigma = 1e-2`` the Taylor series ``2 Z (2/(sqrt(pi) sigma^3)) (-2/3 + 2 x^2/5)``: the closed form cancels
+    to round-off there.
+    """
+
+    ratio = radius / sigma
+    small = ratio < 1.0e-2
+    result = np.empty_like(radius)
+    series = ratio[small]
+    result[small] = 2.0 * charge * (2.0 / (np.sqrt(np.pi) * sigma**3)) * (-2.0 / 3.0 + 0.4 * series * series)
+    large = ~small
+    r = radius[large]
+    x = ratio[large]
+    result[large] = 2.0 * charge * (2.0 / (np.sqrt(np.pi) * sigma) * np.exp(-x * x) / (r * r) - erf(x) / (r * r * r))
+    return result
 
 
 def wire_slab_local_forces(
@@ -95,19 +182,34 @@ def wire_slab_local_forces(
     density: np.ndarray,
     potential_residual: np.ndarray,
     xc_potential: np.ndarray,
-    hartree_gradient: np.ndarray,
+    hartree_gradient: np.ndarray | None,
+    *,
+    hartree_potential: np.ndarray | None = None,
 ) -> WireSlabLocalForceTerms:
     """The local force terms of a wire or slab (Ry/bohr, ``(atoms, 3)`` each).
 
     ``hartree_gradient`` is the Cartesian gradient of the Hartree potential,
-    ``(3, n)``; the other fields are those of
-    :func:`parsec_python.Forces.local.local_forces`.
+    ``(3, n)``, and ``hartree_potential`` that potential; the force of the Gaussian charges takes the potential under
+    ``PARSEC_WIRE_SLAB_GAUSSIAN_FORCE=auto`` (:func:`wire_slab_gaussian_force_setting`, where it is given) and the
+    gradient otherwise.  The other fields are those of :func:`parsec_python.Forces.local.local_forces`.
     """
 
     density = np.asarray(density, dtype=np.float64)
     residual = np.asarray(potential_residual, dtype=np.float64)
     xc = np.asarray(xc_potential, dtype=np.float64)
-    hartree_gradient = np.asarray(hartree_gradient, dtype=np.float64)
+    # F_g from the potential and the analytic slope of the Gaussian (PARSEC_WIRE_SLAB_GAUSSIAN_FORCE=auto), or from
+    # the finite-difference gradient of the potential (gradient, and the skip of PARSEC_WIRE_SLAB_GAUSSIAN=off)
+    analytic = (
+        hartree_potential is not None
+        and wire_slab_gaussian_setting() == "auto"
+        and wire_slab_gaussian_force_setting() == "auto"
+    )
+    if analytic:
+        hartree_potential = np.asarray(hartree_potential, dtype=np.float64)
+    else:
+        if hartree_gradient is None:
+            raise ValueError("the force of the Gaussian charges needs the gradient of the Hartree potential")
+        hartree_gradient = np.asarray(hartree_gradient, dtype=np.float64)
     count = len(atoms)
     ionic = np.zeros((count, 3))
     correction = np.zeros((count, 3))
@@ -115,6 +217,10 @@ def wire_slab_local_forces(
     gaussian = np.zeros((count, 3))
     tables = {}
     half_width = grid.settings.stencil_half_width
+    # the Gaussian terms at every point (PARSEC_WIRE_SLAB_GAUSSIAN=auto) or with the skip of forcloc.f90 (off)
+    every_point = wire_slab_gaussian_setting() == "auto"
+    center_setting = spline_force_center_setting()
+    slopes = linear_slope_setting()  # PARSEC_LINEAR_TABLE_SLOPES (species with linear tables)
     for index, atom in enumerate(atoms):
         potential = potentials[atom.symbol]
         specification = specifications[atom.symbol]
@@ -125,12 +231,17 @@ def wire_slab_local_forces(
         sigma = gaussian_width(potential)
         density_factor = charge / sigma**3 / np.sqrt(np.pi) / np.pi
         position = np.asarray(atom.position, dtype=np.float64)
-        for translation in grid.compensation_image_translations(position, sigma):
+        # within 2 rs(2) the slopes of the smooth behaviour of the tables (PARSEC_SPLINE_FORCE_CENTER=
+        # auto), which also reach the points closer than rs(2); without it the tables leave those out (forcloc.f90)
+        center = smooth_center_radius(potential, center_setting)
+        reach = filtered_local_reach(potential, specification.local_angular_momentum)
+        for translation in grid.compensation_image_translations(position, sigma, reach):
             relative = grid.coordinates - (position + translation)
             radius = np.sqrt(np.einsum("ij,ij->i", relative, relative))
             included = radius >= potential.radii[0]
             inverse = np.zeros_like(radius)
-            inverse[included] = 1.0 / radius[included]
+            reached = included if center == 0.0 else radius > 0.0
+            inverse[reached] = 1.0 / radius[reached]
             slope = evaluate_local_potential_derivative(
                 potential,
                 radius,
@@ -138,20 +249,27 @@ def wire_slab_local_forces(
                 table=species.local_potential_derivative,
                 use_spline=specification.use_spline,
                 spline_padding_width=half_width,
+                center=center,
+                slopes=slopes,
             )
-            # d/dr [2 Z erf(r/sigma)/r] (forcloc_wire.f90:252-257).
-            ratio = radius[included] / sigma
-            gaussian_slope = np.zeros_like(radius)
-            gaussian_slope[included] = 2.0 * charge * (
-                2.0 / (np.sqrt(np.pi) * sigma) * np.exp(-ratio**2) * inverse[included]
-                - erf(ratio) * inverse[included] ** 2
-            )
-            ionic[index] += ((slope + gaussian_slope) * density * inverse) @ relative
+            if every_point:
+                # the slope of the tables with the skip within rs(2), that of 2 Z erf(r/sigma)/r at every point
+                ionic[index] += ((slope * inverse + _erf_slope_over_radius(charge, radius, sigma)) * density) @ relative
+            else:
+                # d/dr [2 Z erf(r/sigma)/r] (forcloc_wire.f90:252-257).
+                ratio = radius[included] / sigma
+                gaussian_slope = np.zeros_like(radius)
+                gaussian_slope[included] = 2.0 * charge * (
+                    2.0 / (np.sqrt(np.pi) * sigma) * np.exp(-ratio**2) * inverse[included]
+                    - erf(ratio) * inverse[included] ** 2
+                )
+                ionic[index] += ((slope + gaussian_slope) * density * inverse) @ relative
             atomic_slope = evaluate_density_derivative(
                 potential,
                 radius,
                 species.valence_density,
                 table=species.valence_density_derivative,
+                slopes=slopes,
             )
             correction[index] += (atomic_slope * residual * inverse) @ relative
             if species.core_density_derivative is not None:
@@ -162,11 +280,17 @@ def wire_slab_local_forces(
                     table=species.core_density_derivative,
                     use_spline=specification.use_spline,
                     spline_padding_width=half_width,
+                    center=center,
+                    slopes=slopes,
                 )
                 core[index] += (core_slope * xc * inverse) @ relative
-            charge_density = np.where(
-                included, density_factor * np.exp(-(radius / sigma) ** 2), 0.0
-            )
+            charge_density = density_factor * np.exp(-(radius / sigma) ** 2)
+            if analytic:
+                # dV sum_r V_H(r) dn_g/dR, dn_g/dR = n_g 2 (r - R)/sigma^2: the derivative of -dV rho . V_G
+                gaussian[index] += (hartree_potential * charge_density * (2.0 / sigma**2)) @ relative
+                continue
+            if not every_point:
+                charge_density = np.where(included, charge_density, 0.0)
             gaussian[index] += hartree_gradient @ charge_density
     volume = grid.volume_element
     return WireSlabLocalForceTerms(
@@ -190,10 +314,17 @@ def wire_slab_projector_gradients(
     along the periodic directions, as the projectors of
     :func:`parsec_python.V_ion.build_nonlocal_projectors` are; ``k_point``
     (Cartesian 1/bohr) gives each image the Bloch phase ``exp(-i k.(r - T))``
-    of those projectors.  As in ``nonloc.F90`` a distance below the first
-    radial sample is replaced by that sample.
+    of those projectors.  A distance below the first radial sample is
+    replaced by that sample, as in ``nonloc.F90``
+    (``PARSEC_PROJECTOR_CENTER=tip`` and ``off``); under ``auto`` a distance
+    below 3e-3 bohr by that distance
+    (:func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance`).
     """
 
+    from ..V_ion.ionic_potential import projector_center_setting, projector_gradient_clamp
+
+    center_setting = projector_center_setting()
+    slopes = linear_slope_setting()
     rows: list[np.ndarray] = []
     columns: list[np.ndarray] = []
     values: tuple[list, list, list] = ([], [], [])
@@ -217,7 +348,7 @@ def wire_slab_projector_gradients(
             if not np.any(support):
                 continue
             rows_here = np.flatnonzero(support)
-            clamped = np.maximum(radius[support], potential.radii[0])
+            clamped = projector_gradient_clamp(radius[support], potential, center_setting)
             phase = (
                 1.0
                 if k_point is None
@@ -226,12 +357,9 @@ def wire_slab_projector_gradients(
             images.append((rows_here, relative[support], clamped, phase))
         if not images:
             continue
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                potential, angular_momentum, local_l
-            )
+        for channel_entry, radial_slope in separable_channel_slopes(potential, local_l):
+            angular_momentum = channel_entry.angular_momentum
+            radial_grid, sign = channel_entry.table, channel_entry.sign
             spline = (
                 ParsecRadialSpline.from_positive_grid(
                     potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -243,7 +371,7 @@ def wire_slab_projector_gradients(
             column += len(channel)
             for harmonic_index in range(len(channel)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel_entry.label_offset + harmonic_index))
             for rows_here, relative, clamped, phase in images:
                 inverse = 1.0 / clamped
                 unit = relative * inverse[:, None]
@@ -252,7 +380,7 @@ def wire_slab_projector_gradients(
                     slope = spline_derivative(spline, clamped)
                 else:
                     radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
-                    slope = np.interp(clamped, potential.radii, radial_slope, right=0.0)
+                    slope = linear_projector_slope(clamped, potential.radii, radial_grid, radial_slope, slopes)
                 harmonics, harmonic_gradients = real_harmonics_with_gradients(
                     angular_momentum, unit, inverse
                 )
@@ -603,7 +731,17 @@ def compute_wire_slab_forces(system, result, *, symmetrize: bool = True, operati
             result.input_effective_potential
         )
         hartree_potential = np.asarray(result.hartree_potential)
-    hartree_gradient = np.vstack([matrix @ hartree_potential for matrix in system.gradient])
+    helper = getattr(system, "hartree_variational", None)
+    if helper is not None:
+        # PARSEC_HARTREE_VARIATIONAL: the SCF ran with V' = (V_H + G^T rho)/2, which makes the energy stationary; the
+        # term of the Gaussian charges is then the derivative of -h^3 rho.G n_g, which takes G^T rho
+        hartree_potential = helper.transpose(density)
+    # the analytic form of the force of the Gaussian charges needs the potential, the former one its gradient
+    # (PARSEC_WIRE_SLAB_GAUSSIAN_FORCE)
+    analytic = wire_slab_gaussian_setting() == "auto" and wire_slab_gaussian_force_setting() == "auto"
+    hartree_gradient = (
+        None if analytic else np.vstack([matrix @ hartree_potential for matrix in system.gradient])
+    )
     local = wire_slab_local_forces(
         system.grid,
         atoms,
@@ -613,7 +751,11 @@ def compute_wire_slab_forces(system, result, *, symmetrize: bool = True, operati
         residual,
         xc,
         hartree_gradient,
+        hartree_potential=hartree_potential,
     )
+    from ..V_ion.upf_tail import with_tail_forces
+
+    local = with_tail_forces(local, system.grid, atoms, system.pseudopotentials, specifications, density)
     if spin_kpoints:
         separable = wire_slab_spin_kpoint_nonlocal_forces(system, result)
     elif kpoints:
@@ -651,7 +793,10 @@ def compute_wire_slab_forces(system, result, *, symmetrize: bool = True, operati
         # LDA+U (forcnloc_u; J = 0), empty without it.
         **correction_forces(system, result),
     )
-    return _as_wire_slab_result(forces)
+    converted = _as_wire_slab_result(forces)
+    if helper is not None:
+        converted = replace(converted, hartree_variational=helper.report())
+    return converted
 
 
 __all__ = [

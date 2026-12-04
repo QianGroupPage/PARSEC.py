@@ -145,6 +145,9 @@ Currently supported:
 - high-order Cartesian finite differences;
 - scalar norm-conserving Martins-new pseudopotentials through `l=3`, and
   old-format Martins files (`Pseudopotential_Format: martins_old`);
+- norm-conserving UPF v2 tables with several projectors per channel, scalar or
+  fully relativistic (`Pseudopotential_Format: upf`, see
+  [Pseudopotentials](#pseudopotentials));
 - occupations read from `occup.in` (`Fermi_Temp` negative) in place of a
   Fermi distribution;
 - separable Kleinman--Bylander nonlocal projectors;
@@ -201,7 +204,13 @@ Currently supported:
     SCF loops (`Polarizability`, `Electric_Field`, file `polar.dat`), fixed
     point charges (`Add_Point_Charges`, with their energy and forces) and the
     point-group symmetrization of the density of a cluster
-    (`Symmetrize_Charge_Density`); these three run on the reference solver;
+    (`Symmetrize_Charge_Density`); these three run on the reference solver
+    and, for a cluster, on the accelerated SCF too (`acceleration/README.md`:
+    the field loops and the point charges without a point group, the
+    symmetrized density of an unpolarized cluster on the orbits of its
+    symmetry sectors, `acceleration/SCF/density_symmetry.py`, a spin-polarized
+    one on the full grid); the symmetrized density of a periodic cell stays on
+    the reference solver, and the MPI runner refuses all three;
   - wire and slab cells (`Boundary_Conditions: wire` / `slab`, PARSEC's 1-D
     and 2-D periodic boundary conditions with `Boundary_Sphere_Radius` the
     radius of the cylinder or half height of the slab, charged sheets of a slab
@@ -211,8 +220,19 @@ Currently supported:
     (collinear spin too), band structures, forces (also with collinear spin
     and weighted or irreducible k-points), relaxation and molecular dynamics
     (`Relaxation.wire_slab_backend`), Fortran's space group of a wire or slab
-    (`alatt` with `4 rmax` along the confined directions; a slab has none
-    unless bands, spin-orbit or NSCF turn it on) with `Monkhorst_Pack_Shift`
+    (`alatt` with `4 rmax` along the confined directions, without the
+    operations that do not map the charged sheets onto sheets of the same
+    charge, which PARSEC keeps; a slab has none
+    unless bands, spin-orbit or NSCF turn it on, or, beyond PARSEC 1.5, a
+    Monkhorst-Pack mesh of scalar or collinear-spin LDA/GGA orbitals:
+    `PARSEC_SLAB_MESH_SYMMETRY`, the operations that keep its grid and its
+    mesh and permute the lattice directions, h-BN 6 x 6 x 1 on 13 of 20
+    points with the energy of the whole mesh; not with a four-fold rotation
+    without a diagonal mirror on a mesh through the zone boundary, nor with
+    the Ylm-projected DOS; charged sheets that are not symmetric about
+    z = 0 drop z -> -z; `full` adds the three- and six-fold rotations,
+    7 points, within the finite-difference error) with
+    `Monkhorst_Pack_Shift`
     and `Symmetrize_Charge_Density`, `Polarizability`, parsec.dat with
     `Restart_Run` and `nscf_kpoints`, `Super_Cell`/`Super_Cell_Vac`,
     `Create_DOS` and LDA+U (at Gamma, with k-points, spin and bands; the
@@ -225,9 +245,24 @@ Currently supported:
     folded into `(-1/2, 1/2]` of the reciprocal lattice (PARSEC 1.5 keeps them in
     `[0, 1)`; the finite-difference Bloch operator is not invariant under
     `k -> k + G`, so the folded set makes a run without symmetry agree with the
-    symmetric one; Andrew Grieder's routines fold their shifted grid alike), and the density is
+    symmetric one; Andrew Grieder's routines take the shortest image of each
+    point instead, the first Brillouin zone, `PARSEC_KPOINT_FOLD=shortest`
+    since 2026-11-21, which differs from the folded point on an oblique cell
+    only, where a point of the zone boundary takes all its equally short
+    images with equal shares of its weight; `centred` folds as before; the
+    Fortran-derived routines where they were not requested do the same for a
+    mesh with a free finite-difference level below zero,
+    `PARSEC_KPOINT_MESH_GUARD`, and for every mesh of scalar or collinear-spin
+    orbitals of an oblique cell without a hybrid, reduced then by the
+    operations that keep the grid's finite-difference operators,
+    `PARSEC_FORTRAN_MESH_WEDGE`), and
+    the density is
     symmetrized over the space group (`Symmetrize_Charge_Density`, then true by
-    default); weighted `Kpoint_List` rows; reference solver only.  Without the
+    default); weighted `Kpoint_List` rows (on an oblique cell at the shortest
+    images of their points where `PARSEC_KPOINT_LIST_FOLD=auto` takes them: the
+    default routines, or a written point with a free finite-difference level
+    below zero on Fortran-derived routines that were not requested); reference
+    solver only.  Without the
     shift block the shift is zero, as in PARSEC 1.5 (its `mpshift` keeps its
     static zero and `irrbz` reduces every Monkhorst-Pack grid): the input runs
     as with a zero block on either set of routines, without selecting the
@@ -236,16 +271,54 @@ Currently supported:
     of one point stays the Gamma point).  On Andrew
     Grieder's routines (`Use_Fortran_Routines: .false.`) the shifted grid of a
     bulk single point is reduced by the operations that map their grid (that of
-    `Grid_Spacing`) and the mesh onto themselves, with time reversal, and the
-    density averaged with them (`Grid.space_group.find_grid_space_group`,
-    `Grid.kpoints.mesh_preserving_operations`; README "Irreducible k-points on
+    `Grid_Spacing`), the mesh and (since 2026-11-21, `PARSEC_SCALAR_KPOINT_WEDGE`)
+    the grid's finite-difference operators onto themselves, with time reversal,
+    and the density averaged with them (`Grid.space_group.find_grid_space_group`,
+    `Grid.kpoints.mesh_preserving_operations`,
+    `Grid.kpoints.stencil_preserving_operations`; README "Irreducible k-points on
     the default routines").
+  - generalized regular k-point grids, beyond PARSEC 1.5 (`Kpoint_Method:
+    generalized`, `Kpoint_Min_Distance` a length, `Kpoint_Include_Gamma` `auto`
+    (default), `true` for Gamma-centred grids only or `false` for shifted ones;
+    [Input/generalized_kpoints.py](Input/generalized_kpoints.py),
+    [Grid/generalized_kgrid.py](Grid/generalized_kgrid.py)): the input gives the
+    minimum periodic distance of the Born-von Karman superlattice instead of the
+    counts of a mesh, and the run takes, among the grids whose superlattice keeps
+    the operations it reduces k-points by (any integer superlattice in Hermite
+    normal form, not only the diagonal one of `Monkhorst_Pack_Grid`, Gamma-centred
+    or shifted by half a generating vector), the one with the fewest irreducible
+    points (Wisesa, McGill, Mueller, Phys. Rev. B 93, 155109 (2016); the search of
+    Wang et al., Comput. Mater. Sci. 187, 110100 (2021); ties go to the longer
+    effective distance, the shortest superlattice vector whose orbit under the
+    crystal's point group keeps a nonzero sum of the shift's phases (Moreno and
+    Soler, Phys. Rev. B 45, 13891 (1992)), then to the longer shortest vector and
+    to more points).  A single point of scalar or collinear-spin
+    orbitals of a bulk cell runs the irreducible points with the weights of their
+    orbits and the density averaged over the operations (the default routines'
+    operations that keep their grid and its finite-difference operators, as their
+    `Monkhorst_Pack_Shift` wedge; the space group on the Fortran-derived
+    routines); the forces and `bfgs`/`simple` relaxations of such orbitals run
+    the wedge of the grid they took before (the fewest points or pairs) under
+    the structure's group, their forces completed and averaged over it
+    (`PARSEC_GENERALIZED_FORCE_WEDGE=auto`, since 2026-11-28);
+    molecular dynamics and manual movements, spinors, slabs and wires,
+    `Create_DOS` and `Output_GW` run every point of the grid of the fewest points
+    (forces of the default routines under `off` as its time-reversal pairs); a
+    hybrid functional is refused
+    (its exchange needs the points of a Monkhorst-Pack mesh).  parsec.out names
+    the grid (points, irreducible points, distance, shift, superlattice) and the
+    `Kpoint_Superlattice` and `Kpoint_Superlattice_Shift` blocks that take it
+    again (the grid follows the structure's symmetry: displaced structures and
+    restarts share one grid through them).  No other input changes its
+    sampling.
   - in every SCF driver (cluster, Gamma, k-points, periodic spin, spin-orbit,
     non-collinear): `Dynamic_Diag_Tol` (off with `Restart_Run`, as PARSEC),
     `Save_Intermediate_Charge_Density` / `Save_Intermediate_Eigenvalues`
     (`parsec.dat` and `eigen.dat` after every iteration),
     `Fix_Number_Eigenvalues` with `Restart_Run` (the eigensolver keeps the
-    stored `States_Num` states, no buffer); `nscf_kpoints` of a spin-orbit run
+    stored `States_Num` states without a buffer, as PARSEC; since 2026-11-21
+    the symmetry sectors of the accelerated driver keep the buffer and their
+    own counts, `PARSEC_FIXED_STATES_BUFFER=off` freezes them as before); `nscf_kpoints` of a spin-orbit run
     (from its spinor `parsec.dat`, `Spin_z` of every state); PARSEC's symmetry
     report (`symchk`, Abelian subgroup and character table, the
     multiplication tables at `Output_Level >= 2`) and ion-ion force table for
@@ -266,8 +339,10 @@ Not currently supported as production physics:
 - forces, relaxation and molecular dynamics of the perturbative spin-orbit correction (`SO_PSP` without `SO_from_scratch`),
   of spin-polarized periodic cells with k-points on Andrew Grieder's routines (such an input runs on the Fortran-derived
   routines by itself, with a warning), of spin-polarized periodic cells and spin-orbit or non-collinear inputs on
-  the accelerated path (`main.py` hands them to the readable solver), and of periodic cells and non-collinear inputs on
-  several nodes (`--mpi`);
+  the accelerated path (`main.py` hands them to the readable solver), and on several nodes (`--mpi`) of scalar
+  periodic cells at the Gamma point alone, of spin-polarized cells, of periodic hybrids and of isolated non-collinear
+  inputs (the scalar k-point SCF and the spin-orbit and non-collinear cells, at Gamma too, sum theirs on the ranks of
+  the k-point pools, `PARSEC_MPI_SPINOR_POOLS`; the forces of a bulk cell at Gamma run on the MPI full-SCF runner);
 - hybrid functionals of wires and of periodic cells on several nodes (`--mpi`), Energy_Refinement
   on several nodes, meta-GGA functionals on several nodes (`--mpi`), meta-GGA hybrids of periodic cells,
   meta-GGAs with spin-orbit coupling, non-collinear magnetism or `Restart_Run`, libxc functionals with
@@ -287,7 +362,19 @@ Not currently supported as production physics:
 
 PARSEC's restart files are read: `parsec.dat` (`Restart_Run`, `nscf_kpoints`),
 `wfn.dat` (`Restart_From_Wfndat`, orbitals included), `relax_restart.dat` and
-`mdinit.dat`.
+`mdinit.dat`. A periodic restart builds the grid of its own input; where that
+is not the grid of `parsec.dat` (another input wrote the file, or, under
+`PARSEC_FILE_KEYWORD_ROUTINES=fortran`, `Restart_Run` and the `nscf_*` keywords
+select the Fortran-derived routines, whose counts the fractional translations
+of the space group divide, and an SCF whose symmetry check kept the identity
+alone, or the default routines, may have written the file on another count;
+under `neutral`, the default since 2026-11-23, they choose no routines and the
+restart of the input that wrote the file builds its grid), PARSEC's error 364
+names both grids and what writes the file on the restart's grid: its spacing
+where its steps are equal (silicon cube at 0.45 bohr: 22 points stored, 20
+built; the first run at 0.513 bohr restarts), else the restart's routines in
+the first run (hexagonal Si on the default routines: 26 points along c stored,
+24 built; with `Use_Fortran_Routines: .true.` it restarts).
 
 Unsupported requested input is rejected rather than silently approximated.
 Sphere Hartree boundaries use a multipole expansion; box boundaries use the
@@ -317,7 +404,9 @@ applied, and from about 300 atoms the order rises as well (12 for C185H124,
 16 for C459H204, 34 for C5659H1132, 36 for C9449H1572); `0d_Si28H36` runs at
 order 10 with the tail. `Hartree_Boundary_Tolerance: off` restores PARSEC's
 boundary for every system, and a comparison with Fortran PARSEC of such a
-system needs that line. `parsec.out` states under "Real-space setup" the
+system needs that line (or `PARSEC_FORTRAN_NUMERICS=on`, which makes it the
+default of an input that gives its radius, beside PARSEC 1.5's other numerical
+rules). `parsec.out` states under "Real-space setup" the
 order in use, the estimate at `Solver_Lpole` and at that order, and whether
 the tail was applied. Its header echoes the three input values. The
 environment switches `PARSEC_HARTREE_BOUNDARY`, `_BOUNDARY_TOLERANCE`,
@@ -343,6 +432,28 @@ happened to cancel the error of the density at the sphere; with 1.5 A both
 are 3e-5 Ry above it. `Full_Hartree: true` sums the boundary values exactly
 and is the choice for a sphere that small; an energy at thin vacuum is
 evidence for or against a boundary only when compared with it.
+
+A multipole boundary also makes the Poisson solution differ from the
+derivative of the Hartree energy that the run reports (the operator is not
+symmetric, and the tail moves with the atoms), and Hellmann-Feynman forces
+assume that it is that derivative. Where density reaches the sphere the forces
+of a cluster are therefore not the exact slope of its energy: those of Au2 in
+a sphere of 8 bohr stay up to 4.6e-5 Ry/bohr from it (1.6e-4 with an atom off
+the grid), those of H2O at the radius of the default rule 1e-9.
+`PARSEC_HARTREE_VARIATIONAL=on` takes the derivative as the Hartree potential
+and adds the force of the tail, at the cost of one more Poisson solve per SCF
+step (`auto` only where the forces are computed and a first estimate finds a
+change from 3e-7 Ry/bohr); the forces then follow the energy of that sphere to
+the truncation of a finite difference. That makes them consistent, not more
+accurate: the energy of the multipole boundary is itself an approximation, and
+the forces of the Poisson solution lie closer to those of the boundary summed
+directly (`Full_Hartree: true`) than the consistent ones, by up to 2e-4
+Ry/bohr in small spheres. The switch is therefore off by default for
+clusters; its default `slab` (since 2026-11-23) gives the stationary potential
+to a slab whose forces are computed, whose Poisson forces miss the slope of
+its energy by up to 5.8e-5 Ry/bohr where its density reaches the edge of the
+domain. A larger sphere is the way to accurate forces (`Hartree/variational.py`, "Forces at a
+fixed structure" in `FORCES_AND_RELAXATION.md`).
 
 ### Sphere radius left to the code
 
@@ -572,6 +683,15 @@ hybrid multisecant mixers of `msecant1-3.f90`, with `Mixing_Group_Size`,
 `Mixing_EN_Like`, `Mixing_Restart_Factor`, `Mixing_Memory_Expand_Factor` and
 `Mixing_Preferred_Type`).  The safeguard belongs to the Anderson mixer only.
 
+Opt-in schemes of the mixers from the literature are environment switches (rows in the switch table of
+`acceleration/README.md`; every value off by default and refused before the SCF where unknown):
+`PARSEC_ANDERSON_PERIOD` (periodic Pulay: the Anderson extrapolation every `k`-th iteration only),
+`PARSEC_ANDERSON_DEPTH=adaptive` (an adaptive history depth), `PARSEC_MAGNETIZATION_MIXING` (a mixing parameter of
+the magnetization of its own, `s x Mixing_Param`, for spin and non-collinear loops),
+`PARSEC_MAGNETIZATION_ROTATION_MIXING` (the rotation of a non-collinear field) and
+`PARSEC_MIXING_STALL=magnetization` (that parameter only from the iteration where a loop stalls).  None changes a
+fixed point; each changes the path to it, and a magnetic loop can end in another state.
+
 ### Bulk cells: the SUBSPACE lower bound
 
 The later-SCF Chebyshev filter (SUBSPACE) damps the unwanted interval `[l, u]`.  PARSEC's rule, this code's
@@ -631,34 +751,152 @@ rules (`Subspace_Lower_Bound`: 10 iterations each at 216 and 512 atoms, smart 10
 spin-polarized SCAN Si2 cell with two k-points: 25 each, where the smart rule needed 54 against 28 with the offset).
 Bulk cells keep the smart rule.
 
-### Kerker preconditioner of the mixing (periodic cells)
+### Preconditioners of the mixing (Kerker, LDOS)
 
-`Mixing_Preconditioner: kerker` (PARSEC.py; Fortran PARSEC has no preconditioner of its mixers) filters the
-potential residual `R = V_out - V_in` of a 3-D periodic cell in G-space before the mixer of `Mixing_Method` sees it
-(`Mixer/preconditioner.py`):
+`Mixing_Preconditioner: kerker` and `ldos` (PARSEC.py; Fortran PARSEC has no preconditioner of its mixers) change the
+potential residual `R = V_out - V_in` before the mixer of `Mixing_Method` sees it (`Mixer/preconditioner.py`,
+`Mixer/ldos_preconditioner.py`):
 
 ```text
-R -> P R,   P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2) for G != 0,   P(0) = 1
-Mixing_Preconditioner: kerker        # auto (default) = none here; none
+kerker:  R -> P R,   P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2) for G != 0,   P(0) = 1
+ldos:    R -> (1 - v_c chi0)^-1 R,   chi0 x = -D x + D <D, x>/<D, 1>,   D(r) = sum_i w_i f_i (1 - f_i)/s |psi_i(r)|^2
+Mixing_Preconditioner: kerker        # auto (default): the class rule of a bulk cell (below), none elsewhere; none; ldos
 Kerker_Wavevector: 1.0               # q0, bohr^-1 (or ang^-1), default 1.0
 Kerker_Dielectric_Constant: 5.7      # eps, default infinite (Kerker's G^2/(G^2 + q0^2))
 ```
 
 The linear response of the output potential gives `R = -eps e` for an input error `e` (`eps = 1 - (v_H + f_xc)
-chi0` acting on potentials), so the ideal step is `eps^-1 R`; Kerker's `P` is `eps^-1` of Thomas-Fermi screening
-(a metal), the finite `eps` the model of an insulator whose `eps(G -> 0)` is its dielectric constant.  The mean of
-`V_in` is a gauge of the periodic cell (it shifts every eigenvalue and changes neither the density nor the energy),
-so the mean of the residual passes unchanged.  The mixer works on the preconditioned fixed-point problem `P R = 0`
-(left preconditioning; `P` is invertible, so the converged potential is that of the run without it), and the SCF
-test still reads `R` itself.  Two spin channels have the charge part of their residual filtered.  Oblique cells go
-through the reciprocal metric.  Clusters, wires and slabs are refused, as are meta-GGAs, hybrids, spin-orbit
-coupling, non-collinear magnetism and FDET (untested there).  The FFT runs with NumPy on the host fields of the
-mixer (CuPy for device arrays).  Measured on bulk diamond (one A100): with PARSEC's SUBSPACE bound the energy at
+chi0` acting on potentials), so the ideal step is `eps^-1 R`.  Kerker's `P` is `eps^-1` of Thomas-Fermi screening
+(a metal) everywhere, the finite `eps` the model of an insulator whose `eps(G -> 0)` is its dielectric constant.  The
+LDOS preconditioner of M. F. Herbst and A. Levitt (J. Phys.: Condens. Matter 33, 085503 (2021), DFTK's default)
+takes `chi0` from the local density of states `D` at the Fermi level of the run's own orbitals (spin degeneracy,
+k-point weights and the partners of weighted sector states included, the group average of the density applied) and
+the Hartree kernel `v_c = 8 pi/G^2`: vacuum and gapped regions, where `D` vanishes, keep the identity, a metal gets a
+Kerker-like filter with its own screening, and there is no parameter.  The step is solved as `x = R + u`, `(1 - v_c
+chi0) u = v_c chi0 R`, by GMRES (relative tolerance 1e-6, at most 20 Krylov vectors; DFTK stops at 1e-2, which
+loses the strongly screened modes: their step is far smaller than their residual and the right-hand side far larger,
+so a loose solve leaves an error larger than the step, and an Al(001) slab took 104 iterations instead of 39; some 10
+Krylov vectors per SCF step and 0.4 to 1.2 s per run were measured); two spin channels with one Fermi level take the
+same correction `u` of the total density (the magnetization residual passes).  The weights `f(1 - f)/s` are Fermi-Dirac occupations
+at the width `s = max(kT, min(100 kT, 0.2 Ry))` of `Fermi_Temp` (DFTK's rule; `PARSEC_LDOS_TEMPERATURE` sets it in
+Kelvin) for the electron count of the SCF occupations, so that a gap wide against `s` keeps `D` near 0 wherever the
+SCF placed its Fermi level; at `Fermi_Temp` 0 and with `occup.in` the step is the identity.  Both run on the index box
+of the grid by FFT, on the device where CuPy finds one (`PARSEC_LDOS_DEVICE`): a 3-D cell exactly; a slab, wire or
+cluster periodic through the vacuum of its box, the Kerker filter as the real-space form `(-lap + q0^2)^-1 (-lap)` of
+Kumar, Xu and Suryanarayana (Chem. Phys. Lett. 739, 136983 (2020)) with periodic vacuum, and the Coulomb kernel of
+the LDOS step with the dipole term of the isolated slab (and of a cluster in a cubic box) added.
+
+The mean of `V_in` is a gauge (it shifts every eigenvalue and changes neither the density nor the energy), so the
+mean of the residual passes unchanged.  The mixer works on the preconditioned fixed-point problem `P R = 0` (left
+preconditioning; both steps are invertible, so the converged potential is that of the run without them), and the
+SCF test still reads `R` itself.  Two spin channels have the charge part of their residual filtered.  Oblique cells
+go through the reciprocal metric.  Meta-GGAs, hybrids, spin-orbit coupling, non-collinear magnetism and FDET are
+refused (untested there), and so is the LDOS step on the MPI full-SCF route of clusters and Gamma-point cells (its
+density builder gives one density per solve); `--mpi` with k-points takes it (Al + vacuum cell on two ranks: 16
+iterations as in one process, the energy within 2e-11 Ry).  Measured on bulk diamond (one A100): with PARSEC's SUBSPACE bound the energy at
 iteration k is the same for every mixer and the iteration count follows the eigensolver; with `Smart_Subspace` the
 plain Anderson mixer takes 8, 10 and 16 iterations for 64, 216 and 512 atoms, Kerker's form (q0 = 1 bohr^-1) 10, 14
 and 27 (it damps the long wavelengths of an insulator too much), the dielectric form (q0 = 1, eps = 5.7) 9, 9 and 11
 (512 atoms: 16.6 s instead of 19.2 s, but it stops 0.0014 mRy/atom above the converged energy, the plain mixer
-0.00001).  The preconditioner therefore stays opt-in.
+0.00001).
+
+First runs on one A100 each (CA, Anderson 0.3, criterion 1e-6 Ry; iterations, in brackets where the weighted SRE
+first fell below the default 2e-4; the converged energies of a case agree within 3e-7 Ry):
+
+| system | none | kerker | ldos |
+|---|---|---|---|
+| fcc Al 256 atoms, Gamma, 500 K | 60 (30), 26.8 s | 31 (7), 20.5 s | 29 (7), 22.9 s |
+| Al 1x1x6 cubes (45.9 bohr), 4x4x1, 500 K | 14 (3) | 9 (4) | 10 (4) |
+| Al 1x1x12 / 1x1x24 cubes (91.8 / 183.6 bohr, atoms shaken by 0.03 bohr), 4x4x1, 500 K | diverge (SRE 6e2, 7e2 at 150) | 15 (7) / 14 (9) | 12 (7) / 14 (9) |
+| 10 Al(001) layers + 10 of vacuum, 3-D cell, 6x6x1 | 26 (14) | 97 (54) | 16 (10) |
+| Al(001) slab, 13 layers, 6x6x1, h 0.5 (the Fortran-derived routines, the default of a slab) | 34 (21) | 86 (50) | 39 (19) |
+| the same slab as the default routines' slab (`Use_Fortran_Routines: .false.`, h 0.42) | 86 (60), 112.7 s | 150 (78) | 28 (14), 58.0 s |
+| Cu(001) / Au(001) slab, 7 layers, 6x6x1 | 20 (14) / 18 (12) | 36 / 37 | 30 (17) / 19 (13) |
+| Al(001) 5 layers on NaCl(001) 4 layers, 4x4x1 | 16 (10) | 36 (25) | 25 (12) |
+| Al55 / Na55 / Au13 clusters, 500 K | 39 (24) / 30 (16) / 18 (10) | 50 / 59 / 27 | 20 (14) / 26 (15) / 23 (15) |
+| Si8 3x3x3, Si64 Gamma, 80 K | 11 (4), 19 (12) | - | 11 (6), 24 (17) |
+| benzene, h-BN slab, 80 K; Si28H36 500 K | 16, 14; 22 (12) | -, 31; - | 16, 14; 23 (13) |
+
+Kerker's filter damps the vacuum of a slab or a cluster too (as reported for DFTK's aluminium + vacuum) and helps only
+the bulk cells without vacuum (the long and the large ones).  The LDOS step converges the long Al cells, which diverge
+without a preconditioner (charge sloshing along the cell), as Kerker's filter does, cuts the iterations by 38 to 67 %
+on the large metal cell, the metal with vacuum in a 3-D cell, the default routines' slab and Al55, keeps molecules,
+wide-gap cells and the Al and Au slabs of the Fortran-derived routines about as they are, and is slower on the Cu
+slab, the Al/NaCl stack, Au13 and Si64.  Its own cost (the LDOS of the states, one more density, and the GMRES FFTs, 6
+to 14 Krylov vectors) adds 20 to 65 % to a later SCF step and 0.3 to 0.9 s to the first, so that the wall time of the
+first run falls only where the iterations fall by much (Al256 26.8 -> 22.9 s, the default routines' slab 112.7 -> 58.0
+s, whereas Al55 takes 12.2 s for 20 iterations against 10.1 s for 39).  Of the magnetic SCFs that stall with the
+default mixing (Max_Iter 300), the LDOS step converges the Fe2 cube at 2e-4 (83 iterations; without it none) and at
+1e-6 (96 against 220, the same state), Fe16 with LDA+U at 2e-4 (156) and Ni4 at 2e-4 (213 against 244), but not CoO8
+(85 without it) nor the Fe atom (which a GMRES tolerance of 1e-2 had converged); spin channels of a metal take it as
+the unpolarized loop (Al55 with two channels 109 -> 35 iterations, the Al + vacuum cell 27 -> 17).  Both
+preconditioners therefore stay opt-in.
+
+The class rule of bulk cells.  `Mixing_Preconditioner: auto` (the default) of a 3-D periodic cell takes Kerker's
+filter where the run's own state needs it and mixes without a preconditioner elsewhere (`Mixer/metal_class.py`,
+`PARSEC_BULK_METAL_PRECONDITIONER`; `off` restores the plain mixer everywhere).  The plain step `V_in + alpha R`
+multiplies the error of a wavevector `G` by `1 - alpha eps(G)`, and a metal screens with `eps(G) = 1 + q^2/G^2`
+(`q^2 = 8 pi D/V`, `D` its density of states at the Fermi level per cell): the step grows the error of the longest
+wavelengths of a cell where `alpha (1 + q^2/G_min^2) > 2`, which happens in large and long metal cells (charge
+sloshing) and never in a gapped state (`D = 0`) or a small cell.  The run measures `D` from its levels at every
+iteration: at its own `kT` (zero where no level lies at the Fermi level, also between the shells of a Gamma-point
+cell) and as the mean over the 0.1 Ry below the Fermi level (the material's, smooth over the levels of a coarse mesh),
+and takes the smaller.  The material's measure averages over the occupied band, and is zero where the state has none:
+the Gamma point of a half-filled band, one atom's cell whose single occupied level carries a fraction of an electron
+and therefore sits at the Fermi level, gives only the smearing's own `D = 1/(2 kT)`, which is a width of `Fermi_Temp`
+and not a density of states, and Kerker's filter at the `q` of such a `D` lies above every wavevector of a small cell
+and damps all of them: one H in a 6 bohr cube with `Grid_Spacing` 0.6 would take `q` 10.3/bohr against a largest
+wavevector of 9.07/bohr, which leaves 0.0102 of the residual at the cell's longest wavelength and takes more than 40
+iterations where the plain mixer takes 7.  `G_min` is the smallest wavevector of the cell, also where the run solves
+a k-point mesh of one or two points per axis as the Gamma point of the supercell (`PARSEC_KPOINT_SUPERCELL`, one
+GPU): the supercell's
+states repeat the cell, so the k-point route (several GPUs, `--mpi`) and the supercell route of a mesh take the same
+decisions.  Where the plain step is unstable it builds the local density of states once and compares the condition
+numbers of the LDOS model of the response without and with Kerker's filter at `q0 = q` (30 Lanczos steps on the host,
+on the box of the wavevectors below `3 q` of the cell; 0.02 to 0.21 s, the LDOS 0.06 s at most): the filter acts
+where it at least halves it, so that vacuum or an insulating layer in the cell, whose unscreened modes the filter
+damps, keeps the plain mixer.  The check is repeated where the stability or `q^2` changes during the SCF (a cell
+whose first levels leave the Fermi level in a gap and fill it later), and a change clears the mixer's history; each
+check prints a NOTE.  The filter does not change the fixed point.  Measured (first runs on one A100, PBE tables of
+the library, 500 K; iterations to the default criterion 2e-4 Ry / to 1e-6 Ry and the seconds of the SCF (wall time
+with spin) of the criterion they follow; the converged energies of a case at 1e-6 within 5e-7 Ry and the same
+moments, at 2e-4 the two loops stop at different points of the same SCF):
+
+| system | plain mixer | class rule | Kerker, q0 = 1 bohr^-1 (1e-6) |
+|---|---|---|---|
+| fcc Al 256 atoms (shaken), Gamma | 21, 46.5 s / 48, 56.4 s | 7, 42.9 s / 15, 45.8 s | 23 |
+| Al 1x1x6 cubes, 4x4x1 | 23, 14.4 s / 47, 20.2 s | 7, 10.9 s / 16, 13.5 s | 17 |
+| Al 1x1x12 cubes, 4x4x1 | diverges | 7, 34.1 s / 17 | 15 |
+| fcc Cu 108 atoms, Gamma (no level at the Fermi level after the first solve: filter from iteration 4) | 31, 277.7 s / 49, 298.7 s | 15, 263.4 s / 22, 271.3 s | 21 |
+| fcc Ni 32 atoms with spin, 2x2x2 | 40, 172.5 s / 196, 504 s | 11, 114.4 s / 56, 210 s | 61 |
+| fcc Pd 32 atoms with spin, 2x2x2 | 15, 86.2 s / 30, 113.0 s | 10, 77.8 s / 16, 94.3 s | - |
+| bcc Mo 54 atoms, 2x2x2: k-point route / supercell route | 13, 42.0 s / 23; 10, 8.8 s / 23 | 11, 40.5 s / 19; 8, 8.6 s / 17 | 20 |
+| fcc Al 32, 2x2x2: k-point route / supercell route | 5, 7.2 s / 15; 6 / 12 | 6, 7.5 s / 13; 6 / 12 | 11 |
+| fcc Al 108, 2x2x2: k-point route / supercell route | 5, 8.0 s / 12; 7 / 13 | 6, 8.7 s / 12; 6 / 12 | 12 |
+| bcc Na 54, 2x2x2: k-point route / supercell route | 3, 6.3 s / 10; 3 / 10 | 4, 6.6 s / 10; 4 / 9 | 11 |
+| fcc Pt 32 atoms, 2x2x2, k-point route (also on 4 GPUs) / supercell route | 5, 8.5 s / 9, 11.2 s; 9 / 21 | **8, 10.4 s / 15, 14.8 s**; 9 / 17 | |
+| bcc Fe 16 atoms with spin, Gamma | 260, 30.5 s to 2e-4 | **no convergence in 600 (residual 9.4e-4)** | no convergence |
+| fcc Cu 32, Au 32 (2x2x2), Pt 4 (4x4x4) | 7 / 11 (k-point route), 6 / 8, 5 / 12 | the same, bit for bit (the model ratio 1.4 for Cu32; a stable step) | |
+| small metal cells (Al, Cu, Na, Li, Mo, W, Fe, Ni, Co, Pd: 1 to 16 atoms), 1e-6 | 6 to 32 | the same, bit for bit | slower on Na2 (6 -> 9), Na16 (8 -> 11), W16 (13 -> 17), faster on primitive Fe (27 -> 22) |
+| Si 8 / 64 / 216, MgO 8 / 64, NaCl 8, 1e-6 | 10 / 10 / 13, 13 / 10, 13 | the same, bit for bit | 13 / 13 / -, 17 / 15, 17 |
+| Al(001) 10 layers + vacuum in a 3-D cell; Al on NaCl, 1e-6 | 25; 16 | the same, bit for bit | 78; 36 |
+
+The two losses.  fcc Pt32 on a 2x2x2 mesh: the plain step's factor 7.8 and a model ratio 3.4 take the filter, and the
+k-point route, whose plain mixer converges in 9 iterations, needs 15 with it (5 -> 8 to 2e-4).  bcc Fe16 with spin at
+the Gamma point: the plain mixer reaches 2e-4 Ry at its 260th iteration; the rule takes the filter at iterations 4
+and 8 (q0 2.37, then 1.57) and the loop does not converge in 600 iterations, nor does Kerker's filter at q0 = 1.
+Neither a larger margin of the model's ratio (3: it keeps the plain mixer for Fe16, ratio 2.8, but loses the gains of
+Ni32 and Pd32 with spin, ratios 2.5 and 3.4 then 2.8: 196 and 29 iterations) nor a filter dropped after it acted (a
+limit of four iterations: the loop still stalls at 3.9e-3) separates them; the plain mixer's own path is fragile
+there (`PARSEC_MIXING_STALL=broyden` does not converge it either).  Unconverged in 200 iterations with either mixer: bcc Fe 54
+atoms with spin at Gamma and on a 2x2x2 mesh (the class rule ends at a residual of 4.2e-3 against 3.0e-2 on the mesh)
+and bcc Na 128 atoms at Gamma (a partly filled shell of levels at the Fermi level with few empty levels above it).  A
+finite dielectric constant in Kerker's form does not help the gapped cells (Si 8 / 64 / 216 with eps 12: 12 / 13 / 14
+iterations, MgO 8 with eps 3: 15).  Under `--mpi` (k-point pools, 2 ranks) every rank takes the same decisions: the
+Al 1x1x6 cells and Al256 end at the energies of one process (7.6e-13 Ry, and to the last digit), Ni32 in 55
+iterations against 56 (2.4e-7 Ry, the same moment); the MPI full-SCF runner of Gamma-point cells keeps the plain mixer.
+`PARSEC_MIXING_STALL=broyden` does not take the steps while the filter acts (a NOTE says so at the stall); where it
+takes them, the class checks end with a NOTE.
 
 ### Energy refinement by a hybrid functional
 
@@ -811,7 +1049,34 @@ the input sets them).
    the operator. The loop stops when `dexx < Exx_Tolerance` and the inner
    loop converged; otherwise the operator of `P` is built and the next inner
    loop starts from the last one. The last outer iteration evaluates only
-   the occupied pairs.
+   the occupied pairs. Where the pair kernel of the grid is not symmetric
+   (the multipole boundary of the pair solves; `max|M - M^T|/max|M|` in the
+   `ACE operator:` line of `parsec.out`), the ACE of the symmetric part of
+   `M` gives dexx a negative floor of second order in that asymmetry, which
+   a tight `Exx_Tolerance` cannot get below (a spin H3 chain in a sphere of
+   6 bohr: asymmetry 3.4e-5, floor -6.7e-9 Ry); the estimate of each plain
+   operator at its own orbitals is therefore removed from the next dexx
+   before the test (`PARSEC_FOCK_DEXX_FLOOR=auto`, [SCF/fock_stability.py](SCF/fock_stability.py);
+   in the examples the asymmetry is at most 4e-10 and nothing changes).
+   A spin-polarized loop that converges to a state whose two channels hold
+   the same occupations with a partly filled level (a semilocal start that
+   lost its moment, `Initial_Spin_Polarization` 0) may stand on a saddle of
+   exact exchange, which no step of the loop leaves: it is tested by moving a
+   tenth of the electrons of those levels from the down to the up channel and
+   going on with plain steps. Where the moment of the outputs decays clearly
+   (from the second step on, the last ratio of two steps at most 0.9 and its
+   linear continuation at most 0.95) the state is stable and copies of its
+   orbitals bring the loop back to it; where the moment grows, or its ratios
+   stay near 1 (a slowly unstable saddle shows them as well as a marginally
+   stable state), the loop goes on, and the state it reaches is kept where it
+   is lower in `E - TS`. A `NOTE` says what the test found, and the next
+   structure of a relaxation does not test a state found clearly stable again
+   (`PARSEC_FOCK_SPIN_STABILITY=auto`; an H3 chain with Hartree-Fock at
+   6000 K: the symmetric state 0.21 Ry above the doublet the test reaches; a
+   stable Na4 cluster with PBE0 at 3000 K: three outer iterations more).
+   Cells on meshes of several k-points are tested only under the opt-in
+   `PARSEC_FOCK_SPIN_STABILITY_MESH=auto` (their levels counted with the
+   weights of the k-points).
 5. **Fock-loop controls** (where the loop goes is set by `Exx_Tolerance`
    and `Convergence_Criterion`; these keywords set how it gets there, see
    [SCF/fock_controls.py](SCF/fock_controls.py) and
@@ -858,7 +1123,18 @@ the input sets them).
    `X_k` the density matrix of the operator of loop `k` and `Y_k` that of its
    orbitals; the operator of `X_{n+1}` is built from its natural orbitals with
    fractional occupations (the `n_occ` largest; the empty states of the last
-   loop complete the ACE) by the same pair solves. It is used only when the
+   loop complete the ACE) by the same pair solves. The stored orbitals are
+   those whose occupation exceeds 1e-3 (`PARSEC_FOCK_DIIS_TAIL=on`, the
+   default): the thermal tail of a gap at a raised Fermi temperature (empty
+   levels up to 1e-3, which count as integer occupations below) completes
+   the ACE of the extrapolated density matrix as empty states, while no
+   such level holds more than `1e-3 sqrt(Exx_Tolerance / Ry)` (a larger
+   tail clears the window: the stop test resolves the levels to about
+   `sqrt(Exx_Tolerance)` only, and at a finite temperature the energy is of
+   first order in them through their occupations, `f ln(1/f)` per Ry of
+   level error); with `off` every orbital the exact exchange counts is
+   stored, and a tail level among the kept natural occupations refuses every
+   extrapolation. It is used only when the
    last orbitals have integer occupations (a symmetric half-filled ensemble
    is a saddle that an extrapolation is drawn to), dexx did not rise in the
    last step, the plain loop converges slowly (dexx ratio above 0.05) and the
@@ -914,6 +1190,17 @@ the Hartree solver on the domain itself, with the multipole (sphere) or
 direct (box) boundary of each pair density and the boundary harmonics
 formed once.
 
+**Interpolated pair densities (opt-in).** With `PARSEC_FOCK_ISDF=on` (or
+a number of points per electron) the device Fock loop of one process
+interpolates the pair densities through grid points chosen by a weighted
+K-means instead of solving each pair (interpolative separable density
+fitting; Hu, Lin and Yang, J. Chem. Theory Comput. 13, 5420 (2017); Dong,
+Hu and Lin, J. Chem. Theory Comput. 14, 1311 (2018)): one solve per point
+instead of one per pair, and the results move by the interpolation error.
+What it changes and where it pays: the row of the switch in
+[acceleration/README.md](acceleration/README.md) and its section "Hybrid
+functionals".
+
 ### Command lines and GPUs
 
 - `reference_main.py` runs the Fock loop on the host, with the host
@@ -928,6 +1215,12 @@ formed once.
   spin-polarized hybrid runs both channels in the sectors by default
   (`Spin_Symmetry_Sectors: auto`, with the symmetry guard of
   [Spin channels in the symmetry sectors](#spin-channels-in-the-symmetry-sectors)).
+  Where the point group of a cluster is larger than its abelian subgroup
+  (Td, Oh, D4h), the hybrid of one process can solve the weighted sectors of
+  a subgroup as a semilocal run does (`PARSEC_ORBITAL_GROUP_HYBRID`,
+  `acceleration/README.md`, "Hybrid functionals"): the partners that its
+  sectors do not hold enter the exchange as the coset images of the solved
+  states.
 - Orbitals of symmetry sectors are never unfolded to the full grid for the
   pair densities: where the Kronecker box is symmetric about the origin
   (every cluster domain with the default grid shift 1/2 or shift 0), a pair
@@ -985,12 +1278,69 @@ solves, ACE and the exchange term on the GPUs; both give the numbers of the
 host loop to round-off ([acceleration/README.md](acceleration/README.md),
 "Hybrid functionals of periodic cells on the device"):
 
-- **k-points.** The exchange operator sums over the full mesh, so the space
-  group does not reduce it: a hybrid takes the mesh reduced by time reversal
-  only (`qpoints.dat` and the report list those points). The SCF solves the
-  representatives `k` (weight `2/N`, or `1/N` where `-k = k` modulo a
-  reciprocal lattice vector); the factor at `-k` is `conj(u_k)`, exact for the
-  finite-difference Bloch operator (`H_{-k} = conj(H_k)`).
+- **k-points.** The exchange operator sums over the full mesh. A single
+  point with a Monkhorst-Pack mesh solves its irreducible wedge
+  (`PARSEC_HYBRID_KPOINT_WEDGE`): under `on` (the default since 23 November
+  2026) the semilocal start and the Fock loop run on the wedge, metals
+  included: equivalent k-points of the mesh are filled alike (within the
+  little group of a k-point the wedge's own Fock loop can still break). On
+  the time-reversal pairs (`off`) the Fock loop of a metal at a small
+  smearing can fill a level that is partly filled at the Fermi level at
+  equivalent k-points unequally (exact exchange favours integer occupations)
+  and end lower; that state is an artefact of the finite mesh, whose gain
+  falls with the mesh and the smearing (primitive fcc Au PBE0, `F = E - TS`
+  of the pairs minus the wedge: at the default 80 K -2.28e-3 Ry on 3x3x3,
+  -6.33e-4 Ry on 4x4x4, -3.06e-4 Ry on 6x6x6; at 1000 K -2.9e-4 Ry on 4x4x4,
+  -8.3e-5 Ry on 6x6x6, none on 8x8x8; the total moves by 1.06e-2 Ry from
+  4x4x4 to 6x6x6), and the symmetric state is the one Quantum ESPRESSO's
+  exchange through rotated orbitals gives. The limit: the forces of the
+  wedge are the slope of the free energy for displacements that keep a
+  subgroup of its operations; a structure of lower symmetry runs on the
+  pairs (as molecular dynamics, `manual` movements, spin with forces, a
+  `Kpoint_List`, slabs and spinors do), whose Fock loop can end in the
+  broken state, so at a tight `Exx_Tolerance`, a coarse mesh and a low
+  smearing its energy is not comparable with that of a symmetric structure
+  (fcc Au at 80 K on 4x4x4: 6.33e-4 Ry below for a rigid translation by
+  (1e-4, 2e-4, 0) bohr at `Exx_Tolerance` 1e-10); `parsec.out` names the state at the
+  end of the Fock loop of a metal (`BlochExchange.after_loop`). Under `auto` (the
+  default from 20 to 22 November 2026) the semilocal start runs on the
+  time-reversal pairs, bit for bit as `off`, and the Fock loop moves to the
+  wedge where that start has no partly filled state (`Grid/kpoints.py`,
+  `partly_filled_states`: no occupation within 1e-6 of the inside of [0, 1];
+  `SCF/hybrid_periodic.py`, `BlochExchange.after_start`), else keeps the pairs
+  for the whole run, bit for bit as `off`. The wedge takes the
+  operations of the space group that map the grid, its finite-difference
+  operators and the mesh onto themselves, on any grid, with time
+  reversal, the density symmetrized over them; the
+  factor at an image `k' = M^-T k` is `u_k` with its grid points permuted (up
+  to a constant phase, which drops out of the exchange), as Quantum
+  ESPRESSO's `exxinit` rotates the wavefunctions of its irreducible points
+  (`V_xc/bloch_exchange.py`, `MeshStars`; `SCF/hybrid_periodic.py`,
+  `hybrid_mesh_stars`; on the Fortran-derived routines the density average
+  keeps the whole space group, the wedge and the images only the operations
+  that keep the mesh). The pair of an occupied target with an image source
+  and the pair of the image's mirror (the source `P_(g^-1) u_t` of the
+  other target) come from one transform (`PARSEC_HYBRID_IMAGE_PAIRS`, on by
+  default: the same `W` to round-off). Forces and moving atoms take the same
+  route (`PARSEC_HYBRID_KPOINT_FORCE_WEDGE=auto`, since 21 November 2026:
+  `bfgs`, `simple` and the forces of a single point; the group keeps movable
+  and fixed atoms apart, the nonlocal forces of the wedge are completed over
+  it and the forces averaged over it; a relaxation keeps the route its first
+  structure took, `BlochExchange.adopt_carried`). Forces and moving atoms
+  under `PARSEC_HYBRID_KPOINT_FORCE_WEDGE=off`, molecular dynamics, `manual`
+  movements, a `Kpoint_List`, a mesh that
+  time reversal does not keep (a shift other than 0 or 1/2) and
+  `PARSEC_HYBRID_KPOINT_WEDGE=off` take the mesh reduced by time reversal
+  only (`qpoints.dat` and the report list the points solved). The SCF then
+  solves the representatives `k` (weight `2/N`, or `1/N` where `-k = k`
+  modulo a reciprocal lattice vector); the factor at `-k` is `conj(u_k)`,
+  exact for the finite-difference Bloch operator (`H_{-k} = conj(H_k)`). On
+  an orthorhombic grid the images are the factors of their points to the
+  eigensolver's tolerance; on the general grid of a non-orthogonal cell the
+  finite-difference operator keeps the lattice's operations only to its
+  discretization (primitive Si, 2x2x2: `E_x` of the images 3.1e-6 Ry from that of
+  the mesh solved at 0.5 bohr, 4.5e-7 Ry at 0.35 bohr), as the semilocal wedge
+  of those grids does.
 - **Pair potentials.** For a Bloch factor `u_nk` and an occupied `u_mk'` the
   pair density `conj(u_mk') u_nk / dV` is the periodic part of a Bloch
   function of `q = k - k'`; its potential is `w = ifftn(K(q + G) fftn(rho))`
@@ -1119,14 +1469,49 @@ saddle; the fractional-occupation warning says so. The symmetry sectors of
 every orbital, so they cannot reach a state that breaks it; `--symmetry off`
 can.
 
+A metal's cell that repeats a smaller one can break its translations the
+same way. The conventional cubic cell of fcc Au (4 atoms, a = 7.7 bohr,
+PBE0, 2x2x2, `Fermi_Temp` 1000 K, 0.3 bohr; A100, 2026-11-20) has at its
+three points (0, 1/2, 1/2) a 4-fold level at the Fermi level (f 0.42 after
+the PBE start): the four Sigma points of the primitive zone that the cube
+folds onto each, one per character of the face-centring translations. The
+Fock loop of either route of `PARSEC_HYBRID_KPOINT_WEDGE` first fills that
+level unequally, then mixes its states, so that the density loses the
+face-centring translations (its asymmetry under them grows 2.5 times per
+outer iteration to 6e-3: the four atoms become inequivalent), and then
+creeps through a family of nearly degenerate states of that kind: the
+occupations stay fixed, successive steps of the density matrix are parallel
+(1e-3 to 2.5e-2 per outer iteration, cosine 0.999 to 1.000), dexx waves
+between 1e-7 and 7e-6 Ry and the energy falls by 1e-7 to 1e-5 Ry per outer
+iteration, for 300 outer iterations (-265.91021 Ry and still falling; the
+wedge -265.90427 Ry). The inner loops converge in 2 to 11 iterations each,
+and nothing oscillates. Neither a fixed inner criterion (it crosses 1e-8
+once, by chance, and at 1e-10 creeps on) nor an outer DIIS opened to
+fractional occupations (most of its steps rejected) converges it; the
+default `Exx_Tolerance` (1e-6 Ry) stops on such a state after 17 (pairs) or
+9 (wedge) outer iterations. `PARSEC_HYBRID_KPOINT_SECTORS=on` (opt-in)
+solves every k-point of the loop in the sectors of its little group, whose
+operations include the face-centring translations
+([acceleration/README.md](acceleration/README.md)), so the orbitals keep
+them: at `Exx_Tolerance` 1e-10 the pairs converge in 26 outer iterations
+(dexx 3.9e-11, -265.90957 Ry, 231 s on one A100 node) and the wedge in 12
+(-265.89715 Ry, 67 s); at 1e-8 the pairs stop after 10 on a stationary
+point symmetric across the three points (-265.89702 Ry), which a tighter
+tolerance leaves. Without the switch these converge: a denser mesh (3x3x3,
+4 outer iterations, no level near half filling at the Fermi level), a higher
+`Fermi_Temp` (4000 K, 4 outer iterations, the symmetric state), HSE06 (4),
+and the primitive cell, whose orbitals cannot break the translations
+(primitive fcc Au 4x4x4 converges); a finer grid does not (0.25 bohr
+behaves as 0.3).
+
 ### Comparison with Quantum ESPRESSO
 
 For H2, H2O, CH4, CO, N2, O2 (triplet) and benzene with PBE0, HSE06, HSE03,
 B3LYP, B3LYP5, B3PW91 and HF, against Quantum ESPRESSO 7.5 with the same
 FHI98PP pseudopotentials and geometries, `E_hyb - E_PBE` agrees within
-`9.4e-5 Ry` in all 49 cases (the largest, B3LYP and B3LYP5 of O2, are QE's
-cutoff error for LYP: `1.1e-5 Ry` against QE at 250 Ry), the Fock energies
-`a_x E_x` within `5.9e-5 Ry` and the HOMOs within 1.94 meV (HSE03 against
+`9.3e-5 Ry` in all 49 cases (the largest, B3LYP and B3LYP5 of O2, are QE's
+cutoff error for LYP: `1.0e-5 Ry` against QE at 250 Ry), the Fock energies
+`a_x E_x` within `4.6e-5 Ry` and the HOMOs within 2.29 meV (HSE03 against
 a reference derived from QE's HSE and libxc's HSE03, since QE has no HSE03
 of this form). Inputs, references and tables: [`examples/0d_hybrid_functionals`](../../examples/0d_hybrid_functionals/).
 
@@ -1214,8 +1599,9 @@ components, their references and libxc's citation under "Correlation data".
   and the first inner loop starts as every meta-GGA loop starts (the PBE
   potential of the start density, no orbital term yet); its inner loops
   restart their mixer (`Exx_Mixer_History: carry` is refused for them). The
-  density gradient follows the meta-GGA's form (`auto`: the orbital form for
-  r2SCAN0, SCAN0, M06-2X, the density form for TPSSh); in the orbital form the
+  density gradient follows the meta-GGA's form (`auto`: the orbital form, for
+  TPSSh with its edge at `tau_W`, `PARSEC_META_GGA_WEIZSAECKER_EDGE`; the
+  density form for TPSSh under its `off`); in the orbital form the
   inner loops converge as those of a GGA hybrid (NH3 r2SCAN0, h 0.16, one
   A100: 4 outer iterations of 12-20 inner ones, 88 s, against 3062 s in the
   density form). An exchange-only hybrid
@@ -1264,60 +1650,69 @@ The molecules of the meta-GGA references (FHI98PP `NCPPs/PBE` H, C, N, O;
 Quantum ESPRESSO 7.5 + libxc at 150 Ry, ecutfock 300 Ry, 20 bohr box, its
 hybrids TPSSh and r2SCAN0 stock, SCAN0 from a pw.x that takes libxc's
 exchange-only hybrid once); `E - E_PBE` in mRy, each code against its own
-PBE; the default form of the density gradient (`auto`: density form for TPSS
-and TPSSh, orbital form for the others); one A100, `Exx_Tolerance` 1e-8 Ry,
+PBE; the default form of the density gradient of these runs (`auto` then:
+density form for TPSS and TPSSh, orbital form for the others; since 29
+November 2026 the orbital form for all, `PARSEC_META_GGA_WEIZSAECKER_EDGE`); one A100, `Exx_Tolerance` 1e-8 Ry,
 `Convergence_Criterion` 1e-6 Ry, `Max_Iter` 200. M06-2X and the O2 TPSSh and
 r2SCAN0 have no Quantum ESPRESSO reference (Quantum ESPRESSO 7.5 aborts on
-M06-2X, and its O2 TPSSh and r2SCAN0 diverge before the exact exchange starts):
+M06-2X, and its O2 TPSSh and r2SCAN0 diverge before the exact exchange starts).
+The rows without a mark are the logs of
+[`examples/0d_meta_gga`](../../examples/0d_meta_gga/README.md) (24 November
+2026, the tables filtered to the grid, `PARSEC_LOCAL_FILTER=all`; `s` the
+program wall time of its "Costs"); the rows marked * (SCAN0, M06-2X and the
+O2 hybrids) are separate runs on the tables of the files, made before that
+default and not made again (the filter moves a total by up to 2e-4 Ry, the
+same for every functional of a molecule, so `E - E_PBE` by at most about
+0.01 mRy):
 
 | molecule | functional | dE this code (mRy) | dE QE (mRy) | ours - QE (mRy) | a_x E_x - QE (mRy) | inner iterations | s |
 |---|---|---|---|---|---|---|---|
-| H2O | tpssh | -8.113 | -8.186 | +0.073 | +0.005 | [6, 9, 14] | 39.1 |
-| H2O | r2scan0 | +11.265 | +11.303 | -0.038 | +0.014 | [11, 12, 17, 8] | 53.7 |
-| H2O | scan0 | +14.166 | +14.242 | -0.076 | +0.174 | [6, 13, 12, 6] | 52.2 |
-| H2O | m062x | -14.492 | - | - | - | [14, 10, 12, 11, 9, 8] | 58.5 |
-| H2O | r2scan | -2.132 | -2.038 | -0.094 |  |  | 32.1 |
-| H2O | scan | +1.397 | +1.543 | -0.147 |  |  | 37.0 |
-| H2O | tpss | -11.075 | -11.145 | +0.070 |  |  | 30.5 |
-| CH4 | tpssh | -41.476 | -41.426 | -0.050 | -0.003 | [12, 10, 15, 9] | 41.5 |
-| CH4 | r2scan0 | -3.799 | -3.745 | -0.054 | +0.001 | [7, 14, 9, 7] | 53.4 |
-| CH4 | scan0 | -5.614 | -5.488 | -0.126 | +0.019 | [7, 21, 14, 8] | 58.1 |
-| CH4 | m062x | +3.441 | - | - | - | [42, 53, 39, 29, 24, 9] | 124.0 |
-| CH4 | r2scan | -1.511 | -1.422 | -0.088 |  |  | 34.5 |
-| CH4 | scan (not converged) | -4.046 | -3.821 | -0.225 |  |  | 112.7 |
-| CH4 | tpss | -39.429 | -39.357 | -0.072 |  |  | 29.9 |
-| N2 | tpssh | +18.447 | +18.419 | +0.028 | +0.003 | [6, 6, 9] | 26.5 |
-| N2 | r2scan0 | +61.904 | +61.921 | -0.018 | -0.010 | [8, 6, 17, 5] | 34.4 |
-| N2 | scan0 | +64.839 | +65.073 | -0.234 | -0.162 | [5, 10, 16, 11] | 32.0 |
-| N2 | m062x | +19.136 | - | - | - | [5, 8, 11, 11, 10, 4] | 36.8 |
-| N2 | r2scan | +35.224 | +35.240 | -0.016 |  |  | 27.6 |
-| N2 | scan | +38.779 | +39.273 | -0.493 |  |  | 34.9 |
-| N2 | tpss | +8.420 | +8.392 | +0.028 |  |  | 25.0 |
-| CO | tpssh | +9.782 | +9.795 | -0.013 | +0.005 | [6, 9, 9] | 34.0 |
-| CO | r2scan0 | +43.956 | +44.056 | -0.100 | -0.005 | [6, 15, 13, 10, 9] | 46.4 |
-| CO | scan0 | +46.601 | +46.508 | +0.093 | -0.107 | [7, 17, 120, 168, 13] | 137.2 |
-| CO | m062x | +3.032 | - | - | - | [6, 13, 13, 13, 11, 9] | 51.6 |
-| CO | r2scan | +19.591 | +19.736 | -0.145 |  |  | 32.4 |
-| CO | scan (not converged) | +22.765 | +22.822 | -0.057 |  |  | 94.8 |
-| CO | tpss | +1.575 | +1.589 | -0.014 |  |  | 28.3 |
-| NH3 | tpssh | -16.874 | -16.873 | -0.001 | +0.003 | [7, 15, 11] | 50.0 |
-| NH3 | r2scan0 | +11.177 | +11.158 | +0.019 | +0.007 | [12, 20, 16, 16] | 82.8 |
-| NH3 | scan0 | +12.380 | +12.512 | -0.132 | -0.057 | [10, 15, 26, 12] | 85.7 |
-| NH3 | m062x | +3.175 | - | - | - | [7, 11, 13, 14, 11, 6] | 76.7 |
-| NH3 | r2scan | +4.850 | +4.828 | +0.022 |  |  | 64.9 |
-| NH3 | scan (not converged) | +6.216 | +6.491 | -0.275 |  |  | 148.1 |
-| NH3 | tpss | -17.648 | -17.640 | -0.008 |  |  | 39.7 |
-| O2 | tpssh | +17.023 | - | - | - | [7, 12, 10] | 41.9 |
-| O2 | r2scan0 | +55.269 | - | - | - | [7, 9, 11, 9, 7] | 52.6 |
-| O2 | scan0 | +59.848 | +58.758 | +1.090 | +0.066 | [6, 16, 13, 11, 9] | 63.3 |
-| O2 | m062x | +31.271 | - | - | - | [6, 12, 11, 8, 10, 5] | 58.6 |
-| O2 | r2scan | +13.137 | +13.351 | -0.214 |  |  | 36.5 |
-| O2 | scan | +19.193 | +18.074 | +1.119 |  |  | 43.4 |
-| O2 | tpss | +1.759 | +1.681 | +0.079 |  |  | 33.1 |
+| H2O | tpssh | -8.107 | -8.186 | +0.079 | -0.001 | [6, 9, 16] | 30 |
+| H2O | r2scan0 | +11.277 | +11.303 | -0.026 | +0.000 | [11, 11, 14, 7] | 47 |
+| H2O | scan0 * | +14.166 | +14.242 | -0.076 | +0.174 | [6, 13, 12, 6] | 52.2 |
+| H2O | m062x * | -14.492 | - | - | - | [14, 10, 12, 11, 9, 8] | 58.5 |
+| H2O | r2scan | -2.122 | -2.038 | -0.084 |  |  | 25 |
+| H2O | scan | +1.406 | +1.543 | -0.137 |  |  | 30 |
+| H2O | tpss | -11.070 | -11.145 | +0.075 |  |  | 21 |
+| CH4 | tpssh | -41.475 | -41.426 | -0.049 | -0.003 | [12, 10, 20, 8] | 34 |
+| CH4 | r2scan0 | -3.794 | -3.745 | -0.049 | +0.001 | [7, 14, 9, 7] | 46 |
+| CH4 | scan0 * | -5.614 | -5.488 | -0.126 | +0.019 | [7, 21, 14, 8] | 58.1 |
+| CH4 | m062x * | +3.441 | - | - | - | [42, 53, 39, 29, 24, 9] | 124.0 |
+| CH4 | r2scan | -1.505 | -1.422 | -0.083 |  |  | 19 |
+| CH4 | scan (not converged) | -4.041 | -3.821 | -0.220 |  |  | 54 |
+| CH4 | tpss | -39.429 | -39.357 | -0.072 |  |  | 17 |
+| N2 | tpssh | +18.460 | +18.419 | +0.041 | +0.007 | [6, 6, 9] | 20 |
+| N2 | r2scan0 | +61.929 | +61.921 | +0.008 | -0.002 | [8, 6, 17, 5] | 29 |
+| N2 | scan0 * | +64.839 | +65.073 | -0.234 | -0.162 | [5, 10, 16, 11] | 32.0 |
+| N2 | m062x * | +19.136 | - | - | - | [5, 8, 11, 11, 10, 4] | 36.8 |
+| N2 | r2scan | +35.246 | +35.240 | +0.006 |  |  | 20 |
+| N2 | scan | +38.798 | +39.273 | -0.475 |  |  | 22 |
+| N2 | tpss | +8.429 | +8.392 | +0.037 |  |  | 16 |
+| CO | tpssh | +9.791 | +9.795 | -0.004 | +0.004 | [6, 9, 9] | 26 |
+| CO | r2scan0 | +43.973 | +44.056 | -0.083 | -0.009 | [6, 15, 13, 10, 9] | 41 |
+| CO | scan0 * | +46.601 | +46.508 | +0.093 | -0.107 | [7, 17, 120, 168, 13] | 137.2 |
+| CO | m062x * | +3.032 | - | - | - | [6, 13, 13, 13, 11, 9] | 51.6 |
+| CO | r2scan | +19.605 | +19.736 | -0.131 |  |  | 22 |
+| CO | scan (not converged) | +22.778 | +22.822 | -0.044 |  |  | 77 |
+| CO | tpss | +1.582 | +1.589 | -0.007 |  |  | 17 |
+| NH3 | tpssh | -16.870 | -16.873 | +0.003 | +0.001 | [7, 15, 19] | 48 |
+| NH3 | r2scan0 | +11.187 | +11.158 | +0.029 | +0.002 | [12, 19, 14, 8] | 74 |
+| NH3 | scan0 * | +12.380 | +12.512 | -0.132 | -0.057 | [10, 15, 26, 12] | 85.7 |
+| NH3 | m062x * | +3.175 | - | - | - | [7, 11, 13, 14, 11, 6] | 76.7 |
+| NH3 | r2scan | +4.861 | +4.828 | +0.033 |  |  | 51 |
+| NH3 | scan (not converged) | +6.226 | +6.491 | -0.265 |  |  | 145 |
+| NH3 | tpss | -17.645 | -17.640 | -0.005 |  |  | 34 |
+| O2 | tpssh * | +17.023 | - | - | - | [7, 12, 10] | 41.9 |
+| O2 | r2scan0 * | +55.269 | - | - | - | [7, 9, 11, 9, 7] | 52.6 |
+| O2 | scan0 * | +59.848 | +58.758 | +1.090 | +0.066 | [6, 16, 13, 11, 9] | 63.3 |
+| O2 | m062x * | +31.271 | - | - | - | [6, 12, 11, 8, 10, 5] | 58.6 |
+| O2 | r2scan | +13.151 | +13.351 | -0.200 |  |  | 28 |
+| O2 | scan | +19.207 | +18.074 | +1.133 |  |  | 36 |
+| O2 | tpss | +1.767 | +1.681 | +0.086 |  |  | 26 |
 
-r2SCAN, TPSS and their hybrids agree within 0.1 mRy (r2SCAN O2 0.2 mRy) and
-the exact exchange within 0.02 mRy; SCAN and SCAN0 within 0.1-0.5 mRy and O2
-1.1 mRy, the grid sensitivity of SCAN (Quantum ESPRESSO's own SCAN
+r2SCAN, TPSS and their hybrids agree within 0.13 mRy (r2SCAN O2 0.2 mRy) and
+the exact exchange of TPSSh and r2SCAN0 within 0.01 mRy; SCAN and SCAN0 within
+0.04-0.5 mRy and O2 1.1 mRy, the grid sensitivity of SCAN (Quantum ESPRESSO's own SCAN
 `E - E_PBE` of O2 moves by 0.7 mRy between 150 and 300 Ry; see
 [Accuracy and grid spacing](#accuracy-and-grid-spacing)). The SCAN runs of
 CH4, CO and NH3 stop at `Max_Iter` 200 with the energy settled (SCAN's
@@ -1329,7 +1724,7 @@ timings) are [`examples/0d_meta_gga`](../../examples/0d_meta_gga/README.md).
 
 | this code | libxc | difference |
 |---|---|---|
-| `ca` | `lda_x lda_c_pz` | none: round-off |
+| `ca` | `lda_x lda_c_pz_mod` (`lda_x lda_c_pz` under `PARSEC_CA_CONTINUITY=off` or `PARSEC_FORTRAN_NUMERICS=on`) | none: round-off (the continuous high-density coefficients of the default are those of `LDA_C_PZ_MOD`, Fortran PARSEC's four digits those of `LDA_C_PZ`) |
 | `pw92` (`pl`) | `lda_x lda_c_pw_mod` | Fortran PARSEC's digits of a few PW92 constants (6th to 9th digit) |
 | `pbe` | `gga_x_pbe gga_c_pbe` | the PW92 `A` of the correlation, `(1 - ln 2)/pi^2 = 0.0310906908` here, `0.0310907` in libxc: 3e-7 of the local correlation (H2 at h = 0.5 bohr: 1e-7 Ry) |
 | `pw91` | `gga_x_pw91 gga_c_pw91` | Fortran PARSEC's digits of a few constants |
@@ -1349,7 +1744,7 @@ at fixed density with `LibXC_Density_Threshold: 1e-30`. On the molecules of
 digits (O2 triplet included), libxc's PBE and PBEh the code's PBE and PBE0
 within 1e-8 to 1.3e-7 Ry (the `A` above), and libxc's HSE06 and HSE03 through
 this code's exact exchange reproduce Quantum ESPRESSO with libxc within
-2.1e-5 Ry in `E_hyb - E_PBE` and 1.3e-5 Ry in `a_x E_x`.
+2.6e-5 Ry in `E_hyb - E_PBE` and 5.0e-6 Ry in `a_x E_x`.
 
 libxc 7.1 (7.1.2 checked) evaluates its polarized LYP inaccurately where one
 spin channel is almost empty (`n_u = 4.2e-11` beside `n_d = 9.1e-5`: on the
@@ -1422,7 +1817,8 @@ native SCAN and the libxc functionals smooth across `tau = tau_W` (as Quantum
 ESPRESSO); a libxc functional with a kink there (TPSS-type correlation, which
 clamps `z = tau_W/tau` at 1) has `tau` of each channel floored at `tau_W`
 with the exact derivatives, so that all its components see `z <= 1`
-(`LibXC_Enforce_FHC` sets it either way). `tau` of each channel of a libxc
+(`LibXC_Enforce_FHC` sets it either way; in the orbital form the points at
+the edge itself take the side `z < 1`, Method below). `tau` of each channel of a libxc
 meta-GGA is also floored at `LibXC_Tau_Threshold` (1e-12 Hartree/bohr^3): where
 every occupied orbital has a zero gradient (the bond centre of Si at the
 Gamma point) `tau` and `sigma` are round-off, and `z` of TPSS would be a
@@ -1442,15 +1838,28 @@ hybrids).
 - **The density gradient.** Two forms (`PARSEC_META_GGA_GRADIENT`):
   `orbital` takes `g = (d/h^3) sum_n f_n 2 q_n (G q_n)` from the orbitals,
   `density` takes the stencil gradient of the density, `G n`, as the GGAs do;
-  `auto` (the default) takes the orbital form for a functional whose
-  derivatives are continuous across `tau = tau_W` and the density form for
-  one with a kink there (TPSS-type correlation clamps `z = tau_W/tau <= 1`;
-  `LibXC_Enforce_FHC: .true.` floors `tau` at `tau_W`), decided by a probe of
-  the functional's derivatives at `tau_W (1 -+ 1e-6)` on a few densities and
-  gradients; `parsec.out` names the form and why. In the orbital form every
-  point of a one-orbital region sits at `tau = tau_W` up to round-off, and a
-  kink there makes those points change sides from one iteration to the next
-  (libxc TPSS on H2: the residual stays at 1e-2).
+  `auto` (the default) takes the orbital form; a probe of the functional's
+  derivatives at `tau_W (1 -+ 1e-6)` on a few densities and gradients finds
+  the functionals with a kink at `tau = tau_W` (TPSS-type correlation clamps
+  `z = tau_W/tau <= 1`; `LibXC_Enforce_FHC: .true.` floors `tau` at `tau_W`),
+  and `parsec.out` names the form and why. Where one orbital carries the
+  density of a channel (all of H2, the tails of every molecule) every point
+  sits at that edge: in the density form on either side by the
+  finite-difference error of `G n`, in the orbital form at `z = 1` up to
+  round-off. A kink there makes the points change sides from one iteration
+  to the next (libxc TPSS on H2 in either form: a charge-weighted residual
+  of 0.04 to 0.3 in 200 iterations). In the orbital form no change of the
+  orbitals raises `z` above 1 (Cauchy-Schwarz below), so the derivative at
+  the edge is that of the side `z < 1`: the points within round-off of it
+  (`tau_W/(1 + 1e-8) <= tau < tau_W (1 + 1e-14)`) are evaluated at
+  `tau_W (1 + 1e-14)` with the derivatives of that side, a point further
+  above it (a frozen core density in `n` and `g`, none in `tau`) keeps the
+  floor `tau_W` with its exact derivatives
+  (`PARSEC_META_GGA_WEIZSAECKER_EDGE=auto`, the default; `off`: the density
+  form for the functionals with the kink, as before). A functional with the
+  kink but without the floor (`LibXC_Enforce_FHC: .false.`), where the edge
+  cannot act, and the loops of `PARSEC_META_GGA_MIXING=output` or `linear`
+  keep the density form.
   On the grid only the orbital form keeps `tau >= |g|^2/(8n)` (Cauchy-Schwarz;
   equality where one orbital carries the density); with `G n`, `tau - tau_W`
   of the grid is noise of either sign in the tails and near the nuclei, which
@@ -1465,8 +1874,25 @@ hybrids).
   `2 sum_c [W_c G_c + G_c^T W_c]` of `W = de/dg`. The two forms differ by the
   grid error (first-order energy differences of at most 0.04 mRy at
   h = 0.20, 0.006 at 0.16 and 0.001 at 0.13 on the molecules of the
-  references). The functionals with a kink at `tau_W` keep the density form
-  and its convergence (libxc TPSS, H2O h = 0.30: 1e-7 in 19 iterations).
+  references). The functionals with a kink at `tau_W` converge in the
+  density form where few points sit at the edge (libxc TPSS, H2O h = 0.30:
+  1e-7 in 19 iterations) and not where many do (H2). With the edge (libxc
+  TPSS on an A100, 1e-6 Ry, `auto` against `off`, the filter bound
+  `gershgorin`): H2 in 24 and 13
+  iterations at h = 0.20 and 0.30 bohr (200 unconverged), the six molecules
+  of `examples/0d_meta_gga` in 25 to 50 (26 to 46), `E - E_PBE` within 0.07
+  mRy of QE's in both forms at h = 0.16 bohr, the two forms 0.001 to 0.007
+  mRy apart at 0.13 and the orbital form the nearer to QE at 0.20 (H2O
+  -0.04 against -0.18 mRy, O2 -0.16 against -0.46), the Si meshes of
+  `examples/3d_meta_gga` in 16 and 14 (18 and 17) within 3.4e-7 Ry, Si at
+  the Gamma point at h = 0.25 in 125 (200 unconverged), all under the
+  Gershgorin filter bound (with the targeted bound, the default since, the
+  meshes take 15 and 12, and the Gamma cell at h = 0.25 reaches 2e-4 Ry in
+  29 and not 1e-6 Ry in 200). It costs more per
+  iteration and memory (the term `W` in every Hamiltonian): first runs on
+  one A100, H2O, CH4, NH3 and O2 17 to 31 % longer (9 to 33 % in the
+  protocol of `examples/0d_meta_gga`), the device's peak 9 to
+  12 % higher (H2O 2.22 against 1.99 GB, O2 1.55 against 1.43 GB).
   SCAN itself is sensitive to `alpha` near 1 (its switching function): on CH4
   the energy converges to 1e-10 Ry within 16-30 iterations, while the SRE
   stays at 5e-6 to 2e-5 (h = 0.16-0.25), set by points of density 1e-5 to
@@ -1491,8 +1917,10 @@ hybrids).
 - **Energy.** The band energy holds `<psi|H_tau|psi>`; the total removes
   `2 h^3 sum (vtau_in tau + W_in . g)` (printed as `Integral_{2 vtau*tau}`
   under the energy corrections of `parsec.out`).
-- **Eigensolver.** The filter's upper bound takes in Gershgorin's bound of
-  the orbital term ([acceleration/README.md](acceleration/README.md#meta-gga-functionals-on-the-device)).
+- **Eigensolver.** The filter's upper bound takes in the orbital term: a
+  second short Lanczos recurrence from the rows where it is large
+  (`PARSEC_META_GGA_FILTER_BOUND=targeted`), or Gershgorin's bound of it
+  (`gershgorin`) ([acceleration/README.md](acceleration/README.md#meta-gga-functionals-on-the-device)).
 
 ### Accuracy and grid spacing
 
@@ -1505,13 +1933,18 @@ from one grid spacing to the next (a plane-wave code has the same error on its
 dense FFT grid). Against Quantum ESPRESSO 7.5 with libxc and the same
 FHI98PP potentials (`NCPPs/PBE` H, C, N, O; 300 Ry, 20 bohr box; H2O, CH4,
 NH3 and the O2 triplet), the difference of `E_mGGA - E_PBE` (mRy) and of the
-HOMO (meV):
+HOMO (meV); the column h = 0.16 bohr from the logs of
+[`examples/0d_meta_gga`](../../examples/0d_meta_gga/README.md) (24 November
+2026, tables filtered to the grid; TPSS against Quantum ESPRESSO at 250 Ry),
+the columns 0.20 and 0.13 from an earlier scan on the tables of the files
+(the example's own points at 0.13: r2SCAN H2O 0.06, O2 0.13 mRy and 0.1-0.7
+meV; SCAN H2O 0.22, O2 0.20 mRy and 13, 26 meV):
 
 | functional | h = 0.20 bohr | 0.16 | 0.13 |
 |---|---|---|---|
-| r2SCAN | 0.08-0.18, O2 1.0 / HOMO 0.3-2, O2 14 | 0.03-0.11, O2 0.34 / 0.1-1.4 | 0.01-0.05, O2 0.11 / 0.1-2.7 |
-| TPSS (H2O; O2 at 0.16) | 0.18 / 0.3 | 0.01, O2 0.03 / 0.3-0.9 | 0.02 / 0.9 |
-| SCAN | 0.2-0.8 / 5-50 | 0.1-0.9 / 1-40 | 0.03-0.2, O2 0.2 / 0.3-25 |
+| r2SCAN | 0.08-0.18, O2 1.0 / HOMO 0.3-2, O2 14 | 0.04-0.10, O2 0.32 / 0.1-0.8 | 0.01-0.05, O2 0.11 / 0.1-2.7 |
+| TPSS (H2O; O2 at 0.16) | 0.18 / 0.3 | 0.01, O2 0.02 / 0.1-0.6 | 0.02 / 0.9 |
+| SCAN | 0.2-0.8 / 5-50 | 0.12-0.36, O2 0.96 / 0.4-39 | 0.03-0.2, O2 0.2 / 0.3-25 |
 
 The derivative stencil of `sigma` and `tau` (against exact derivatives of the
 same orbitals: <= 0.07 mRy, < 0.3 meV), the boundary of the domain (3 bohr
@@ -1524,17 +1957,19 @@ function in `alpha` makes it grid-sensitive in every code (Quantum ESPRESSO's
 own SCAN `E - E_PBE` moves by 0.1-0.5 mRy between 200 and 300 Ry). Hence:
 
 - r2SCAN, TPSS and other smooth meta-GGAs: `Grid_Spacing` <= 0.16 bohr
-  (0.1 mRy, O2 0.35 mRy, levels to 2 meV); 0.13 bohr for energy differences
+  (0.1 mRy, O2 0.32 mRy, levels to 1 meV); 0.13 bohr for energy differences
   to 0.05-0.1 mRy with first-row atoms;
-- SCAN: 0.13 bohr or finer, and still up to 0.2 mRy and 25 meV; prefer
+- SCAN: 0.13 bohr or finer, and still up to 0.2 mRy and 26 meV; prefer
   r2SCAN (built to remove this sensitivity) unless SCAN is required;
 - forces: the force formulas of the GGAs are the derivatives of the
   meta-GGA's grid energy too (the orbital term does not depend on the atoms;
   a core charge adds its term, see
   [FORCES_AND_RELAXATION.md](FORCES_AND_RELAXATION.md)): finite differences of
   the energy match them as for PBE; against Quantum ESPRESSO (distorted H2O,
-  200 Ry) the largest component of r2SCAN differs by 1.5e-3 Ry/bohr at
-  h = 0.16 and 5e-4 at 0.13 (PBE: 1.0e-3 and 2.6e-4);
+  200 Ry) the largest component of r2SCAN differs by 1.3e-3 Ry/bohr at
+  h = 0.16 and 5.8e-4 at 0.13 (PBE: 2.4e-5 and 1.1e-4, the tables filtered
+  to the grid; 1.0e-3 at h = 0.16 on the tables of the files, the egg-box
+  force);
 - the LUMOs of small molecules near 0 eV are diffuse and confined by
   `Boundary_Sphere_Radius` (as by a plane-wave box): compare them with a larger
   sphere.
@@ -1633,8 +2068,8 @@ at h = 0.20 / 0.16 bohr:
 
 | functional | 1x1x1 | 2x2x2 | 4x4x4 |
 |---|---|---|---|
-| r2SCAN (libxc) | -0.14 / +0.5, -0.15 / +0.4 | -0.11 / +0.3, -0.10 / +0.3 | -0.09 / +0.3, -0.09 / +0.2 |
-| SCAN (native) | -0.51 / -0.3, -0.59 / -0.9 | -0.09 / +2.2, -0.16 / +2.5 | -0.14 / +4.8, -0.11 / +1.3 |
+| r2SCAN (libxc) | -0.14 / +0.5, -0.15 / +0.4 | -0.11 / +0.3, -0.10 / +0.2 | -0.09 / +0.3, -0.09 / +0.2 |
+| SCAN (native) | -0.51 / -0.3, -0.59 / -0.9 | -0.09 / +1.4, -0.16 / +1.7 | -0.14 / +4.4, -0.11 / +0.8 |
 | TPSS (libxc) | see below | -0.10 / +0.4 (h 0.20) | -0.09 / +0.3 (h 0.20) |
 
 QE's own meta-GGA totals move by up to 1.5e-4 Ry and its SCAN gap by a few
@@ -1642,16 +2077,50 @@ meV between 120 and 250 Ry.
 
 **Limitation: TPSS-type functionals at the Gamma point.** In a periodic cell
 sampled at the Gamma point alone, every occupied orbital can have a zero
-gradient at the same grid points (in Si the bond centres, at the density
-maximum), where `tau` and `sigma` vanish together. The TPSS-type
-functionals (`z = tau_W/tau`; the density form of the gradient under `auto`)
-may then stall or diverge: Si at Gamma stalls at an SRE of 7e-3 at
-h = 0.25 bohr and diverges at h = 0.4, whatever `LibXC_Tau_Threshold` and
-`LibXC_Enforce_FHC` say. Remedies: a k-mesh (TPSS converges with 2x2x2 and
-4x4x4 and matches QE, table above), or `PARSEC_META_GGA_GRADIENT=orbital`
-(converges in 125 and 173 iterations at h = 0.25 and 0.16, `E - E_PBE`
-within 0.05 and 0.25 mRy of QE, the gap within 26 and 7 meV). SCAN and
-r2SCAN (written with `alpha`) are not affected.
+gradient at the same points (in Si the bond centres, at the density
+maximum), where `tau` and `sigma` vanish together. A functional of
+`z = tau_W/tau` (TPSS) has
+`vtau` and `vsigma` growing like `1/tau` there: spikes of `vtau` on the grid
+points next to the centres, and a ratio of round-off on a point at the centre.
+Two defaults keep the loop of such a cell in hand: the smooth floor of `tau`
+of the functionals of `z` (`PARSEC_META_GGA_TAU_REGULARIZATION`) and the
+floor of the mixed `vtau`, which keeps Anderson's extrapolation from turning
+the kinetic coefficient `1 + vtau` negative (`PARSEC_META_GGA_VTAU_FLOOR`;
+without it the energy jumped by hundreds of Ry). The orbital form of the
+gradient (`PARSEC_META_GGA_WEIZSAECKER_EDGE=auto`, Method) converges such a
+cell further: Si at Gamma (`main.py`, the TPSS input of
+`examples/3d_meta_gga` with `Monkhorst_Pack_Grid 1 1 1`; A100, 29 November
+2026) at the default 2e-4 Ry in 33 iterations at h = 0.16 bohr and 44 at
+0.25 (the density form, `off`: 200 unconverged and 173), at 1e-6 Ry in 125
+iterations at h = 0.25 and 35 at 0.40 (200 unconverged and 30); at h = 0.16
+the charge-weighted SRE then stays in a two-step cycle between 1e-5 and
+2.5e-4 to the 200th iteration (the density form between 1.8e-3 and 3.1e-2).
+At h = 0.25 `E - E_PBE` is -43.553 mRy, 0.12 mRy above QE's -43.673 (the
+density form 0.25 above), and the gap 3.753 eV, 48 meV below QE's 3.801
+(the density form 65 meV below). These runs had the filter bound
+`gershgorin`; with `targeted`, the default since, h = 0.25 does not reach
+1e-6 Ry in 200 iterations either (an SRE of 3.8e-5 to 2.8e-4 in the last
+50; h = 0.16 between 2.8e-6 and 1.8e-4, h = 0.40 converges in 17),
+while k-meshes and molecules converge as fast or faster (`PARSEC_META_GGA_FILTER_BOUND`).
+The largest eigensolver residual of the log stays at about
+4e-2 at h = 0.16 while the SCF residual falls to 1e-5, and the filter's
+bound is not what holds the cycle (with the Lanczos bound alone the loop of
+a NumPy TPSS on the CPU converges no further). A k-mesh
+avoids it: the 2x2x2 and 4x4x4 rows above converge in 15 and 12 iterations
+under the defaults (16 and 14 with the Gershgorin bound, 18 and 17 in the
+density form). SCAN and r2SCAN (written with `alpha`) are
+not affected.
+With `Spin_Polarization` such a cell met a NaN of libxc's polarized TPSS:
+`vsigma` where the gradients of the two channels are anti-parallel round-off
+with `|grad n|^2 = 0` (on the atoms, once the channels have become equal),
+which ended the loop (`Integral_{Vxc*rho} = nan`); there the flux of the
+potential vanishes with the gradients, and a non-finite `vsigma` of a point
+whose reduced gradient is below 1e-20 is now zero (`V_xc.meta_gga.guard_flat_vsigma`,
+host and device; nothing changes where every value is finite). Si at Gamma
+with spin then converges at h = 0.40 bohr (22 iterations on an A100, 24 on
+the CPU, the energy of the unpolarized loop within 3e-9 Ry); at h = 0.25 the
+spin loop still ends 200 iterations unconverged (an SRE of 1e-3 to 0.18 in
+the last 100 under the defaults, 0.05 to 0.64 with both switches `off`).
 
 ### What is refused
 
@@ -1671,10 +2140,13 @@ devices than sectors.
 | variable | default | meaning |
 |---|---|---|
 | `PARSEC_META_GGA_GRADIENT` | `auto` | `auto`, `orbital` or `density`: the density gradient (see Method) |
+| `PARSEC_META_GGA_WEIZSAECKER_EDGE` | `auto` | a functional floored at `tau_W` (a kink there; TPSS, TPSSh, `LibXC_Enforce_FHC: .true.`) takes the orbital form under `PARSEC_META_GGA_GRADIENT=auto` and `PARSEC_META_GGA_MIXING=joint`, and in the orbital form its points within round-off of `tau = tau_W` take the side `z < 1` (see Method); a kinked functional without the floor (`LibXC_Enforce_FHC: .false.`) keeps the density form; `off`: the density form for such a functional and the floor with its exact derivatives at every point (`PARSEC_FORTRAN_NUMERICS=on` gives `off`) |
 | `PARSEC_META_GGA_ANDERSON` | `weighted` | `weighted` or `plain`: the inner products of Anderson's least squares |
-| `PARSEC_META_GGA_MIXING` | `joint` | `joint` mixes `(V, vtau[, W])`; `output` takes `vtau_out` unmixed and `linear` mixes `vtau` linearly (density form only) |
-| `PARSEC_META_GGA_FILTER_BOUND` | `gershgorin` | the filter's upper bound with the orbital term: `gershgorin` adds the term's Gershgorin bound to the last bound without it (safe; H2O at h = 0.16-0.20 bohr takes 36-42 % more SCF time than without it, k04 none); `targeted` runs a second short Lanczos recurrence from the term's largest rows; `lanczos` leaves the term out (comparisons only; the filter can fail) |
+| `PARSEC_META_GGA_MIXING` | `joint` | `joint` mixes `(V, vtau[, W])`; `output` takes `vtau_out` unmixed and `linear` mixes `vtau` linearly (density form only: under them `PARSEC_META_GGA_GRADIENT=auto` gives a functional floored at `tau_W`, TPSS, the density form, as before `PARSEC_META_GGA_WEIZSAECKER_EDGE`; an explicit `orbital` is refused) |
+| `PARSEC_META_GGA_VTAU_FLOOR` | `auto` | `auto` holds the mixed `vtau` of the next Hamiltonian at or above `min(-1/2, min vtau_out)` of the iteration, so that Anderson's extrapolation cannot turn the kinetic coefficient `1 + vtau` negative (a fixed point is never cut; where it acts the log prints a NOTE); `off` keeps the mixed `vtau` as it is |
+| `PARSEC_META_GGA_FILTER_BOUND` | `targeted` | the filter's upper bound with the orbital term: `targeted` (the default since 29 November 2026) runs a second short Lanczos recurrence from the term's Gershgorin row sums times random signs (drawn once per grid size), which overlap the localized eigenvectors of a spike of `vtau`, and takes the larger of the two Lanczos bounds (host, device cluster and cell, k-point and CPU-backend operators; the operators of k-point sectors, `kpoint_sectors` and `sector_bloch_meta_gga`, have no start vector and keep `gershgorin`); `gershgorin` (the default before) adds the term's Gershgorin bound to the bound without it (safe, but four to five times the top of the spectrum where the spikes are wide; the CPU backends' operators carried no term then, so their bound was the Lanczos bound alone, and they keep it under `gershgorin`); `lanczos` leaves the term out (comparisons only). First runs on one A100 (empty kernel caches), `targeted` / `gershgorin`, s (iterations): a moved triclinic Si2 cell with SCAN at h = 0.5 bohr 9.6 / 11.9 (35 / 123) and 9.9 / 15.0 (37 / 226), CH4 TPSS 23.7 / 26.1 (25 / 38), N2 r2SCAN 21.2 / 24.0 (20 / 35), O2 SCAN 41.1 / 43.9 (31 / 41), Si 4x4x4 SCAN 22.7 / 24.3 (17 / 19), NH3 TPSS 50.7 / 52.1 (47 / 50), H2O SCAN 38.0 / 38.2 (44 / 45), Si 2x2x2 TPSS 11.8 / 11.8 (15 / 16), O2 TPSS 38.9 / 37.8 (34 / 35), Si 2x2x2 SCAN 13.8 / 13.4 (17 / 20), H2O TPSS 31.3 / 29.9 (30 / 30); 313 / 328 s in all (the second recurrence of the k-points applies the whole Hamiltonian, the bare bound of `gershgorin` the Hamiltonian without the term). On the CPU backends, where `gershgorin` keeps the Lanczos bound alone of before, `targeted` costs iterations: SCF iterations to 1e-6 Ry, `targeted` / before (eight threads of the A100 node), the triclinic cell 35 / 28 and 37 / 35, H2O SCAN at h = 0.25 bohr 27 / 25, Si 2x2x2 SCAN at h = 0.25 16 / 20, 115 / 108 in all (+6 %); the price of a bound that covers a spike of `vtau` the Lanczos recurrence from a random start can miss; `PARSEC_FORTRAN_NUMERICS=on` takes `gershgorin` |
 | `PARSEC_META_GGA_DENSITY_CUT` | `off` | `low,high` (bohr^-3): below `low` the energy is the functional's own `alpha = 1` GGA limit `e(n, sigma, tau_W + tau_unif)`, between `low` and `high` a quintic switch in `log n`, with exact derivatives |
+| `PARSEC_META_GGA_TAU_REGULARIZATION` | `auto` | a functional of `z = tau_W/tau` (TPSS-type, found by a probe) sees `tau + tau_r exp(-tau/tau_r)`, `tau_r = 3e-3 tau_unif(n)`, where every orbital is flat (`tau < 0.12 tau_unif`, else `tau` exactly), with exact derivatives; a positive number sets the factor; `off` gives `tau` as it is. SCAN and r2SCAN are not affected (see the limitation above) |
 | `PARSEC_SCAN_TAU_FLOOR` | - | `weizsaecker` floors `tau` at `tau_W` for the native SCAN |
 
 ## Spin polarization
@@ -1702,7 +2174,12 @@ end Atom_Coord
 
 `Initial_Spin_Polarization` scales the atomic starting density of a species
 by one plus it for the up channel and one minus it for the down channel. The
-SCF loop then finds the moment: `parsec.out` reports the electrons of each
+loops of the readable solver that began from one polarization fraction of the
+whole system (the collinear k-point loop, the spin-orbit loops with spin and
+the host loop of spin-orbit species) start so as well where the species start
+with values of both signs, an antiferromagnetic or broken-symmetry start of
+two labels, whose fraction would be zero (since 21 November 2026,
+`PARSEC_SPIN_START`). The SCF loop then finds the moment: `parsec.out` reports the electrons of each
 channel, the net magnetic moment, the Fermi level and the levels of each
 channel at every step, in PARSEC's layout. With `Fermi_Temp` negative,
 `occup.in` holds one section per channel, the up channel first, and an
@@ -1729,7 +2206,15 @@ decides whether `main.py` on the CuPy backend solves the two channels in the
 symmetry sectors of the point group of the atoms (`auto`), as it solves an
 unpolarized run, or on the full grid (`off`). The default is `auto` for every
 `Correlation_Type` (until 7 November 2026 it was `off` for the semilocal
-functionals; `off` gives their earlier results bit for bit). With
+functionals; `off` gives their earlier results bit for bit). The keyword
+decides nothing else: on a periodic cell it keeps the routines, grid and local
+potential the input has without it (since 21 November 2026; before, any written
+value moved a periodic input to the Fortran-derived routines, whose local
+potential follows `Cubic_Spline`, so that `off` gave 6.1e-4 Ry for a Cr2 pair
+in a 14.4 bohr cube and 2.3e-2 Ry for MnO in 64 atoms away from the sectors and
+from `--symmetry off`; `PARSEC_SYMMETRY_KEYWORD_ROUTINES=fortran` restores
+that). PARSEC 1.5 has no such keyword; its `Ignore_Symmetry`, which both sets
+of routines read, is the symmetry keyword there. With
 `auto` each channel has its own subspace in every sector, the channel and
 total densities, the Hartree potential (solved on the symmetry wedge), the
 spin functional (on the device for PBE, PW91, PW92, LB94, Casida-Salahub and
@@ -1791,9 +2276,11 @@ in a later step of a relaxation from the potentials of the previous structure,
 as an `off` relaxation, with new subspaces (equal to `off` within the SCF
 tolerance). Forces, outputs and the next steps of a relaxation then use the
 full grid. `auto` keeps the full grid, and says why in `orbital_symmetry`,
-without a point group, with `--symmetry off`, on a CPU backend, with LDA+U,
-`Symmetrize_Charge_Density`, `PARSEC_CUPY_RITZ_HANDOVER=triangular` or
-`PARSEC_CUPY_DISTRIBUTED_FILTER=1`. A restart (`Restart_Run`) of a
+without a point group, with `--symmetry off`, on a CPU backend under `PARSEC_CPU_SECTORS=off` (the CPU backends take
+the sectors since 2026-11-28), with LDA+U,
+`Symmetrize_Charge_Density`, `PARSEC_CUPY_RITZ_HANDOVER=triangular` or, in
+one process, `PARSEC_CUPY_DISTRIBUTED_FILTER=1` (the ranks of the MPI
+full-SCF runner keep the sectors with it since 2026-11-22). A restart (`Restart_Run`) of a
 spin-polarized run solves both channels on the full grid (a `NOTE` says so),
 and with `--symmetry on` a run that leaves the sectors drops the forced
 symmetry for the full grid. What the tests cannot see: a partly filled
@@ -1802,8 +2289,29 @@ threefold or sixfold axis) and that is not partly filled at the start; one
 that the first filter of a large system leaves unresolved and whose sector
 state ends invariant and integer; a state that passes through a partly filled
 multiplet during the SCF and returns to an invariant integer one.
-The reference solver (`reference_main.py`) and the MPI runner keep the
-full grid in every case; without `Spin_Polarization` the keyword is ignored
+Since 19 November 2026 a point group larger than its abelian subgroup (Td,
+Oh, D4h, ...) gives both channels the weighted sectors of a subgroup in one
+process (since 21 November on several MPI ranks too,
+`PARSEC_ORBITAL_GROUP_MPI`), as an unpolarized run has them (`PARSEC_ORBITAL_GROUP_SPIN=auto`;
+`off` keeps the abelian sectors): one state stands for its degenerate
+partners, each channel's density is averaged over the whole group, and the
+guard counts that state as its partner levels in distinct sectors (a triplet
+held by one state with one electron is a partly filled multiplet of three
+levels; partners of one level with unequal integer occupations fail test 3 as
+well, since test 2 sees no asymmetry in an averaged density). With
+`occup.in`, every step also checks that the partners of a level (those of one
+weighted state, and degenerate ones that several sectors hold, such as the e
+of Td in two sectors of D2d) take equal entries in each channel. A run the guard
+or that check stops there starts again in the abelian sectors, and from there,
+where their guard stops it too, on the full grid (two `NOTE`s); since 21
+November a cluster, or a cell whose operations take no translation (since
+22 November also a cell whose abelian sectors take its translations,
+`PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS`), whose
+reported multiplet the abelian sectors would split as well (a t2 of Td, not
+its e) goes to the full grid at once (`PARSEC_WEIGHTED_GUARD_SHORTCUT`).
+The reference solver (`reference_main.py`) keeps the full grid in every
+case; the MPI runner takes the sectors as one process does (the weighted ones
+since 21 November); without `Spin_Polarization` the keyword is ignored
 with a WARNING. `Generate_Complete_Parsec_In` writes it for a spin-polarized hybrid
 and wherever the input sets it to `off`.
 
@@ -1859,7 +2367,11 @@ accelerated driver, with the term in its device Hamiltonians (also in the
 symmetry sectors and on several GPUs) and its occupation matrices and forces
 formed where the orbitals are (`acceleration/README.md`, "LDA+U and the TS
 correction"), and so it runs a bulk cell at the Gamma point, with its forces,
-relaxations and dynamics. Its k-point and periodic spin runs go to the
+relaxations and dynamics (since 2026-11-21 in the sectors of its point group
+from 2^26 grid points x states on, one atom per orbit, the weighted sectors of
+the group, a spin-polarized cell in the spin sectors: `PARSEC_GAMMA_LDAU_SECTORS`
+and the `PARSEC_LDAU_*` switches of `acceleration/README.md`). Its k-point runs
+and the periodic spin runs that those switches leave go to the
 reference solver, whose k-point workers apply the term in their device Bloch
 operators and form the occupation matrices from their device orbitals when a
 GPU is visible; so do its band structures and the Gamma-point spin runs of a
@@ -1884,7 +2396,13 @@ density (`efvdw.f90`) to the total energy of the report after convergence
 SCF driver (k-points, periodic spin, spin-orbit and non-collinear loops too;
 not for wires and slabs, where PARSEC needs a bulk cell). It needs
 `Correlation_Type: pbe` and `Ignore_Symmetry: true`, as in PARSEC; a periodic
-cell reads `Hf_One`, `Hf_Two` and `Hf_Three`, the Hirshfeld cells. The
+cell reads `Hf_One`, `Hf_Two` and `Hf_Three`, the Hirshfeld cells. Since
+2026-11-21 the accelerated command line reads that `Ignore_Symmetry` of an
+unpolarized bulk cell at the Gamma point from 2^27 grid points times states
+on as PARSEC's requirement of the correction and solves its loop in the
+symmetry sectors of the cell, with the energy of the full grid and a NOTE
+(`acceleration/README.md`, `PARSEC_GAMMA_TS_SECTORS`; `off` keeps the full
+grid). The
 Hirshfeld volumes are those of the structure of each SCF loop (PARSEC keeps
 those of the input structure). On a GPU `main.py` forms the Hirshfeld sums
 and the pair sum on the device: of a cluster and of a bulk cell at the Gamma
@@ -1968,6 +2486,80 @@ functions only, so the input supplies the rest, as for Fortran PARSEC:
 `Pseudopotential_Format: martins_wang` reads `<Atom_Type>_POTRW.DAT`, which
 names its channels, occupations, ionic charge and local channel itself: the
 input gives only `Core_Cutoff_Radius` and no `Local_Component`.
+`Pseudopotential_Format: upf` (not a format of PARSEC 1.5) reads a
+norm-conserving UPF v2 table, `<Atom_Type>.upf` or `.UPF` (or the file of
+`Pseudopot_File`), scalar-relativistic or fully relativistic, with several
+projectors per channel and their coefficients `D_ij`: the tables of ONCVPSP
+and of the PseudoDojo ([Pseudopotential/upf.py](Pseudopotential/upf.py)).
+The file names its local potential (no `Local_Component`; parsec.out reports
+it as the channel `l_max + 1`), its atomic valence density (as `Read_VCD`)
+and its core density. With `SO_PSP: .true.` a fully relativistic table gives
+its spin-orbit operator `sum D_i |beta_i> P_j <beta_i|` exactly: the n-th
+projectors of `j = l - 1/2` and `j = l + 1/2` of a channel form one pair of
+PARSEC's `vionr`/`vsor` form (a pair of opposite signs two pairs with a zero
+partner), each pair index one set of the eight spin-orbit columns of an atom;
+without `SO_PSP` the average of that operator over the spin directions
+(`sum D_i c_j |beta_i><beta_i|`, `c_j = (l + 1)/(2l + 1)` or `l/(2l + 1)`).
+Projectors up to `l = 2` (the spin-orbit operator holds `l = 1, 2`); forces
+and relaxations take the gradients of every projector. `Double_Grid_Order`
+above 1 and the `Alpha_Filter` filter of PARSEC 1.5 are refused;
+`PARSEC_LOCAL_FILTER` filters the local potential and the projectors as for
+the other tables: each projector of the file once, and the scalar channels
+and spin-orbit pairs are made of the filtered projectors (the filter is
+linear), so that the runs with and without `SO_PSP` take the same projectors
+and the operator keeps the form of the file's. In a wire or slab the
+compensating Gaussian of a UPF species takes the largest projector cutoff of
+the file as `rcore` (a table without projectors the radius from which its
+local potential is `-2Z/r` to 1e-3). The package holds no fully relativistic
+table; the semilocal UPF tables of its libraries (`src/pp_generation/NCPPs`
+and `CoreHole_NCPPs`, next to their POTRE twins) are read through
+`Pseudopot_File` where their channels stop at `l = 2` (those with an f
+channel are refused). Against Quantum ESPRESSO 7.5 with the same tables of
+the PseudoDojo (v0.4, PBE, fully relativistic and scalar-relativistic; 1000 K,
+the same Gamma-centred meshes, grid step 0.17 bohr against 110 to 200 Ry): the
+levels at Gamma with spin-orbit coupling and moments along z of primitive bcc
+Fe, fcc Ni and hcp Co agree within 1.1, 1.4 and 1.8 meV (the 3p levels, split
+by about 1 eV, within 0.6 meV), the z components of the moments within 0.01
+Bohr magnetons, the
+spin-orbit energies `F(SO_PSP) - F(SO_PSP: .false.)` of Fe (-2.502 mRy per
+atom), Ni (-3.476) and Co (-3.052) within 1e-3 mRy, and, at 0.12 bohr against
+400 to 500 Ry, the free energies of fcc Ni and hcp Co (scalar, spin average
+and spin-orbit) within 0.1 meV per atom and those of bcc Fe 1.6 meV per atom
+above (since the tail of the local potential follows Quantum ESPRESSO,
+2026-12-02; before, 9 to 19 meV per atom below). The Fe offset is the filter
+of the kinked p projectors of that table and is the same for the isolated
+atom (1.7 meV): with `PARSEC_LOCAL_FILTER=off` the primitive Fe cell
+approaches Quantum ESPRESSO slowly from above (+25.4, +18.6 and +6.7 meV per
+atom at 0.12, 0.10 and 0.08 bohr), with the filter it settles at +1.6 meV per
+atom from 0.12 bohr on; the spin-orbit energies agree either way.
+
+The local potential of a UPF table follows Quantum ESPRESSO (`upflib`,
+`rcut = 10` bohr): the file's `PP_LOCAL` out to `r(msh) = 10.00` bohr and
+`-2Z/r` beyond, in every boundary condition
+([V_ion/upf_tail.py](V_ion/upf_tail.py)). ONCVPSP writes `r V + 2Z` with a
+noise of 1e-6 to 2e-5 out to the end of the file, and some tables of the
+PseudoDojo rise to 3e-3 over their last bohr (Cu, Zn); in a crystal that tail
+acts through the density around every atom (fcc Ni +9.0 meV per atom with the
+scalar table, +16.1 with the fully relativistic one, Cu +205). The reader
+splits the table where it reaches `-2Z/r` to its noise (1.7 to 3.2 bohr for
+the PseudoDojo tables): the table is `-2Z/r` from there on for every
+real-space route, and the rest of the file's local potential, band-limited
+with the mask of the local filter of the grid (which smooths the step at 10
+bohr; reach 10 bohr plus 22 grid steps), is added as a sum in reciprocal
+space for a 3-D cell and as a sum over the atoms and their images along the
+periodic directions for a cluster, wire or slab; the forces are its exact
+derivative. Against Quantum ESPRESSO 7.5 with the files as distributed
+(meV per atom, 0.10 to 0.12 bohr against 300 to 500 Ry): nonmagnetic fcc Ni
++0.05 to +0.08 (scalar and spin average), fcc Cu +0.12 to +0.17, diamond
++0.015, fcc Al +0.005, magnetic Ni and hcp Co within 0.1 with and without
+spin-orbit coupling; the isolated Ni, Zn and Cu atoms (sphere of 20 bohr)
+within 0.15, 0.05 and 0.05 meV of a 30-bohr box. The tail of a bulk cell and
+of the same crystal as a cluster of 30 bohr agree to 0.002 meV per atom (Cu).
+Before 2026-12-02, 30 of the 120 PseudoDojo v0.4 standard tables (H to F, Al,
+Cl, Cu, Zn, Pd and others) had no Coulomb onset and their periodic sums
+evaluated the clamped end of their cubic spline in every image (fcc Cu -205,
+diamond -12.9 meV per atom). `PARSEC_UPF_LOCAL_TAIL=off` keeps the split
+table alone (`-2Z/r` from the split on), the convention of the other formats.
 `Pseudopotential_Format: fhipp` reads an FHI98PP `<Atom_Type>_FHIPP.DAT`
 with `Potential_Num`, `Local_Component`, `Core_Cutoff_Radius`,
 `Electron_Per_Orbital` and, for its core density,
@@ -1990,7 +2582,17 @@ general grid) with `Cubic_Spline` species take the same sums since then; their
 earlier direct sum met the same spline error as the cell grew (a 54-atom fcc
 silicon cell 0.049 Ry low in the potential), and primitive fcc cells move by
 less than 5e-5 Ry (`PARSEC_PERIODIC_OBLIQUE_SPLIT=readable` restores the
-earlier sum; acceleration/README.md has the numbers).
+earlier sum; acceleration/README.md has the numbers). Since 2026-11-22 the
+linear POTRE and FHIPP tables take them too (the direct sum took 4 to 14
+minutes to prepare a 64- to 216-atom cell, now 2 s): POTRE tables to
+round-off, a FHIPP table without the noise of its digits past the Coulomb
+tail, a constant of 1e-11 to 8e-10 Ry in the potential. The direct sum adds
+that noise out to a reach that grows with the cell; with a clean tail the two
+agree to 5e-14 Ry. The noise of the MARTINS_OLD and MARTINS_WANG tables of the
+tests varies over the cell (2e-8 and 6e-7 Ry; the energy of a 64-atom Na
+cell would move by 8e-5 Ry), so they keep the direct sum unless
+`PARSEC_PERIODIC_OBLIQUE_SPLIT=fast`; `auto` restores the direct sum for every
+linear table.
 
 `Pseudopot_File` (PARSEC 1.5, one per Atom_Type, the n-th to the n-th) names
 the file of a species instead of `<Atom_Type>_<suffix>.DAT`: a relative path
@@ -2038,6 +2640,16 @@ layer, with 1.5's validation (`Input/parsec_input.py`, block `_INPUT15_*`):
 - `Periodic_System` is never read by PARSEC: without the line it follows `Boundary_Conditions`.
 - Warnings where 1.5 would stop or warn: `States_Num` below `N_val/2 + 2` (1.5's ierr 213), a CA pseudopotential in a
   PBE run.  `Fermi_Temp` takes ESDF's energy units (`0.05 eV` is 580.226 K, as in 1.5).
+- Beyond 1.5 (since 2026-11-21): an SCF loop that ends without convergence while its highest computed state holds an
+  occupation above 1e-6 says so after `Maximum SCF iterations reached without convergence.`
+  (`Output/state_truncation.py`; the scalar, k-point, collinear-spin and self-consistent spin-orbit reports): `States_Num` may cut a degenerate multiplet whose partners `Fermi_Temp` occupies,
+  and the eigensolver then returns another part of it every iteration, so the density cannot settle (an 8-atom
+  silicon cube at Gamma with 20 states at 300 K; 22 states converge in 15 iterations).  The note is printed under
+  every value of `PARSEC_STATES_CLOSE_MULTIPLET`.  Opt-in `auto` (`SCF/state_extension.py`): a loop on the full grid
+  (the reference solver, the full grid of the accelerated driver, one sector of the identity of the MPI runner)
+  whose residual stays above the criterion and falls by less than a factor 2 over three iterations while its highest
+  returned state holds more than 3 x `Convergence_Criterion` takes the levels of the eigensolver's buffer down to the
+  first below that occupation from the next iteration on, with a NOTE; `off`, the default, keeps `States_Num`.
 
 Eigensolver and SCF controls (`Input/solver_options.py`, measured in the 1.5 round):
 
@@ -2049,13 +2661,30 @@ Eigensolver and SCF controls (`Input/solver_options.py`, measured in the 1.5 rou
   iterations, energies within 1.1e-4 Ry). 1.5's range 0..50 is accepted and a value outside resets to 3. With 0,
   1.5 runs no first-filter cycle: it keeps the wavefunctions of an HDF5 restart (`restart.h5`, its
   `restart_run_just_check_force` tests), random vectors otherwise; this port reads no `restart.h5`, so 0 runs the
-  default 3 cycles, with a warning. `Bands_FF_MaxIter` defaults to `FF_MaxIter`, as in 1.5.
+  default 3 cycles, with a warning. `Bands_FF_MaxIter` defaults to `FF_MaxIter`, as in 1.5. Since 2026-11-21 the
+  band and `nscf` k-points of a CHEBFF run go on past those cycles until their residuals pass CHEBDAV's test
+  with `Diag_Tolerance` (1e-4 without a positive one), at most `PARSEC_KPOINT_EXTRA_CYCLES` (24) more
+  (`PARSEC_BAND_CONVERGENCE=auto`; `off` keeps 1.5's fixed cycles). Since 2026-11-22 those solved on the whole grid
+  carry a working buffer of 60 % of their states instead of `Subspace_Buffer_Size` alone (1.5's `nstate + winsize`),
+  so that their top levels converge within those cycles (`PARSEC_BAND_BUFFER`; `off` keeps the buffer of 1.5), and
+  a band k-point that still misses the test is named in a WARNING of the band summary with its largest residual
+  (the `nscf` output prints the residuals without one).
 - The later-SCF Chebyshev degree may be lowered by one at the end of every iteration after the fourth (PARSEC 1.5's
   `iter > 4`; before 4 November 2026 after the fifth). `Chebyshev_Degree_Decrease_After: 5` (an extension of this port) gives the earlier rule bit
-  for bit; `Convergence_Criterion_Approach` (default 100 x `Convergence_Criterion`; 1.5's is 2 x) sets the SRE below
-  which it happens.
-- The default eigensolver stays CHEBDAV (1.5's is CHEBFF): CHEBFF is faster on the large clusters, whose inputs
-  write it, and slower or less accurate at the same criterion on Si28H36 and on periodic cells.
+  for bit; `Convergence_Criterion_Approach` (default 100 x `Convergence_Criterion`, as PARSEC 1.4; opt-in 10 x
+  and 1.5's 2 x through `PARSEC_APPROACH_CRITERION`) sets the SRE below
+  which it happens. 1.5 never raises the degree again within the loop, nor does this port by default; the opt-in
+  `PARSEC_FILTER_DEGREE_STALL=auto` (since 23 November 2026) gives a loop that goes twenty iterations without
+  halving its weighted SRE after the first drop its starting degree back, which rescues loops that stall there
+  (the broken-symmetry O2 pair of the consistency matrix) but lengthens some loops that converge without it.
+- The first solve of an input without an `Eigensolver` line (`Input/first_solve_default.py`,
+  `PARSEC_DEFAULT_FIRST_SOLVE`): CHEBDAV, the earlier PARSEC's default (1.5's is CHEBFF), and since 30 November 2026
+  CHEBFF from the pseudo-atomic start in its place where that start fills a first solve of the accelerated driver
+  (`auto`; a gapped closed shell without spin, 2-8 times faster on the larger clusters and cells); every other first
+  solve keeps CHEBDAV, because from random vectors CHEBFF ended metals at the default criterion with the energy
+  still falling (mRy above CHEBDAV's). `on` takes CHEBFF for every such input, as 1.5; `off` CHEBDAV alone (also
+  under `PARSEC_FORTRAN_NUMERICS=on`). A cluster with self-consistent spin-orbit coupling takes CHEBFF under every
+  value: its spinor loop runs no other first solve (CHEBDAV stopped such an input before).
 - Opt-in labels of 1.5: `Vector_Rng_Seed` (start vectors of the first solve; -1 a seed from the clock, named in a
   warning), `Smart_Subspace` (1.5's SUBSPACE lower bound, on the reference and the device filters since 8 November
   2026, see [Bulk cells: the SUBSPACE lower bound](#bulk-cells-the-subspace-lower-bound)), `Chebyshev_Scaled`,

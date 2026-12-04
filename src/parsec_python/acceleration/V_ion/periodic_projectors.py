@@ -28,6 +28,7 @@ import scipy.sparse as sp
 from parsec_python.Grid.cell import is_diagonal_lattice
 from parsec_python.Grid.pbc import PeriodicRealSpaceGrid, uses_fortran_routines
 from parsec_python.Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
+from parsec_python.Pseudopotential.upf import UpfPseudopotential
 from parsec_python.V_ion import ionic_potential as _ionic
 
 from .periodic_setup_fortran import setup_threads
@@ -64,20 +65,18 @@ def _row_major_box(grid) -> tuple[int, int, int] | None:
 
 
 def _channels(potential, specification, width: int):
-    """``[(l, table, sign, spline or None)]`` of the separable channels, in the reference's order."""
+    """``[(l, table, sign, spline or None, label offset)]`` of the separable channels, in the reference's order
+    (:meth:`~parsec_python.Pseudopotential.ParsecPseudopotential.separable_channels`)."""
 
-    local_l = specification.local_angular_momentum
     channels = []
-    for angular_momentum in sorted(potential.radial_wavefunctions):
-        if angular_momentum == local_l:
-            continue
-        radial_grid, denominator_sign = potential.radial_projector(angular_momentum, local_l)
+    for channel in potential.separable_channels(specification.local_angular_momentum):
+        radial_grid = channel.table
         spline = (
             ParsecRadialSpline.from_positive_grid(potential.radii, radial_grid, width)
             if specification.use_spline
             else None
         )
-        channels.append((angular_momentum, radial_grid, denominator_sign, spline))
+        channels.append((channel.angular_momentum, radial_grid, channel.sign, spline, channel.label_offset))
     return channels
 
 
@@ -171,7 +170,7 @@ def batched_nonlocal_projectors(
         if symbol in species:
             continue
         potential = potentials[symbol]
-        if type(potential) is not ParsecPseudopotential:
+        if type(potential) not in (ParsecPseudopotential, UpfPseudopotential):
             return None
         radius = float(_ionic._projector_support_radius(potential))
         # two images of one atom on one grid point: the reference sums them (keep it)
@@ -196,8 +195,10 @@ def batched_nonlocal_projectors(
     lowest = np.array([values.min() for values in axes])
     highest = np.array([values.max() for values in axes])
     sqrt_dv = np.sqrt(grid.volume_element)
+    # the centre radius of the harmonics, the reference's rule (PARSEC_PROJECTOR_CENTER)
+    centre_setting = _ionic.projector_center_setting()
     centre_radius = {
-        symbol: min(float(entry[0].radii[0]), _ionic.PROJECTOR_CENTER_ROUND_OFF) for symbol, entry in species.items()
+        symbol: _ionic.projector_center_radius(entry[0], centre_setting) for symbol, entry in species.items()
     }
     positions = np.array([np.asarray(atom.position, dtype=np.float64) for atom in atoms]).reshape(-1, 3)
     symbols = [atom.symbol for atom in atoms]
@@ -242,7 +243,7 @@ def batched_nonlocal_projectors(
             potential, _, _, channels, _ = species[symbol]
             base = first_column[atom_of_entry - block_first]
             channel_offset = 0
-            for angular_momentum, radial_grid, _, spline in channels:
+            for angular_momentum, radial_grid, _, spline, _ in channels:
                 if spline is not None:
                     radial = spline(np.maximum(distances, potential.radii[0]))
                 else:
@@ -279,10 +280,10 @@ def batched_nonlocal_projectors(
                 first_column[local] = column
                 if counts[local] == 0:
                     continue
-                for angular_momentum, _, denominator_sign, _ in species[symbols[index]][3]:
+                for angular_momentum, _, denominator_sign, _, offset in species[symbols[index]][3]:
                     for harmonic_index in range(2 * angular_momentum + 1):
                         signs.append(denominator_sign)
-                        labels.append((index, angular_momentum, harmonic_index))
+                        labels.append((index, angular_momentum, offset + harmonic_index))
                     column += 2 * angular_momentum + 1
             first_columns.append(first_column)
         pieces = list(

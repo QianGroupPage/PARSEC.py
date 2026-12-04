@@ -88,6 +88,7 @@ import parsec_python.cli as cli_module
 from parsec_python.cli import main as cli_main, relaxation_exit_code
 from parsec_python.models import Atom, RelaxationSettings
 from parsec_python.tests.force_reference import write_case
+from parsec_python.tests.parsec15_tables import start_parsec15_tables
 
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -1502,6 +1503,72 @@ class BfgsReplayTests(unittest.TestCase):
             )
 
         self.assertGreater(report_length(loud_reports), report_length(quiet_reports))
+
+
+class BfgsFirstStepTests(unittest.TestCase):
+    """``PARSEC_BFGS_FIRST_STEP``: an opt-in limit on the first trial of ``bfgs``."""
+
+    SETTINGS = RelaxationSettings(method="bfgs", minimum_force=0.005)
+    FORCE = np.array([[0.3, -0.2, 0.1], [-0.25, 0.4, 0.15], [0.2, 0.1, -0.35]])
+
+    def first_move(self, value, settings=None):
+        environment = {key: text for key, text in os.environ.items() if key != "PARSEC_BFGS_FIRST_STEP"}
+        if value is not None:
+            environment["PARSEC_BFGS_FIRST_STEP"] = value
+        with patch.dict(os.environ, environment, clear=True):
+            return domove(
+                MovementState(), settings or self.SETTINGS, ASYMMETRIC, [True] * 3, self.FORCE, -34.0
+            )
+
+    def test_unset_and_off_are_the_fortran_step(self) -> None:
+        """A step of norm 1 bohr along the force, bit for bit under ``off``."""
+
+        unset = self.first_move(None)
+        off = self.first_move("off")
+        self.assertEqual(unset.positions.tobytes(), off.positions.tobytes())
+        self.assertEqual(off.messages, ())
+        self.assertAlmostEqual(float(np.linalg.norm(off.positions - ASYMMETRIC)), 1.0, delta=1e-14)
+
+    def test_limit_is_the_largest_move_of_an_atom(self) -> None:
+        report = self.first_move("0.1")
+        move = report.positions - ASYMMETRIC
+        self.assertAlmostEqual(float(np.max(np.linalg.norm(move, axis=1))), 0.1, delta=1e-14)
+        np.testing.assert_allclose(move / np.linalg.norm(move), self.FORCE / np.linalg.norm(self.FORCE), atol=1e-14)
+        self.assertEqual(len(report.messages), 1)
+        self.assertIn("PARSEC_BFGS_FIRST_STEP", report.messages[0])
+
+    def test_limit_never_lengthens_the_step(self) -> None:
+        off = self.first_move("off")
+        report = self.first_move("5")
+        self.assertEqual(report.positions.tobytes(), off.positions.tobytes())
+        self.assertEqual(report.messages, ())
+
+    def test_bounded_run_is_not_affected(self) -> None:
+        settings = RelaxationSettings(method="bfgs", minimum_force=0.005, maximum_step=0.2)
+        off = self.first_move("off", settings)
+        report = self.first_move("0.01", settings)
+        self.assertEqual(report.positions.tobytes(), off.positions.tobytes())
+        self.assertEqual(report.messages, ())
+
+    def test_relaxation_reaches_the_same_minimum(self) -> None:
+        settings = RelaxationSettings(method="bfgs", max_movements=60, minimum_force=1e-4)
+        ends = []
+        for value in ("off", "0.05"):
+            with patch.dict(os.environ, {"PARSEC_BFGS_FIRST_STEP": value}):
+                surface = _SurfaceBackend()
+                outcome = run_relaxation(_molecule(ASYMMETRIC), settings, surface.backend(), symmetrize=False)
+            self.assertTrue(outcome.minimum_force_found)
+            ends.append(outcome.positions)
+        np.testing.assert_allclose(ends[0], ends[1], atol=2e-3)
+
+    def test_unknown_value_stops_before_the_first_scf_loop(self) -> None:
+        settings = RelaxationSettings(method="bfgs", max_movements=3, minimum_force=1e-3)
+        for value in ("fast", "0", "-0.1", "nan", "inf"):
+            surface = _SurfaceBackend()
+            with patch.dict(os.environ, {"PARSEC_BFGS_FIRST_STEP": value}):
+                with self.assertRaisesRegex(ValueError, "PARSEC_BFGS_FIRST_STEP"):
+                    run_relaxation(_molecule(ASYMMETRIC), settings, surface.backend())
+            self.assertEqual(surface.scf_calls, [])
 
 
 class MoveReportTests(unittest.TestCase):
@@ -3072,8 +3139,9 @@ class DriverHelperTests(_ScratchCase):
             ),
             "single point": (_water_lines(), True, False),
         }
+        # PARSEC_MOVE_FLAG_SUBGROUP=off: no symmetry where a flag breaks the group, as before 2026-11-19.
         for label, (lines, expected, remark) in decisions.items():
-            with self.subTest(case=label):
+            with self.subTest(case=label), patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "off"}):
                 use, note = symmetry_decision(self.parse(lines))
                 self.assertEqual(use, expected)
                 if remark:
@@ -3081,6 +3149,40 @@ class DriverHelperTests(_ScratchCase):
                     self.assertIn("uses no symmetry", note)
                 else:
                     self.assertIsNone(note)
+        # auto (the default): such a relaxation keeps the subgroup that maps the fixed hydrogen onto itself, the
+        # mirror plane of the molecule, and says so.
+        for label, (lines, expected, remark) in decisions.items():
+            with self.subTest(case=label, switch="auto"):
+                use, note = symmetry_decision(self.parse(lines))
+                self.assertEqual(use, expected or remark)
+                if remark:
+                    self.assertIn("Move_Flag fixes atoms that 2 of the 4 symmetry operations", note)
+                    self.assertIn("keeps the subgroup of the 2 operations", note)
+                    self.assertIn("PARSEC_MOVE_FLAG_SUBGROUP=auto", note)
+                else:
+                    self.assertIsNone(note)
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "sometimes"}):
+            with self.assertRaisesRegex(ValueError, "PARSEC_MOVE_FLAG_SUBGROUP must be auto or off"):
+                symmetry_decision(self.parse(decisions["one hydrogen fixed"][0]))
+
+    def test_the_fixed_atoms_are_a_species_of_their_own_where_the_subgroup_is_kept(self) -> None:
+        """``symmetry_fixed_atoms``: which atoms the detection of the accelerated driver tags, and when."""
+
+        from parsec_python.Relaxation.run import symmetry_fixed_atoms
+
+        one_fixed = self.parse(_water_lines("Minimization: BFGS", oxygen_flag="0", hydrogen_flag="1"))
+        self.assertEqual(symmetry_fixed_atoms(one_fixed), (False, False, True))
+        # the flags respect the group (the oxygen on both mirror planes): the whole group, found as before
+        oxygen_fixed = self.parse(
+            _water_lines("Minimization: BFGS", oxygen_flag="-1", oxygen=("0.0 0.0 0.0  0",))
+        )
+        self.assertIsNone(symmetry_fixed_atoms(oxygen_fixed))
+        self.assertIsNone(symmetry_fixed_atoms(self.parse(_water_lines("Minimization: BFGS"))))
+        self.assertIsNone(symmetry_fixed_atoms(self.parse(_water_lines())))
+        manual = self.parse(_water_lines("Minimization: manual\nMovement_Num: 0"))
+        self.assertIsNone(symmetry_fixed_atoms(manual))
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "off"}):
+            self.assertIsNone(symmetry_fixed_atoms(one_fixed))
 
     def test_symmetry_is_judged_on_the_structure_the_run_starts_from(self) -> None:
         """A structure without symmetry has nothing a fixed atom could break.
@@ -3099,9 +3201,14 @@ class DriverHelperTests(_ScratchCase):
             oxygen=("3.0 3.0 3.0",),
             hydrogen=("4.6 3.4 3.0", "1.4 3.4 3.0"),
         )
-        use, note = symmetry_decision(self.parse(shifted))
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "off"}):
+            use, note = symmetry_decision(self.parse(shifted))
         self.assertFalse(use)
         self.assertIsNotNone(note)
+        # (auto: the mirror plane that keeps the fixed hydrogen, found on the centred structure)
+        use, note = symmetry_decision(self.parse(shifted))
+        self.assertTrue(use)
+        self.assertIn("keeps the subgroup of the 2 operations", note)
 
     def test_manual_structures_are_read_beside_the_input(self) -> None:
         """``manual.dat`` is required exactly when a manual run moves the atoms."""
@@ -3639,8 +3746,9 @@ class RelaxationInputTests(_ScratchCase):
     def test_periodic_relaxation_is_accepted_without_symmetry(self) -> None:
         """A periodic cell relaxes (forces: Forces.compute_periodic_forces), with no point-group symmetrization."""
 
-        # With both sets of routines: the molecule sits inside the cell.  The default routines refuse atoms outside
-        # it when they prepare the cell, so the water at the origin runs on the Fortran-derived routines
+        # With both sets of routines: the molecule sits inside the cell.  The water at the origin, whose atoms the input
+        # gives outside the cell, runs on the default routines with those atoms translated into it
+        # (PARSEC_OUTSIDE_ATOM_ROUTINES=neutral); under fortran on the Fortran-derived routines, as before
         # (parsec_python.Input.routines), which search the space group.
         inside = {"oxygen": ("4.5  4.5  4.5",), "hydrogen": ("6.1  4.9  4.5", "2.9  4.9  4.5")}
         for scheme in ("BFGS", "simple", "manual"):
@@ -3653,8 +3761,16 @@ class RelaxationInputTests(_ScratchCase):
                 self.assertEqual(translation.relaxation.method, scheme.lower())
                 self.assertFalse(translation.use_symmetry)  # the cluster's point group does not apply to a crystal
         outside = self.parse(_water_lines("Minimization: BFGS", domain=PERIODIC_DOMAIN))
-        self.assertTrue(outside.routines.fortran)
-        self.assertIn("outside the cell", "; ".join(outside.routines.reasons))
+        self.assertFalse(outside.routines.fortran, outside.routines.reasons)
+        self.assertIsNotNone(outside.relaxation)
+        lattice = np.asarray(outside.problem.periodic_cell.lattice_vectors)
+        for atom in outside.problem.atoms:
+            position = np.asarray(atom.position)
+            self.assertTrue(np.all(position >= 0.0) and np.all(position < np.diag(lattice)))
+        with patch.dict(os.environ, {"PARSEC_OUTSIDE_ATOM_ROUTINES": "fortran"}):
+            former = self.parse(_water_lines("Minimization: BFGS", domain=PERIODIC_DOMAIN))
+        self.assertTrue(former.routines.fortran)
+        self.assertIn("outside the cell", "; ".join(former.routines.reasons))
         # forces on request and molecular dynamics are accepted as well
         forces = self.parse(_water_lines("Skip_Force: .false.", domain=PERIODIC_DOMAIN))
         self.assertTrue(forces.compute_forces)
@@ -3816,10 +3932,14 @@ class CommandLineTests(_ScratchCase):
             )),
         )
         one_fixed = _water_lines("Minimization: BFGS", oxygen_flag="0", hydrogen_flag="1")
-        self.assertIn(
-            "--symmetry on cannot be used here: Move_Flag fixes atoms",
-            refused(one_fixed, "--symmetry", "on"),
-        )
+        # (under PARSEC_MOVE_FLAG_SUBGROUP=auto, the default, the relaxation keeps the subgroup of the flags)
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "off"}):
+            self.assertIn(
+                "--symmetry on cannot be used here: Move_Flag fixes atoms",
+                refused(one_fixed, "--symmetry", "on"),
+            )
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "never"}):
+            self.assertIn("PARSEC_MOVE_FLAG_SUBGROUP must be auto or off", refused(one_fixed))
         manual = _water_lines("Minimization: manual\nMovement_Num: 0")
         self.assertIn(
             "--symmetry on cannot be used here: manual movements",
@@ -4102,7 +4222,8 @@ class DriverOnTheSpringsTests(_ScratchCase):
         _, surface = self.run_driver(control + "\nIgnore_Symmetry: .true.")
         self.assertEqual(surface.force_calls[0], (False, None))
 
-        _, surface = self.run_driver(control, oxygen_flag="0", hydrogen_flag="1")
+        with patch.dict(os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": "off"}):
+            _, surface = self.run_driver(control, oxygen_flag="0", hydrogen_flag="1")
         self.assertEqual(surface.force_calls[0], (False, None))
         log = self.log()
         self.assertIn("WARNING: Move_Flag fixes atoms that a symmetry operation", log)
@@ -4112,6 +4233,22 @@ class DriverOnTheSpringsTests(_ScratchCase):
         for positions, _ in surface.scf_calls:
             np.testing.assert_array_equal(positions[2], first[2])
         self.assertTrue(np.all(np.max(np.abs(last[:2] - first[:2]), axis=1) > 0.01))
+
+        # PARSEC_MOVE_FLAG_SUBGROUP=auto (the default): the forces and moved positions keep the two operations that
+        # map the fixed hydrogen onto itself (the identity and the mirror plane of the molecule).
+        _, surface = self.run_driver(control, oxygen_flag="0", hydrogen_flag="1")
+        symmetrize, operations = surface.force_calls[0]
+        self.assertTrue(symmetrize)
+        self.assertEqual(len(operations), 2)
+        for operation in operations:
+            np.testing.assert_array_equal(operation.image, [0, 1, 2])
+        log = self.log()
+        self.assertIn("keeps the subgroup of the 2 operations that map the fixed atoms onto fixed atoms", log)
+        first = surface.scf_calls[0][0]
+        for positions, _ in surface.scf_calls:
+            np.testing.assert_array_equal(positions[2], first[2])
+            # on the mirror plane of the molecule throughout
+            np.testing.assert_array_equal(positions[:, 2], first[:, 2])
 
     def test_run_continued_with_relax_restart(self) -> None:
         """Stop after two movements, continue with ``Relax_Restart``.
@@ -4247,6 +4384,12 @@ class _CommandLineRuns(unittest.TestCase):
 class ReadableDriverTests(_CommandLineRuns):
     """Four runs on the coarse grid, under a minute together."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Fortran PARSEC's relaxations: its tables
+        start_parsec15_tables(cls)
+        super().setUpClass()
+
     NAMES = (
         "water_coarse_bfgs_part1",
         "water_coarse_bfgs_part2",
@@ -4340,6 +4483,62 @@ class ReadableDriverFullSizeTests(_CommandLineRuns):
         """``water_manual``: three structures on the grid of the references."""
 
         self.check_manual("water_manual")
+
+
+class CellMoveFlagDecisionTests(unittest.TestCase):
+    """The note of ``symmetry_decision`` for a relaxation of a periodic cell with fixed atoms (the Fortran-derived
+    routines, whose translation keeps ``use_symmetry``) counts the operations of the cell (its space group and the
+    subgroup that maps the fixed atoms onto fixed atoms); the decision is that of the operations of the positions, as
+    before."""
+
+    _SI8 = ((0.0, 0.0, 0.0), (0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0),
+            (0.25, 0.25, 0.25), (0.25, 0.75, 0.75), (0.75, 0.25, 0.75), (0.75, 0.75, 0.25))
+
+    def _translation(self, flags):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        directory = Path(scratch.name)
+        (directory / "Si_POTRE.DAT").write_bytes((DATA / "Si_POTRE.DAT").read_bytes())
+        rows = "\n".join(
+            f" {10.26 * x:.6f} {10.26 * y:.6f} {10.26 * z:.6f} {flag}" for (x, y, z), flag in zip(self._SI8, flags)
+        )
+        (directory / "parsec.in").write_text(
+            "Periodic_System: .true.\nBoundary_Conditions: bulk\nbegin Cell_Shape\n 10.26 10.26 10.26\nend Cell_Shape\n"
+            "Grid_Spacing: 0.5\nExpansion_Order: 6\nStates_Num: 20\nCorrelation_Type: ca\nMinimization: bfgs\n"
+            "Movement_Num: 2\nUse_Fortran_Routines: .true.\nAtom_Types_Num: 1\nAtom_Type: Si\nLocal_Component: p\n"
+            f"Move_Flag: -1\nbegin Atom_Coord\n{rows}\nend Atom_Coord\n",
+            encoding="utf-8",
+        )
+        return parse_parsec_input(directory / "parsec.in")
+
+    def test_the_note_counts_the_operations_of_the_cell(self) -> None:
+        cell = "operations of the space group of the cell"
+        cases = {
+            # fixed atoms (1-based) -> (PARSEC_MOVE_FLAG_SUBGROUP=auto, off): (decision, parts of the note)
+            (1,): ((True, (f"24 of the 48 {cell}", "keeps the subgroup of the 24 operations")), (True, None)),
+            (6,): ((True, (f"24 of the 48 {cell}", "keeps the subgroup of the 24 operations")),
+                   (False, (f"24 of the 48 {cell}", "uses no symmetry"))),
+            (2, 8): ((False, (f"36 of the 48 {cell}", "uses no symmetry")),
+                     (False, (f"36 of the 48 {cell}", "uses no symmetry"))),
+        }
+        for fixed, expected in cases.items():
+            translation = self._translation([0 if index + 1 in fixed else 1 for index in range(8)])
+            self.assertTrue(translation.routines.fortran)
+            for setting, (use, parts) in zip(("auto", "off"), expected):
+                with self.subTest(fixed=fixed, setting=setting), patch.dict(
+                    os.environ, {"PARSEC_MOVE_FLAG_SUBGROUP": setting}
+                ):
+                    decided, note = symmetry_decision(translation)
+                    self.assertEqual(decided, use)
+                    if parts is None:
+                        self.assertIsNone(note)
+                    else:
+                        for part in parts:
+                            self.assertIn(part, note)
+                        self.assertNotIn("of the structure", note)
+        # the decision is that of the operations of the positions, as before: the same booleans as for a cluster of
+        # these positions (atom 6: 2 of their 6 operations kept; atoms 2 and 8: the identity alone)
+        self.assertEqual(symmetry_decision(self._translation([1] * 8)), (True, None))
 
 
 if __name__ == "__main__":

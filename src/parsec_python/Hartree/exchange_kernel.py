@@ -89,6 +89,16 @@ is the double grid below (rows ``N_i a_i/2``):
 
 They equal the direct reciprocal sums to 1e-13 (unit test) and Quantum ESPRESSO's element to 2e-13 at its ``a``.
 
+A generalized regular grid (``Kpoint_Method: generalized``, :mod:`parsec_python.Grid.generalized_kgrid`) has the
+superlattice ``H`` (an integer matrix, its columns the superlattice vectors in lattice coordinates; ``k_mesh`` takes
+it in place of the counts) instead of ``diag(N)``: the ``q`` lie on the lattice ``K = H^-T Z^3`` (the integers
+``x = H^T f`` of the fractional coordinates ``f``), the Born-von Karman cell ``L`` has the rows ``H^T A``
+(``Omega_sc = det(H) Omega``), and the double grid is ``2 K``, the reciprocal lattice of ``L/2``: the points where every
+``x`` of ``q + G`` is even.  The closed forms above hold on that cell as they stand (Ewald's identity is one of the
+lattice, not of its basis): in the basis of its Smith normal form ``H = U D V`` the grid is the mesh ``D`` of the cell
+``U^T A``, and the element is that mesh's (unit test, to 1e-12), and that of the supercell ``H^T A`` at the Gamma point.
+A diagonal ``H`` is the mesh of its counts, the same numbers.  The lattice sums run on the LLL-reduced rows of ``L``.
+
 ``L`` estimates the regular integrand at the origin with ``S`` flat there; the curvature of ``S`` (the spread of the
 pair density) is missed, an error ``-(4 pi/(Omega N_k)) S''``-like that falls only as ``1/N_k``.  The extrapolation of
 Nguyen and de Gironcoli (Phys. Rev. B 79, 205114 (2009)) avoids that value altogether: the weights are
@@ -287,6 +297,59 @@ def _madelung_remainder(rows: np.ndarray, exponents) -> np.ndarray:
     return np.asarray(out)
 
 
+def _mesh_description(k_mesh) -> tuple[tuple[int, int, int] | None, np.ndarray | None]:
+    """``(counts, superlattice)`` of the ``k_mesh`` argument: three counts of a Monkhorst-Pack mesh, or a 3x3 integer
+    matrix whose columns span the Born-von Karman superlattice (lattice coordinates of the box), returned as its
+    Hermite normal form (lower triangular, :func:`parsec_python.Grid.generalized_kgrid.hermite_normal_form`); a
+    superlattice of three multiples of the box vectors is the mesh of those counts (``superlattice`` ``None``)."""
+
+    array = np.asarray(k_mesh)
+    if array.shape == (3, 3):
+        values = np.asarray(array, dtype=np.float64)
+        whole = np.rint(values).astype(np.int64)
+        if not np.all(np.isfinite(values)) or np.max(np.abs(values - whole)) > 1.0e-9:
+            raise ValueError("a k-point superlattice must be a 3x3 integer matrix (columns in lattice coordinates)")
+        if abs(round(float(np.linalg.det(whole.astype(np.float64))))) < 1:
+            raise ValueError("the columns of the k-point superlattice are linearly dependent")
+        from ..Grid.generalized_kgrid import hermite_normal_form
+
+        hermite = hermite_normal_form(whole)
+        if not np.any(hermite - np.diag(np.diag(hermite))):
+            return tuple(int(value) for value in np.diag(hermite)), None
+        return None, hermite
+    mesh = tuple(int(value) for value in k_mesh)
+    if len(mesh) != 3 or min(mesh) < 1:
+        raise ValueError("k_mesh must be three positive counts")
+    return mesh, None
+
+
+def _integer_adjugate(matrix: np.ndarray) -> np.ndarray:
+    """``det(M) M^-1`` of an integer 3x3 matrix, exactly."""
+
+    m = [[int(value) for value in row] for row in np.asarray(matrix)]
+    cofactors = [[0] * 3 for _ in range(3)]
+    for i in range(3):
+        for j in range(3):
+            rows = [r for r in range(3) if r != i]
+            cols = [c for c in range(3) if c != j]
+            minor = m[rows[0]][cols[0]] * m[rows[1]][cols[1]] - m[rows[0]][cols[1]] * m[rows[1]][cols[0]]
+            cofactors[i][j] = (-1) ** (i + j) * minor
+    return np.asarray(cofactors, dtype=np.int64).T
+
+
+def _superlattice_rows(lattice: np.ndarray, superlattice: np.ndarray, axes) -> np.ndarray:
+    """Rows: the Born-von Karman supercell ``H^T A`` of a superlattice ``H`` (columns, lattice coordinates of the rows
+    ``A``), its vectors along ``axes`` LLL-reduced among themselves (the same lattice; short vectors keep the lattice
+    sums small), the others as they are."""
+
+    from ..Grid.generalized_kgrid import lll_reduced
+
+    rows = np.asarray(superlattice, dtype=np.float64).T @ np.asarray(lattice, dtype=np.float64)
+    axes = list(axes)
+    rows[axes] = lll_reduced(rows[axes])
+    return rows
+
+
 def _special(xp):
     """``(erf, erfc, erfcx)`` of the array module ``xp`` (scipy for numpy, cupyx for CuPy)."""
 
@@ -361,7 +424,10 @@ class PeriodicExchangeKernel:
         Grid points ``(n_1, n_2, n_3)`` of the box along the three lattice vectors.
     k_mesh
         Counts ``(N_1, N_2, N_3)`` of the full Monkhorst-Pack mesh the exchange sums over (``N_3 = 1`` for a slab,
-        ``(1, 1, 1)`` at Gamma).  The differences ``q = k - k'`` lie on the Gamma-centred mesh of these counts.
+        ``(1, 1, 1)`` at Gamma).  The differences ``q = k - k'`` lie on the Gamma-centred mesh of these counts.  Or the
+        3x3 integer superlattice of a generalized regular grid (columns in lattice coordinates of the box; a slab's
+        keeps axis 2 alone), kept as its Hermite normal form in :attr:`superlattice` (``k_mesh`` then ``None``); a
+        diagonal one is the mesh of its counts.
     alpha, beta, omega
         libxc's CAM coefficients: the interaction ``alpha/r + beta erfc(omega r)/r`` (``omega`` in bohr^-1, needed
         when ``beta != 0``).
@@ -406,9 +472,7 @@ class PeriodicExchangeKernel:
         box_shape = tuple(int(value) for value in shape)
         if len(box_shape) != 3 or min(box_shape) < 1:
             raise ValueError("shape must be three positive point counts")
-        mesh = tuple(int(value) for value in k_mesh)
-        if len(mesh) != 3 or min(mesh) < 1:
-            raise ValueError("k_mesh must be three positive counts")
+        mesh, superlattice = _mesh_description(k_mesh)
         axes = tuple(int(axis) for axis in periodic_axes)
         if axes not in ((0, 1, 2), (0, 1)):
             raise ValueError(
@@ -440,8 +504,13 @@ class PeriodicExchangeKernel:
             if not truncated and beta < 0.0:
                 # alpha/r + beta erfc/r with beta < 0: the "coulomb" weights leave -beta K_erfc on the double grid,
                 # negative; on a mesh that does not resolve omega that makes the exchange operator indefinite.
-                reciprocal = 2.0 * np.pi * np.linalg.inv(lattice).T
-                spacing = max(float(np.linalg.norm(reciprocal[axis])) / mesh[axis] for axis in axes)
+                if superlattice is None:
+                    reciprocal = 2.0 * np.pi * np.linalg.inv(lattice).T
+                    spacing = max(float(np.linalg.norm(reciprocal[axis])) / mesh[axis] for axis in axes)
+                else:
+                    # the longest vector of the reduced basis of the k lattice (the reciprocal of the supercell)
+                    reduced = 2.0 * np.pi * np.linalg.inv(_superlattice_rows(lattice, superlattice, axes)).T
+                    spacing = max(float(np.linalg.norm(reduced[axis])) for axis in axes)
                 if spacing > _LONG_RANGE_RESOLUTION * omega:
                     x_gamma_extrapolation = True
         elif isinstance(x_gamma_extrapolation, (bool, np.bool_)):
@@ -450,7 +519,9 @@ class PeriodicExchangeKernel:
             raise ValueError(f"x_gamma_extrapolation must be one of {X_GAMMA_CHOICES}, not {x_gamma_extrapolation!r}")
 
         if slab:
-            if mesh[2] != 1:
+            if (mesh is not None and mesh[2] != 1) or (
+                superlattice is not None and (superlattice[2, 2] != 1 or np.any(superlattice[2, :2]))
+            ):
                 raise ValueError("a slab has no k-points along its open axis 2 (k_mesh[2] must be 1)")
             a1, a2, a3 = lattice
             normal = np.cross(a1, a2)
@@ -472,7 +543,10 @@ class PeriodicExchangeKernel:
         self.box_shape = box_shape
         self.fft_shape = fft_shape
         self.fft_lattice = fft_lattice
+        # the counts of a Monkhorst-Pack mesh, or (None and) the Hermite normal form of the superlattice of a
+        # generalized grid (columns, lattice coordinates of the box; module docstring)
         self.k_mesh = mesh
+        self.superlattice = superlattice
         self.periodic_axes = axes
         self.is_slab = slab
         self.slab_coulomb = slab_coulomb
@@ -493,7 +567,13 @@ class PeriodicExchangeKernel:
         self.metric = self.reciprocal @ self.reciprocal.T
         self.volume = abs(float(np.linalg.det(fft_lattice)))
         self.cell_volume = volume
-        self.k_points = int(np.prod(mesh))
+        if superlattice is None:
+            self.k_points = int(np.prod(mesh))
+            self._supercell = None
+        else:
+            self.k_points = int(round(abs(float(np.linalg.det(superlattice.astype(np.float64))))))
+            # the Born-von Karman supercell of the FFT box (rows, the vectors of the sums LLL-reduced)
+            self._supercell = _superlattice_rows(fft_lattice, superlattice, self.sum_axes)
         self.dimension = len(self.sum_axes)
         self.extrapolation_factor = 2.0**self.dimension / (2.0**self.dimension - 1.0)
         if auxiliary_exponent is None:
@@ -519,9 +599,12 @@ class PeriodicExchangeKernel:
                 separations[fft_shape[2] // 2] = fft_shape[2] // 2  # z_c (the kernel is even)
             self.separations = separations * self.plane_spacing
         # The smallest |q + G|^2 of the mesh other than zero sets the test of q + G = 0.
-        spacing = np.min(
-            np.linalg.norm(self.reciprocal[list(self.sum_axes)], axis=1) / np.asarray(mesh)[list(self.sum_axes)]
-        )
+        if superlattice is None:
+            spacing = np.min(
+                np.linalg.norm(self.reciprocal[list(self.sum_axes)], axis=1) / np.asarray(mesh)[list(self.sum_axes)]
+            )
+        else:
+            spacing = np.min(np.linalg.norm(self._k_lattice()[list(self.sum_axes)], axis=1))
         self.singular_threshold = _SINGULAR_TOLERANCE * float(spacing) ** 2
         self.divergence_element = self._divergence_element()
 
@@ -551,8 +634,13 @@ class PeriodicExchangeKernel:
         extrapolation = {False: "none", True: "all components", "coulomb": "1/r component"}[
             self.x_gamma_extrapolation
         ]
+        if self.superlattice is None:
+            mesh = f"k-mesh {'x'.join(str(n) for n in self.k_mesh)}"
+        else:
+            columns = "; ".join(" ".join(str(int(v)) for v in column) for column in self.superlattice.T)
+            mesh = f"generalized k-grid of {self.k_points} points (superlattice {columns})"
         return (
-            f"exchange kernel: {geometry}, k-mesh {'x'.join(str(n) for n in self.k_mesh)}, "
+            f"exchange kernel: {geometry}, {mesh}, "
             f"q+G=0: {self.divergence} (x_gamma extrapolation: {extrapolation}, "
             f"auxiliary exponent {self.auxiliary_exponent:.6g} bohr^2"
             + (" (the limit a -> 0)" if self.auxiliary_exponent == 0.0 else "")
@@ -570,12 +658,40 @@ class PeriodicExchangeKernel:
 
         Along a periodic axis the coordinate times ``N_i`` must lie within 1e-7 of an integer ``j``; the result
         is ``j/N_i`` exactly, so that every later test (``q + G = 0``, the double grid) is exact on the host and
-        the device alike.  A slab's ``q`` must lie in its plane; its axis 2 is returned as 0.
+        the device alike.  A slab's ``q`` must lie in its plane; its axis 2 is returned as 0.  On a generalized grid
+        (:attr:`superlattice` ``H``) the integers are those of ``H^T f`` (:meth:`mesh_label`), and the result is
+        ``H^-T`` of them, an exactly rounded rational.
         """
 
+        return self._snapped(q)[0]
+
+    def mesh_label(self, q) -> np.ndarray | None:
+        """The integers ``x = H^T f`` of a ``q`` of a generalized grid (``q + G`` with ``G = sum m_i b_i`` has
+        ``x + H^T m``: the coordinates along the vectors of the reciprocal superlattice), ``None`` on a mesh."""
+
+        return self._snapped(q)[1]
+
+    def _snapped(self, q):
         fraction = self.fractional(q)
         if self.is_slab and abs(fraction[2]) > _FRACTION_TOLERANCE:
             raise ValueError("a slab's q must lie in the plane of its periodic vectors")
+        if self.superlattice is not None:
+            hermite = self.superlattice
+            scaled = hermite.T.astype(np.float64) @ fraction
+            rounded = np.rint(scaled)
+            for axis in self.periodic_axes:
+                if abs(scaled[axis] - rounded[axis]) > _FRACTION_TOLERANCE * max(1.0, abs(scaled[axis])):
+                    raise ValueError(
+                        f"q = {np.asarray(q).tolist()} is not a difference of two points of the generalized grid of "
+                        f"{self.k_points} points (the kernel's superlattice must be that of the exchange sum)"
+                    )
+            label = rounded.astype(np.int64)
+            if self.is_slab:
+                label[2] = 0
+            fraction = (_integer_adjugate(hermite).T @ label).astype(np.float64) / float(self.k_points)
+            if self.is_slab:
+                fraction[2] = 0.0
+            return fraction, label
         for axis in self.periodic_axes:
             scaled = fraction[axis] * self.k_mesh[axis]
             if abs(scaled - round(scaled)) > _FRACTION_TOLERANCE * max(1.0, abs(scaled)):
@@ -586,7 +702,7 @@ class PeriodicExchangeKernel:
             fraction[axis] = round(scaled) / self.k_mesh[axis]
         if self.is_slab:
             fraction[2] = 0.0
-        return fraction
+        return fraction, None
 
     def is_singular(self, q) -> bool:
         """Whether ``q`` is a reciprocal lattice vector (``q + G = 0`` for one ``G``), after :meth:`mesh_fraction`."""
@@ -700,9 +816,39 @@ class PeriodicExchangeKernel:
             on_double = flag if on_double is None else (on_double & flag)
         return np.where(on_double, 0.0, self.extrapolation_factor)
 
+    def _k_lattice(self) -> np.ndarray:
+        """Rows: the reciprocal of the Born-von Karman supercell of a generalized grid (the k lattice of the ``q``),
+        reduced along the axes of the sums (:func:`_superlattice_rows`)."""
+
+        return 2.0 * np.pi * np.linalg.inv(self._supercell).T
+
+    def _lattice_weights(self, label, frequencies, xp, axes=None):
+        """Extrapolation weights of a generalized grid on the product of the integer ``frequencies`` (per axis) at the
+        ``q`` of :meth:`mesh_label` ``label``: ``q + G`` lies on the double grid (the reciprocal lattice of half the
+        supercell) where every coordinate ``x_j = label_j + sum_i H_ij m_i`` along the reciprocal superlattice is even,
+        exact integer arithmetic.  Shape ``(n_0, n_1, n_2)``, or ``(n_0, n_1, 1)`` where ``axes`` leaves out axis 2."""
+
+        axes = self.sum_axes if axes is None else tuple(axes)
+        hermite = self.superlattice
+        m = []
+        for axis in range(3):
+            shape = [1, 1, 1]
+            shape[axis] = -1
+            m.append(xp.asarray(np.asarray(frequencies[axis], dtype=np.int64)).reshape(shape))
+        on_double = None
+        for j in axes:
+            x = int(label[j]) + int(hermite[0, j]) * m[0] + int(hermite[1, j]) * m[1]
+            if 2 in axes:
+                x = x + int(hermite[2, j]) * m[2]
+            flag = (x % 2) == 0
+            on_double = flag if on_double is None else (on_double & flag)
+        return xp.where(on_double, 0.0, self.extrapolation_factor)
+
     def _auxiliary_sum(self, name: str, weighted: bool) -> float:
         """``(1/N_k) sum'_{q, G} w F(q + G)`` (Hartree) of a component, over the reciprocal lattice of the supercell."""
 
+        if self.superlattice is not None:
+            return self._superlattice_auxiliary_sum(name, weighted)
         a = self.auxiliary_exponent
         limit = math.sqrt(_AUXILIARY_CUTOFF / a)
         axes = self.sum_axes
@@ -726,6 +872,39 @@ class PeriodicExchangeKernel:
             terms = self._auxiliary_function(name, squared[inside])
             if weighted:
                 terms = terms * self._mesh_weight([grid[inside] for grid in grids])
+            total += float(np.sum(terms))
+        return total / self.k_points
+
+    def _superlattice_auxiliary_sum(self, name: str, weighted: bool) -> float:
+        """:meth:`_auxiliary_sum` of a generalized grid: the points ``Q = sum_j m_j B_j`` of the k lattice (``B`` the
+        rows of :meth:`_k_lattice`, ``|m_j| <= |Q| |S_j|/(2 pi)`` with ``S`` the reduced supercell), the double grid at
+        even ``m``."""
+
+        a = self.auxiliary_exponent
+        limit = math.sqrt(_AUXILIARY_CUTOFF / a)
+        axes = list(self.sum_axes)
+        rows = self._k_lattice()[axes]
+        metric = rows @ rows.T
+        bounds = [int(math.ceil(limit * np.linalg.norm(self._supercell[axis]) / (2.0 * np.pi))) + 1 for axis in axes]
+        ranges = [np.arange(-bound, bound + 1) for bound in bounds]
+        total = 0.0
+        first = ranges[0]
+        per_slice = max(1, int(np.prod([r.size for r in ranges[1:]])))
+        chunk = max(1, _SUM_CHUNK // per_slice)
+        for start in range(0, first.size, chunk):
+            grids = np.meshgrid(*([first[start : start + chunk]] + ranges[1:]), indexing="ij")
+            squared = sum(
+                metric[i, j] * grids[i].astype(np.float64) * grids[j]
+                for i in range(len(grids))
+                for j in range(len(grids))
+            )
+            inside = (squared > self.singular_threshold) & (a * squared < _AUXILIARY_CUTOFF)
+            if not np.any(inside):
+                continue
+            terms = self._auxiliary_function(name, squared[inside])
+            if weighted:
+                even = np.all(np.stack([grid[inside] % 2 == 0 for grid in grids]), axis=0)
+                terms = terms * np.where(even, 0.0, self.extrapolation_factor)
             total += float(np.sum(terms))
         return total / self.k_points
 
@@ -813,11 +992,16 @@ class PeriodicExchangeKernel:
         ``1/r``: ``-Omega_sc M_L(a)``, extrapolated ``-f [Omega_sc M_L(a) - Omega_sc/8 M_L/2(a)]``;
         erfc: ``4 pi b - Omega_sc [M_L(a) - M_L(a + b)]``, extrapolated
         ``-f {Omega_sc [M_L(a) - M_L(a + b)] - Omega_sc/8 [M_L/2(a) - M_L/2(a + b)]}``.
-        The divergent ``Omega/sqrt(pi a)`` of the sums and the integral cancel in closed form.
+        The divergent ``Omega/sqrt(pi a)`` of the sums and the integral cancel in closed form.  On a generalized grid
+        ``L`` is the supercell ``H^T A`` of its superlattice (:func:`_superlattice_rows`; ``L/2`` again its half), the
+        same closed forms on another Born-von Karman cell.
         """
 
         a = self.auxiliary_exponent
-        supercell = np.asarray(self.k_mesh, dtype=np.float64)[:, None] * self.fft_lattice
+        if self.superlattice is None:
+            supercell = np.asarray(self.k_mesh, dtype=np.float64)[:, None] * self.fft_lattice
+        else:
+            supercell = self._supercell
         volume = abs(float(np.linalg.det(supercell)))
         exponents = [a] if name == "coulomb" else [a, a + 1.0 / (4.0 * self.omega**2)]
         remainder = _madelung_remainder(supercell, exponents)
@@ -845,13 +1029,18 @@ class PeriodicExchangeKernel:
         """``K(q + G)`` (Rydberg) on :attr:`fft_shape`, the element at ``q + G = 0`` regularized (module docstring).
 
         ``q`` is Cartesian (bohr^-1), a difference of two points of the mesh ``k_mesh`` (any reciprocal lattice
-        vector added).  ``xp`` is the array module of the result (numpy or CuPy).
+        vector added), or of the generalized grid of :attr:`superlattice`.  ``xp`` is the array module of the result
+        (numpy or CuPy).
         """
 
-        fraction = self.mesh_fraction(q)
+        fraction, label = self._snapped(q)
         frequencies = [_fft_frequencies(n) for n in self.fft_shape]
         nyquist = [axis for axis in self.sum_axes if self.fft_shape[axis] % 2 == 0]
-        block = self._slab_block if self.truncated else self._bulk_block
+        kind = self._slab_block if self.truncated else self._bulk_block
+
+        def block(fraction, frequencies, xp):
+            return kind(fraction, frequencies, xp, label)
+
         result = block(fraction, frequencies, xp)
         if nyquist:
             for size in range(1, len(nyquist) + 1):
@@ -882,7 +1071,14 @@ class PeriodicExchangeKernel:
             on_double = flag if on_double is None else (on_double & flag)
         return xp.where(on_double, 0.0, self.extrapolation_factor)
 
-    def _bulk_block(self, fraction, frequencies, xp):
+    def _block_weights(self, coordinates, frequencies, label, xp, axes=None):
+        """The extrapolation weights of a block: per axis on a mesh, from the integers of a generalized grid."""
+
+        if self.superlattice is None:
+            return self._weights(coordinates, xp)
+        return self._lattice_weights(label, frequencies, xp, axes)
+
+    def _bulk_block(self, fraction, frequencies, xp, label=None):
         """Rydberg kernel on the product of the frequency lists (``q + G`` with ``G = sum m_i b_i``)."""
 
         coordinates = [xp.asarray(fraction[axis] + frequencies[axis].astype(np.float64)) for axis in range(3)]
@@ -898,11 +1094,11 @@ class PeriodicExchangeKernel:
         )
         singular = squared <= self.singular_threshold
         safe = xp.where(singular, 1.0, squared)
-        weight = self._weights(coordinates, xp) if any(self.weighted) else None
+        weight = self._block_weights(coordinates, frequencies, label, xp) if any(self.weighted) else None
         kernel = 2.0 * self._bulk_kernel(safe, weight, xp)
         return xp.where(singular, self.divergence_element, kernel)
 
-    def _slab_block(self, fraction, frequencies, xp):
+    def _slab_block(self, fraction, frequencies, xp, label=None):
         """Rydberg slab kernel on the product of the frequency lists (in-plane ``q + G_par``, ``G_z``)."""
 
         coordinates = [xp.asarray(fraction[axis] + frequencies[axis].astype(np.float64)) for axis in range(2)]
@@ -920,7 +1116,7 @@ class PeriodicExchangeKernel:
         coulomb = xp.where(at_zero[:, :, None], coulomb_zero[None, None, :], coulomb)
         weight = None
         if any(self.weighted):
-            weight = self._weights(coordinates + [xp.zeros(1)], xp)[:, :, :1]
+            weight = self._block_weights(coordinates + [xp.zeros(1)], frequencies, label, xp, (0, 1))[:, :, :1]
         coefficient = self.alpha + self.beta
         if weight is None:
             kernel = coefficient * coulomb

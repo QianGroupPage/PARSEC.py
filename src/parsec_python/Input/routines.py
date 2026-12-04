@@ -21,7 +21,8 @@ The input parameter ``Use_Fortran_Routines`` chooses:
 
 An input that Andrew Grieder's routines do not compute (a keyword or a value they do not read, a geometry they
 refuse) runs on the Fortran-derived routines by itself, and the reason is printed with a warning.  A keyword that
-both sets read the same way (the shared eigensolvers and SCF loops, :data:`NEUTRAL_KEYS`) chooses nothing, and so
+both sets read the same way (the shared eigensolvers and SCF loops, :data:`NEUTRAL_KEYS`; the symmetry keywords of the
+accelerated sectors, :data:`SYMMETRY_KEYWORDS`, ``PARSEC_SYMMETRY_KEYWORD_ROUTINES``) chooses nothing, and so
 does a label written at a value that has no effect (:data:`NO_EFFECT`: label -> the predicate and its reason, such as
 ``Add_Point_Charges: .false.`` or ``Mixing_Restart_Factor 0.3``, the lines PARSEC 1.5's bak_complete_parsec.in writes).
 :func:`decide_routines` makes the choice once per run, from the input's keywords; the parser adds the reasons it
@@ -238,6 +239,9 @@ NEUTRAL_KEYS = frozenset(
         "pseudopot_file",
         "hartree_cg_tolerance",
         "hartree_cg_criterion",
+        # Kpoint_Method generalized: the k-point lists of both sets of routines (Input.generalized_kpoints)
+        "kpoint_min_distance",
+        "kpoint_include_gamma",
         "generate_complete_parsec_in",
         "output_ascii_data",
         "print_unconverged_density",
@@ -282,7 +286,7 @@ NEUTRAL_KEYS = frozenset(
         "exx_divergence",
         "exx_slab_coulomb",
         "exx_auxiliary_exponent",
-        # The Kerker preconditioner of the mixing of bulk cells (PARSEC.py, Mixer/preconditioner.py, 2026-11-08):
+        # The preconditioners of the mixing (PARSEC.py, Mixer/preconditioner.py and ldos_preconditioner.py):
         # the shared SCF loops wrap their mixer the same way under both sets.
         "mixing_preconditioner",
         "kerker_wavevector",
@@ -330,8 +334,154 @@ SMALL15_SHARED_KEYS = frozenset(
     }
 )
 
-#: Blocks that choose nothing for the same reason: the lateral points of an FDET AFM scan (``FDET_BLOCKS``).
-NEUTRAL_BLOCK_KEYS = frozenset({"afm_scan_lateral_points"})
+#: Blocks that choose nothing for the same reason: the lateral points of an FDET AFM scan (``FDET_BLOCKS``) and the
+#: superlattice of a grid of ``Kpoint_Method: generalized`` (both sets of routines read it).
+NEUTRAL_BLOCK_KEYS = frozenset(
+    {"afm_scan_lateral_points", "kpoint_superlattice", "kpoint_superlattice_shift"}
+)
+
+#: The symmetry keywords of this port that act on the symmetry sectors of the accelerated driver alone, read the same
+#: way under both sets of routines: ``Spin_Symmetry_Sectors`` (both spin channels in the sectors or on the full grid,
+#: ``SCFSettings.spin_symmetry_sectors``).  PARSEC 1.5 has one symmetry keyword, ``Ignore_Symmetry``
+#: (usrinputfile.F90 l.378: the group reduced to the identity, the grid shift set to zero), and both sets read it
+#: (:data:`DEFAULT_GLOBAL_KEYS`); a keyword of the sectors has no counterpart there and must not change the grid or the
+#: local potential of a run.  Under ``PARSEC_SYMMETRY_KEYWORD_ROUTINES=neutral`` (the default since 2026-11-21) they
+#: choose nothing, as :data:`NEUTRAL_KEYS`; ``fortran`` restores the former choice, in which a written
+#: ``Spin_Symmetry_Sectors`` (any value) moved a periodic input to the Fortran-derived routines like a label of neither
+#: set: their local potential follows the species' ``Cubic_Spline`` (the linear interpolation of the table without it,
+#: Andrew Grieder's routines take the cubic spline), which moved the energy of ``Spin_Symmetry_Sectors: off`` away from
+#: that of the sectors and of ``--symmetry off`` (6.1e-4 Ry for a Cr2 pair in a 14.4 bohr cube, 2.3e-2 Ry for MnO in
+#: 64 atoms, at 0.3 bohr).
+SYMMETRY_KEYWORDS = frozenset({"spin_symmetry_sectors"})
+SYMMETRY_KEYWORD_ROUTINES_ENV = "PARSEC_SYMMETRY_KEYWORD_ROUTINES"
+
+
+def symmetry_keyword_routines_setting() -> str:
+    """``PARSEC_SYMMETRY_KEYWORD_ROUTINES``: ``neutral`` (the default) or ``fortran`` (:data:`SYMMETRY_KEYWORDS`).
+
+    The parser reads it for every input, so that a wrong value stops before the SCF.
+    """
+
+    import os
+
+    value = os.environ.get(SYMMETRY_KEYWORD_ROUTINES_ENV, "neutral").strip().lower() or "neutral"
+    if value not in ("neutral", "fortran"):
+        raise ValueError(f"{SYMMETRY_KEYWORD_ROUTINES_ENV} must be neutral or fortran, got {value!r}")
+    return value
+
+
+#: The keywords of the files a run reads or writes, which PARSEC 1.5 reads into its output and start settings alone
+#: (``usrinputfile.F90``: ``Save_Wfn_Bands`` into ``elec_st%nsave``/``indxsave``, which only ``wfnsave`` reads;
+#: ``Restart_Run`` into ``istart``, after which ``restart_run.F90`` reads ``parsec.dat`` on the grid the input builds;
+#: the ``nscf_*`` keywords of a non-self-consistent run from that file; ``Output_Eigenvalues``, ``Output_Data``,
+#: ``Output_File_Name``, ``Output_Grid_Data`` and the ``Save_Intermediate_*`` files).  None of them changes the grid,
+#: the potentials or the solvers there, and the output and restart code of this port (``Output/``,
+#: ``SCF/restart.py``, ``SCF/nscf.py``) serves both sets of routines.  Under ``PARSEC_FILE_KEYWORD_ROUTINES=neutral``
+#: (the default since 2026-11-23) they choose nothing, as :data:`NEUTRAL_KEYS`: a restart or a non-self-consistent
+#: run builds the grid of the run that wrote its ``parsec.dat`` (the input of that run plus ``Restart_Run``), and a
+#: run gives the same energy with and without its output keywords.  ``fortran`` restores the former choice, in which
+#: each of them at a value that acts moved a periodic input to the Fortran-derived routines: their grid (the counts
+#: ``adjust_step`` makes commensurate with the space group's translations) and their local potential, so that a
+#: ``Save_Wfn_Bands`` block moved the total of a Si8 2 x 2 x 2 mesh at 0.45 bohr from -63.68951445 to -63.68574864
+#: Ry (22 -> 20 points a side), a ``Restart_Run`` or an ``nscf_kpoints`` run of that cell's ``parsec.dat`` stopped
+#: with error 364 (another grid), and where the grids agreed a restart of a weighted sodium cell ended 7.8e-5 Ry off
+#: the run that wrote the file.  The forces and ionic loops of spinor orbitals keep the former choice under
+#: ``neutral`` too (:func:`file_keywords_choose_nothing`): Andrew Grieder's spinor backend takes no restart potential
+#: and writes no file of an SCF iteration; and so do ``Save_Intermediate_*`` with any forces or moves
+#: (:data:`INTERMEDIATE_FILE_KEYWORDS`), which his periodic backend does not write either.
+FILE_KEYWORDS = frozenset(
+    {
+        "restart_run",
+        "nscf_states_num",
+        "nscf_kpoint_unit",
+        "nscf_fermi_level",
+        "output_data",
+        "output_eigenvalues",
+        "output_file_name",
+        "output_grid_data",
+        "save_intermediate_eigenvalues",
+        "save_intermediate_charge_density",
+    }
+)
+FILE_BLOCK_KEYS = frozenset({"save_wfn_bands", "nscf_kpoints", "nscf_kgrid", "nscf_kgrid_shift"})
+#: The keywords of the files of every SCF iteration, which the forces and ionic loops of Andrew Grieder's routines do
+#: not write: with forces, a relaxation or molecular dynamics they keep choosing the Fortran-derived routines.
+INTERMEDIATE_FILE_KEYWORDS = frozenset({"save_intermediate_eigenvalues", "save_intermediate_charge_density"})
+FILE_KEYWORD_ROUTINES_ENV = "PARSEC_FILE_KEYWORD_ROUTINES"
+
+
+def _ionic(scalar) -> bool:
+    """Whether an input asks for forces or an ionic loop: a ``Minimization``, ``Molecular_Dynamics``,
+    ``Skip_Force: .false.`` or ``Calculate_Force: .true.`` (``Input.parsec_input._small15_forces_requested``)."""
+
+    moves = any(text.strip().strip("'\"").lower() not in ("none", "") for text in _texts(scalar, "minimization"))
+    forces = _is_true("calculate_force", scalar) or any(
+        _logical(text) is False for text in _texts(scalar, "skip_force")
+    )
+    return bool(moves or forces or _is_true("molecular_dynamics", scalar))
+
+
+def _spinor_ionic(scalar) -> bool:
+    """Whether an input asks for the forces or an ionic loop of spinor orbitals (``SO_from_scratch``, ``SCF_SO`` or
+    ``Non_Collinear_Magnetism`` with :func:`_ionic`; ``Input.parsec_input._routines_choice_matters``).  Andrew
+    Grieder's spinor backend of those runs takes no restart potential and writes no file of an SCF iteration
+    (``Relaxation/backend.py``, ``spinor_backend``), so the keywords of the files keep choosing the Fortran-derived
+    routines there."""
+
+    spinor = any(_is_true(key, scalar) for key in ("so_from_scratch", "scf_so", "non_collinear_magnetism"))
+    return bool(spinor and _ionic(scalar))
+
+
+def file_keywords_choose_nothing(scalar) -> bool:
+    """Whether the keywords of the files (:data:`FILE_KEYWORDS`, :data:`FILE_BLOCK_KEYS`) choose no routines for an
+    input: ``PARSEC_FILE_KEYWORD_ROUTINES=neutral`` and not the forces or an ionic loop of spinor orbitals
+    (:func:`_spinor_ionic`)."""
+
+    return file_keyword_routines_setting() == "neutral" and not _spinor_ionic(scalar)
+
+
+def file_keyword_routines_setting() -> str:
+    """``PARSEC_FILE_KEYWORD_ROUTINES``: ``neutral`` (the default) or ``fortran`` (:data:`FILE_KEYWORDS`,
+    :data:`FILE_BLOCK_KEYS`).
+
+    The parser reads it for every input, so that a wrong value stops before the SCF.
+    """
+
+    import os
+
+    value = os.environ.get(FILE_KEYWORD_ROUTINES_ENV, "neutral").strip().lower() or "neutral"
+    if value not in ("neutral", "fortran"):
+        raise ValueError(f"{FILE_KEYWORD_ROUTINES_ENV} must be neutral or fortran, got {value!r}")
+    return value
+
+
+#: An atom of a bulk cell given outside the cell (``SCF.pbc.atom_outside_cell``: a coordinate below 0 or at or above
+#: the side of an orthorhombic cell, a fractional coordinate outside ``[0, 1)`` beyond 1e-12 of an oblique one).  Its
+#: periodic image inside the cell is the same atom: every periodic sum runs over the lattice images, and the
+#: preparation of Andrew Grieder's routines folds such an atom into the cell for its builders
+#: (``SCF.pbc.atoms_for_cell_builders``, as after every move of a relaxation).  Under
+#: ``PARSEC_OUTSIDE_ATOM_ROUTINES=neutral`` (the default since 2026-11-29) it chooses nothing: the parser translates
+#: the atom by lattice vectors into the cell (``Grid.cell.wrap_into_cell``, the translation of the Fortran-derived
+#: preparation) and the input keeps the routines it has with the atom given inside, so that a scan of an atom across
+#: a face of the cell stays on one set of routines.  ``fortran`` restores the former choice, in which such an atom moved
+#: the input to the Fortran-derived routines (the Fe atom of B2 FeAu at ``z = -0.001`` bohr there, at ``+0.001`` on
+#: Andrew Grieder's routines).  An input with ``Recenter_Atoms_In_Aperiodic_Directions: .false.``, which keeps the
+#: coordinates of the input, keeps the former choice under both values.
+OUTSIDE_ATOM_ROUTINES_ENV = "PARSEC_OUTSIDE_ATOM_ROUTINES"
+
+
+def outside_atom_routines_setting() -> str:
+    """``PARSEC_OUTSIDE_ATOM_ROUTINES``: ``neutral`` (the default) or ``fortran`` (:data:`OUTSIDE_ATOM_ROUTINES_ENV`).
+
+    The parser reads it for every input, so that a wrong value stops before the SCF.
+    """
+
+    import os
+
+    value = os.environ.get(OUTSIDE_ATOM_ROUTINES_ENV, "neutral").strip().lower() or "neutral"
+    if value not in ("neutral", "fortran"):
+        raise ValueError(f"{OUTSIDE_ATOM_ROUTINES_ENV} must be neutral or fortran, got {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -447,7 +597,9 @@ def bulk_default_features(
     Gamma point alone; ``forces``: forces are computed (a relaxation, molecular dynamics or
     ``Skip_Force: .false.``); ``spinors``: self-consistent spin-orbit coupling or non-collinear magnetism;
     ``search_info``: the ``ierr`` of the Fortran-derived parser's space-group search
-    (``_bulk_symmetry_search_info``); ``spline_species``: every species uses ``Cubic_Spline``;
+    (``_bulk_symmetry_search_info``); ``spline_species``: every species has ``Cubic_Spline: .true.`` in the input
+    (the parser leaves out the spline a species without the label takes from ``PARSEC_CUBIC_SPLINE_DEFAULT``: such
+    an input keeps Andrew Grieder's routines, whose local potential is the spline anyway, with the same energy);
     ``requested_shift``: the ``Grid_Shift`` block of PARSEC 1.5 (``None`` without it), which both grids take.
 
     * :data:`GAMMA_FORCES_FEATURE`: forces of scalar orbitals (spin-polarized or not) at the Gamma point without a
@@ -458,9 +610,12 @@ def bulk_default_features(
       with the space group's translations, half a step off the origin unless ``Ignore_Symmetry``), so the grids
       coincide for symmetric cells too (a cube of a symmorphic group, or one whose translations
       ``adjust_step`` meets with the even count anyway, as the 8-atom diamond cube at the Gamma point, whose
-      operations fail ``symchk``), not only for ``Ignore_Symmetry`` inputs.  Their accelerated path is 2.5-5 times faster there (Si64 molecular dynamics on an A100: 7.6 against
-      41 s; device forces, device Hartree, geometry updates 4-15 times faster) and their forces are the
-      derivative of their energy.
+      operations fail ``symchk``), not only for ``Ignore_Symmetry`` inputs.  Their accelerated path was 2.5-5 times
+      faster there when this default was set (Si64 molecular dynamics on an A100: 7.6 against 41 s); since Andrew
+      Grieder's routines have their own device forces and sectors it is not (first runs on an A100 with the cubic
+      spline, his against theirs: Si64 single point 7.05 / 6.80 against 7.35 / 7.09 s, 6 steps of molecular dynamics
+      14.4 / 14.2 against 16.5 / 16.2 s, Si216 with forces 10.1 / 10.2 against 12.1 / 11.9 s, the same energies).
+      Their forces are the derivative of their energy.
     * :data:`SYMMETRIC_GRID_FEATURE`: a cell on Fortran's general grid whose space group's fractional
       translations change the number of points (``adjust_step``), so that Andrew Grieder's grid (no space group)
       is not Fortran's - in a run that both sets of routines give to the reference solver (k-points other than
@@ -471,10 +626,13 @@ def bulk_default_features(
 
     * their general grid (non-orthogonal lattice vectors, or sides without one common grid spacing) in a scalar
       unpolarized Gamma-point run: the reference CLI against his accelerated oblique path (fcc Si16 on an A100:
-      418 against 15.9 s);
+      418 against 15.9 s; measured when the command line handed every cell on that grid to the reference solver,
+      as it still does under ``PARSEC_GENERAL_GRID_ACCELERATED=off``; the choice is kept since that grid runs on
+      the accelerated driver too, so that no routine set changes under an input);
     * the Gamma point named as a one-point k-point sampling: the reference k-point solver against his
       accelerated Gamma path;
-    * forces on their general grid: their readable local force (0.7-30 s per evaluation against 0.13-1.7 s);
+    * forces on their general grid: their readable local force (0.7-30 s per evaluation against 0.13-1.7 s; the
+      same remark);
     * the forces and ionic loops of spinor orbitals: his are 30-150 times faster per force evaluation.
     """
 
@@ -716,6 +874,8 @@ def _with_kpoints(scalar, blocks) -> bool:
         return "monkhorst_pack_grid" in blocks
     if methods == ["manual"]:
         return "kpoint_list" in blocks or bool(_texts(scalar, "kpoint_file"))
+    if methods == ["generalized"]:
+        return bool(_texts(scalar, "kpoint_min_distance")) or "kpoint_superlattice" in blocks
     return False
 
 
@@ -827,6 +987,8 @@ def _bulk_kpoint_reduction(scalar, blocks) -> bool:
         return "monkhorst_pack_shift" in blocks
     if methods == ["manual"]:
         return "kpoint_list" in blocks or bool(_texts(scalar, "kpoint_file"))
+    if methods == ["generalized"]:
+        return bool(_texts(scalar, "kpoint_min_distance")) or "kpoint_superlattice" in blocks
     return False
 
 
@@ -864,11 +1026,22 @@ def decide_routines(
     if requested is True:
         return RoutineChoice(fortran=True, requested=True)
     start = RoutineChoice(requested=requested)
+    # the symmetry keywords of the sectors choose nothing (PARSEC_SYMMETRY_KEYWORD_ROUTINES=neutral)
+    symmetry_keys = SYMMETRY_KEYWORDS if symmetry_keyword_routines_setting() == "neutral" else frozenset()
+    # nor do the keywords of the files a run reads or writes (PARSEC_FILE_KEYWORD_ROUTINES=neutral)
+    neutral_files = file_keywords_choose_nothing(scalar)
+    file_keys = FILE_KEYWORDS if neutral_files else frozenset()
+    if _ionic(scalar):
+        # the forces and ionic loops of Andrew Grieder's periodic backend write no file of an SCF iteration
+        # (Relaxation/backend.periodic_backend): Save_Intermediate_* keep choosing the Fortran-derived routines there
+        file_keys = file_keys - INTERMEDIATE_FILE_KEYWORDS
+    file_blocks = FILE_BLOCK_KEYS if neutral_files else frozenset()
     unknown = sorted(
         key
         for key in scalar
         if key != KEYWORD
-        and key not in DEFAULT_SPECIES_KEYS | DEFAULT_GLOBAL_KEYS | NEUTRAL_KEYS | SMALL15_SHARED_KEYS
+        and key
+        not in DEFAULT_SPECIES_KEYS | DEFAULT_GLOBAL_KEYS | NEUTRAL_KEYS | SMALL15_SHARED_KEYS | symmetry_keys | file_keys
         # a label written at a value that has no effect chooses nothing (NO_EFFECT)
         and not has_no_effect(key, scalar, blocks)
         # nor one the default routines read for this input (DEFAULT_CONDITIONAL_KEYS)
@@ -879,7 +1052,7 @@ def decide_routines(
         f"{key} = {' / '.join(_texts(scalar, key))}" if key in NO_EFFECT else key for key in unknown
     ]
     unknown += [
-        f"begin {key}" for key in sorted(blocks) if key not in DEFAULT_BLOCK_KEYS | NEUTRAL_BLOCK_KEYS
+        f"begin {key}" for key in sorted(blocks) if key not in DEFAULT_BLOCK_KEYS | NEUTRAL_BLOCK_KEYS | file_blocks
     ]
     if unknown:
         return start.with_reason(
@@ -903,6 +1076,14 @@ __all__ = [
     "DEFAULT_CONDITIONAL_KEYS",
     "DEFAULT_GLOBAL_KEYS",
     "DEFAULT_SPECIES_KEYS",
+    "FILE_BLOCK_KEYS",
+    "FILE_KEYWORDS",
+    "INTERMEDIATE_FILE_KEYWORDS",
+    "FILE_KEYWORD_ROUTINES_ENV",
+    "file_keyword_routines_setting",
+    "OUTSIDE_ATOM_ROUTINES_ENV",
+    "outside_atom_routines_setting",
+    "file_keywords_choose_nothing",
     "KEYWORD",
     "NEUTRAL_BLOCK_KEYS",
     "NEUTRAL_KEYS",
@@ -910,6 +1091,9 @@ __all__ = [
     "NoEffect",
     "has_no_effect",
     "RoutineChoice",
+    "SYMMETRY_KEYWORDS",
+    "SYMMETRY_KEYWORD_ROUTINES_ENV",
     "UseFortranRoutines",
     "decide_routines",
+    "symmetry_keyword_routines_setting",
 ]

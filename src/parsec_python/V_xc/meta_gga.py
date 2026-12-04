@@ -56,6 +56,7 @@ import scipy.sparse as sp
 
 from .ca_lda import XCResult
 from .ca_lda_spin import SpinXCResult, spin_densities_with_core
+from .nuclear_gradient import active_correction, note_flux, recording, share_potentials, spin_shares
 from .pbe import _DENSITY_THRESHOLD, _gga_density
 
 
@@ -304,9 +305,16 @@ def meta_gga_gradient_form(scf_settings) -> tuple[str, str]:
 
     ``PARSEC_META_GGA_GRADIENT=orbital|density`` decides; with ``auto`` the
     orbital form where the functional is smooth across ``tau = tau_W``
-    (:func:`smooth_at_weizsaecker`: SCAN, r2SCAN, TPSS exchange) and the
-    density form where it has a kink there (TPSS-type correlation, an
-    evaluator floored at ``tau_W``).
+    (:func:`smooth_at_weizsaecker`: SCAN, r2SCAN, TPSS exchange); where it
+    has a kink there (TPSS-type correlation, an evaluator floored at
+    ``tau_W``) the orbital form with the edge evaluated on its smooth side
+    under ``PARSEC_META_GGA_WEIZSAECKER_EDGE=auto``
+    (:func:`meta_gga_weizsaecker_edge`) where the grid layer floors the
+    evaluator at ``tau_W`` (``tau_floor = "weizsaecker"``: the edge acts only
+    on that floor) and the loop mixes ``(V, vtau, W)`` jointly
+    (``PARSEC_META_GGA_MIXING=joint``), else the density form, as under
+    ``off`` (a kinked functional without the floor, ``LibXC_Enforce_FHC:
+    .false.``; ``PARSEC_META_GGA_MIXING=output`` or ``linear``).
     """
 
     request = meta_gga_gradient()
@@ -321,6 +329,17 @@ def meta_gga_gradient_form(scf_settings) -> tuple[str, str]:
         _GRADIENT_FORMS[key] = smooth
     if smooth:
         return "orbital", "auto: the functional is smooth across tau = tau_W"
+    from ..SCF.meta_gga import meta_gga_mixing
+
+    if (
+        meta_gga_weizsaecker_edge() == "auto"
+        and tau_floor_options(evaluator)["weizsaecker"]
+        and meta_gga_mixing() == "joint"
+    ):
+        return "orbital", (
+            "auto: the functional has a kink at tau = tau_W; tau >= tau_W holds in this form and its edge is "
+            "evaluated on the smooth side (PARSEC_META_GGA_WEIZSAECKER_EDGE)"
+        )
     return "density", "auto: the functional has a kink at tau = tau_W"
 
 
@@ -451,6 +470,22 @@ class KineticPotentialOperator:
         not see; the eigensolvers' bounds add this one.
         """
 
+        rows = self.spectral_rows()
+        return float(rows.max()) if rows.size else 0.0
+
+    @property
+    def spectral_start_vector(self) -> np.ndarray:
+        """The row sums of :attr:`spectral_margin`: the start vector of the targeted Lanczos bound
+        (``PARSEC_META_GGA_FILTER_BOUND=targeted``, :func:`parsec_python.Eigensolvers.spectral_bounds.orbital_term_margin`)."""
+
+        return self.spectral_rows()
+
+    def spectral_rows(self) -> np.ndarray:
+        """The Gershgorin row sums of the term (see :attr:`spectral_margin`), one per grid point (kept, read-only)."""
+
+        cached = self.__dict__.get("_spectral_rows")
+        if cached is not None:
+            return cached
         size = self.gradient.size
         ones = np.ones(size, dtype=np.float64)
         potential = np.abs(self.kinetic_potential)
@@ -466,7 +501,10 @@ class KineticPotentialOperator:
                 weights = weights + flux
                 total += flux * rows
             total += np.asarray(absolute.T @ weights).ravel()
-        return float(total.max()) if size else 0.0
+        # (the fields of the frozen operator are set once: the margin and the targeted start read the same rows)
+        total.setflags(write=False)
+        object.__setattr__(self, "_spectral_rows", total)
+        return total
 
     def as_sparse(self) -> sp.csr_matrix:
         """The real operator as a sparse matrix (diagnostics; real orbitals only)."""
@@ -505,7 +543,59 @@ def _clamped_count(sigma, density, tau) -> int:
     return int(np.count_nonzero((density > _DENSITY_THRESHOLD) & (sigma > 8.0 * density * tau)))
 
 
-def weizsaecker_floor(xp, density, sigma, tau, *, weizsaecker: bool = True, minimum: float | None = None):
+#: ``PARSEC_META_GGA_WEIZSAECKER_EDGE=auto``: a point of the orbital form at the edge ``tau = tau_W`` is evaluated at
+#: ``tau_W (1 + WEIZSAECKER_EDGE)``, on the smooth side of a functional floored there: 45 units of round-off below
+#: ``z = 1`` (``alpha = (tau - tau_W)/tau_unif`` moves by ``1e-14 tau_W/tau_unif``, 1e-5 in a tail where
+#: ``tau_W = 1e9 tau_unif``).
+WEIZSAECKER_EDGE = 1.0e-14
+#: The relative excess of ``tau_W`` over ``tau`` that counts as round-off of the Cauchy-Schwarz bound of the orbital
+#: form (``tau >= tau_W/(1 + WEIZSAECKER_EDGE_BAND)``); a larger excess (a frozen core density in ``n`` and ``g``,
+#: none in ``tau``) keeps the floor ``tau_W`` with its exact chain rule.
+WEIZSAECKER_EDGE_BAND = 1.0e-8
+
+
+def meta_gga_weizsaecker_edge() -> str:
+    """``PARSEC_META_GGA_WEIZSAECKER_EDGE``: ``auto`` (default) or ``off``.
+
+    A meta-GGA floored at the von Weizsaecker density (``tau_floor = "weizsaecker"``: a functional of
+    ``z = tau_W/tau`` that libxc clamps at ``z = 1``, TPSS-type correlation, or ``fhc=on``) has a kink at
+    ``tau = tau_W``: below the edge ``vtau = -(z/tau) de/dz`` and the ``z`` part of ``vsigma``, at and above it
+    ``vtau = 0``.  Where one orbital carries the density of a channel (all of H2, the tails of every molecule,
+    the one-orbital channels of open shells) every point sits at that edge: in the density form of the gradient
+    (``sigma = |G n|^2``) on either side by the finite-difference error of ``G n`` against ``tau`` of the
+    orbitals, in the orbital form (``g = 2 sum f q G q``) at ``z = 1`` up to round-off (Cauchy-Schwarz,
+    ``|g|^2 <= 8 n tau`` on the grid).  The points change sides between iterations and the loop does not converge
+    (H2 with TPSS: a charge-weighted SRE of 0.04 to 0.3 Ry in 200 iterations, both forms).  ``auto`` takes the
+    orbital form for such a functional under ``PARSEC_META_GGA_GRADIENT=auto`` (:func:`meta_gga_gradient_form`;
+    with ``PARSEC_META_GGA_MIXING=joint``, the form the orbital form takes, and a kinked functional without the
+    floor, ``LibXC_Enforce_FHC: .false.``, keeps the density form) and evaluates its points within round-off of the
+    edge (``tau_W/(1 + 1e-8) <= tau < tau_W (1 + 1e-14)``) at
+    ``tau_W (1 + 1e-14)`` with the derivatives of that side (:func:`weizsaecker_floor`, ``edge``): no perturbation
+    of the orbitals raises ``z`` above 1 in the orbital form, so the derivative there is that of the side
+    ``z < 1``, and the potential is continuous.  A point further above the edge (a frozen core density, which
+    enters ``n`` and ``g`` but not ``tau``) keeps the floor ``tau_W`` with its exact chain rule, as before.
+    ``off``: the density form for such a functional and the floor with its exact chain rule everywhere (the
+    bits of before).
+    """
+
+    from ..fortran_numerics import switch_value
+
+    # (read through switch_value: PARSEC_FORTRAN_NUMERICS=on gives PARSEC 1.5's density gradient, off)
+    value = switch_value("PARSEC_META_GGA_WEIZSAECKER_EDGE", "auto")
+    if value not in ("auto", "off"):
+        raise ValueError("PARSEC_META_GGA_WEIZSAECKER_EDGE must be auto or off")
+    return value
+
+
+def weizsaecker_edge(orbital: bool) -> bool:
+    """Whether a floor at ``tau_W`` of the present call evaluates the edge on its smooth side (the orbital form)."""
+
+    return bool(orbital) and meta_gga_weizsaecker_edge() == "auto"
+
+
+def weizsaecker_floor(
+    xp, density, sigma, tau, *, weizsaecker: bool = True, minimum: float | None = None, edge: bool = False
+):
     """``(tau_eff, below)``: ``tau_eff = max(tau, floor)`` of one channel and which floor acts where.
 
     The floors of the ``tau`` an evaluator sees, which it declares
@@ -520,13 +610,23 @@ def weizsaecker_floor(xp, density, sigma, tau, *, weizsaecker: bool = True, mini
     ``tau_eff``: the energy of a point is never dropped, it is that of the
     regularized input, and :func:`weizsaecker_chain` gives the exact
     derivatives of that energy.  ``below`` holds 1 where ``tau_W`` acts, 2
-    where the minimum acts, 0 elsewhere.
+    where the minimum acts, 0 elsewhere.  ``edge`` (the orbital form under
+    ``PARSEC_META_GGA_WEIZSAECKER_EDGE=auto``, :func:`meta_gga_weizsaecker_edge`):
+    a point within round-off of ``tau_W`` (``tau_W/(1 + WEIZSAECKER_EDGE_BAND)
+    <= tau < tau_W (1 + WEIZSAECKER_EDGE)``) takes ``tau_W (1 + WEIZSAECKER_EDGE)``
+    and ``below`` 3, where :func:`weizsaecker_chain` keeps the derivatives of
+    the evaluator (the side ``z < 1``).
     """
 
     positive = density > _DENSITY_THRESHOLD
     safe = xp.where(positive, density, 1.0)
     floor = xp.where(positive, sigma / (8.0 * safe), 0.0) if weizsaecker else xp.zeros_like(tau)
     code = xp.where(positive & (tau < floor), 1, 0).astype(xp.int8)
+    if edge and weizsaecker:
+        raised = floor * (1.0 + WEIZSAECKER_EDGE)
+        band = positive & (tau < raised) & (tau * (1.0 + WEIZSAECKER_EDGE_BAND) >= floor)
+        code = xp.where(band, 3, code).astype(xp.int8)
+        floor = xp.where(band, raised, floor)
     if minimum is not None:
         absolute = positive & (tau < minimum) & (floor < minimum)
         code = xp.where(absolute, 2, code).astype(xp.int8)
@@ -540,14 +640,48 @@ def weizsaecker_chain(xp, density, sigma, below, vrho, vsigma, vtau):
     Where ``tau_W`` acts: ``d/dn += vtau d(sigma/8n)/dn = -vtau sigma/(8 n^2)``,
     ``d/dsigma += vtau/(8n)``, ``d/dtau = 0``; where the minimum acts
     ``d/dtau = 0``.  ``below`` may also be a boolean mask of the ``tau_W`` floor.
+    Where the edge of the orbital form acts (3) the derivatives stay those of the evaluator.
     """
 
     weizsaecker = below == 1
     safe = xp.where(weizsaecker, density, 1.0)
     vrho = vrho - xp.where(weizsaecker, vtau * sigma / (8.0 * safe * safe), 0.0)
     vsigma = vsigma + xp.where(weizsaecker, vtau / (8.0 * safe), 0.0)
-    vtau = xp.where(below > 0, 0.0, vtau)
+    vtau = xp.where((below > 0) & (below != 3), 0.0, vtau)
     return vrho, vsigma, vtau
+
+
+#: The reduced gradient ``p`` of the two channels below which a non-finite ``vsigma`` of a polarized meta-GGA is zero.
+FLAT_GRADIENT_P = 1.0e-20
+
+
+def guard_flat_vsigma(xp, up, down, s_uu, s_dd, vs_uu, vs_ud, vs_dd):
+    """``(vs_uu, vs_ud, vs_dd)`` with a non-finite value set to zero where both channels are flat.
+
+    libxc 7.1.2's polarized TPSS correlation returns NaN in all three
+    ``vsigma`` (with a finite energy and ``vrho``) where the gradients of the
+    channels are anti-parallel with ``|grad n|^2 = 0``: ``sigma_ud =
+    -sigma_uu = -sigma_dd`` of round-off (1e-35) at a point where the density
+    is flat by symmetry, the atoms of Si at the Gamma point in a spin loop
+    whose channels have become equal.  There the flux ``2 vsigma grad n`` of
+    the potential vanishes with the gradients, so zero is what the derivative
+    adds; the NaN spread to the neighbours and ended the loop.  The arrays
+    come back untouched where every value is finite (the bits of before), and a
+    non-finite value where the reduced gradient ``p = (sigma_uu + sigma_dd) /
+    (4 (3 pi^2)^(2/3) n^(8/3))`` is at least :data:`FLAT_GRADIENT_P` is left
+    as it is.
+    """
+
+    from .scan import _any
+
+    bad = ~(xp.isfinite(vs_uu) & xp.isfinite(vs_ud) & xp.isfinite(vs_dd))
+    if not _any(bad):
+        return vs_uu, vs_ud, vs_dd
+    density = up + down
+    safe = xp.where(density > 1.0e-30, density, 1.0e-30)
+    reduced = (s_uu + s_dd) / (4.0 * (3.0 * np.pi**2) ** (2.0 / 3.0) * safe ** (8.0 / 3.0))
+    flat = bad & (reduced < FLAT_GRADIENT_P)
+    return tuple(xp.where(flat, 0.0, values) for values in (vs_uu, vs_ud, vs_dd))
 
 
 def tau_floor_options(evaluator) -> dict:
@@ -596,16 +730,26 @@ def meta_gga_xc(
             gradients = gradients + gradient.apply(np.asarray(core_density, dtype=np.float64))
     else:
         gradients = gradient.apply(density)
+    # PARSEC_GGA_NUCLEAR_GRADIENT: the exact gradient of the atomic part (the density form; V_xc.nuclear_gradient)
+    nuclear = None if orbital else active_correction(grid)
+    if nuclear is not None:
+        gradients = gradients + nuclear
     sigma = np.einsum("ij,ij->j", gradients, gradients)
     lapl = _laplacian_of(negative_laplacian, density) if _needs(evaluator, "needs_laplacian") else None
     floored = _floored(evaluator) and _needs(evaluator, "needs_tau")
-    given_tau = weizsaecker_floor(np, density, sigma, tau, **tau_floor_options(evaluator)) if floored else (tau, None)
+    given_tau = (
+        weizsaecker_floor(np, density, sigma, tau, **tau_floor_options(evaluator), edge=weizsaecker_edge(orbital))
+        if floored
+        else (tau, None)
+    )
     energy, vrho, vsigma, vtau, vlapl = evaluator.unpolarized(
         density, sigma, given_tau[0] if _needs(evaluator, "needs_tau") else None, lapl
     )
     if floored:
         vrho, vsigma, vtau = weizsaecker_chain(np, density, sigma, given_tau[1], vrho, vsigma, vtau)
     density_potential = gradient.adjoint(2.0 * vsigma[None, :] * gradients)
+    if nuclear is not None:
+        note_flux(grid, 2.0 * vsigma[None, :] * gradients, density_potential)
     potential = vrho if orbital else vrho + density_potential
     if vlapl is not None:
         potential = potential + _laplacian_adjoint(negative_laplacian, vlapl)
@@ -670,6 +814,11 @@ def meta_gga_xc_spin(
     else:
         grad_up = gradient.apply(up)
         grad_down = gradient.apply(down)
+    nuclear = None if orbital else active_correction(grid)
+    if nuclear is not None:
+        w_up, w_down = spin_shares(up, down)
+        grad_up = grad_up + w_up * nuclear
+        grad_down = grad_down + w_down * nuclear
     s_uu = np.einsum("ij,ij->j", grad_up, grad_up)
     s_ud = np.einsum("ij,ij->j", grad_up, grad_down)
     s_dd = np.einsum("ij,ij->j", grad_down, grad_down)
@@ -679,14 +828,16 @@ def meta_gga_xc_spin(
     taus = (tau_up, tau_down) if _needs(evaluator, "needs_tau") else (None, None)
     floored = _floored(evaluator) and _needs(evaluator, "needs_tau")
     if floored:
+        edge = weizsaecker_edge(orbital)
         (floor_up, below_up), (floor_down, below_down) = (
-            weizsaecker_floor(np, up, s_uu, tau_up, **tau_floor_options(evaluator)),
-            weizsaecker_floor(np, down, s_dd, tau_down, **tau_floor_options(evaluator)),
+            weizsaecker_floor(np, up, s_uu, tau_up, **tau_floor_options(evaluator), edge=edge),
+            weizsaecker_floor(np, down, s_dd, tau_down, **tau_floor_options(evaluator), edge=edge),
         )
         taus = (floor_up, floor_down)
     (energy, v_up, v_down, vs_uu, vs_ud, vs_dd, vt_up, vt_down, vl_up, vl_down) = evaluator.polarized(
         up, down, s_uu, s_ud, s_dd, taus[0], taus[1], laplacians[0], laplacians[1]
     )
+    vs_uu, vs_ud, vs_dd = guard_flat_vsigma(np, up, down, s_uu, s_dd, vs_uu, vs_ud, vs_dd)
     if floored:
         v_up, vs_uu, vt_up = weizsaecker_chain(np, up, s_uu, below_up, v_up, vs_uu, vt_up)
         v_down, vs_dd, vt_down = weizsaecker_chain(np, down, s_dd, below_down, v_down, vs_dd, vt_down)
@@ -694,6 +845,14 @@ def meta_gga_xc_spin(
     flux_down = 2.0 * vs_dd[None, :] * grad_down + vs_ud[None, :] * grad_up
     divergence_up = gradient.adjoint(flux_up)
     divergence_down = gradient.adjoint(flux_down)
+    if nuclear is not None:
+        # the local terms of the share n_s / n (V_xc.nuclear_gradient.share_potentials), on the density part
+        extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down)
+        divergence_up = divergence_up + extra_up
+        divergence_down = divergence_down + extra_down
+        if recording(grid):
+            flux = w_up * flux_up + w_down * flux_down
+            note_flux(grid, flux, gradient.adjoint(flux))
     potential_up = v_up if orbital else v_up + divergence_up
     potential_down = v_down if orbital else v_down + divergence_down
     if vl_up is not None:
@@ -913,19 +1072,21 @@ def register_meta_gga_provider(provider) -> None:
 def meta_gga_evaluator(scf_settings):
     """The meta-GGA evaluator of an SCF's settings, ``None`` for a functional without ``tau`` or Laplacian."""
 
+    from .tau_regularization import with_tau_regularization
+
     label = getattr(scf_settings, "xc_functional", None)
     factory = NATIVE_META_GGA_FUNCTIONALS.get(label)
     if factory is not None:
-        return _with_density_cut(factory())
+        return with_tau_regularization(_with_density_cut(factory()), key=label)
     known = _PROVIDED.get(label)
     if known is not None:
-        return _with_density_cut(known)
+        return with_tau_regularization(_with_density_cut(known), key=label)
     for provider in _META_GGA_PROVIDERS:
         evaluator = provider(scf_settings)
         if evaluator is not None and getattr(evaluator, "family", None) == "mgga":
             # One evaluator per label and process (a libxc handle is opened once).
             _PROVIDED[label] = evaluator
-            return _with_density_cut(evaluator)
+            return with_tau_regularization(_with_density_cut(evaluator), key=label)
     return None
 
 
@@ -937,12 +1098,21 @@ def meta_gga_lines(scf_settings) -> list[str]:
         "scan": " meta-GGA, SCAN of Sun, Ruzsinszky and Perdew (PRL 115, 036402 (2015)), native",
     }
     form, reason = meta_gga_gradient_form(scf_settings)
-    return [
+    lines = [
         f" Exchange-Correlation functional is {label}",
         descriptions.get(label, " meta-GGA"),
         " tau from the orbitals; the first iteration with PBE (vtau = 0)",
         f" density gradient: {form} form ({reason})",
     ]
+    from .tau_regularization import TauRegularizedMetaGGA
+
+    evaluator = meta_gga_evaluator(scf_settings)
+    if isinstance(evaluator, TauRegularizedMetaGGA):
+        lines.append(
+            f" a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = {evaluator.epsilon:g} tau_unif"
+            " (PARSEC_META_GGA_TAU_REGULARIZATION)"
+        )
+    return lines
 
 
 def is_meta_gga(scf_settings) -> bool:

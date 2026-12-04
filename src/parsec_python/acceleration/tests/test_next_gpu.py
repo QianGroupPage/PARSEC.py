@@ -491,6 +491,23 @@ class PartitionTests(unittest.TestCase):
         np.testing.assert_array_equal(moved['1'],moved['0'])
         np.testing.assert_allclose(moved['1'],host@c,rtol=0,atol=1e-12)
 
+    def test_the_generalized_first_solve_setting_is_read_when_the_solver_is_built(self):
+        # PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ: on by default (unset or empty too), 0 the QR of before; a value it
+        # does not know stops the whole-grid solver where it is built, before the SCF
+        import importlib
+        chebff_module=importlib.import_module('parsec_python.acceleration.Eigensolvers.chebff')
+        from parsec_python.acceleration.backends.cupy_runtime import CuPySCFEigensolver
+        for value,expected in (('',True),('1',True),('on',True),('0',False),('off',False)):
+            with patch.dict(os.environ,PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=value):
+                self.assertIs(chebff_module._generalized_cycles_requested(),expected)
+                CuPySCFEigensolver(object())
+        with patch.dict(os.environ,{},clear=False):
+            os.environ.pop('PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ',None)
+            self.assertTrue(chebff_module._generalized_cycles_requested())
+        with patch.dict(os.environ,PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ='maybe'):
+            with self.assertRaises(ValueError):
+                CuPySCFEigensolver(object())
+
 @unittest.skipUnless(cupy_available(),'CUDA required')
 class NextDeviceTests(unittest.TestCase):
     def setUp(self):

@@ -37,6 +37,9 @@ from parsec_python.tests.spin_reference import (
     write_case,
 )
 
+# PARSEC 1.5's numbers: its linear tables and tabulated projector tails (parsec_python.tests.parsec15_tables)
+from parsec_python.tests.parsec15_tables import parsec15_tables_module as setUpModule  # noqa: F401, N812
+
 
 def _solve(name: str, backend: str, *, symmetry: str = "auto", extra=()):
     """Prepare and solve one case of the fixture on ``backend``."""
@@ -378,17 +381,42 @@ class SciPyBackendTests(_BackendCases, unittest.TestCase):
                 driver.prepare_single_point(problem, backend=self.backend, mpi_context=context)
 
     def test_mpi_runner_refuses_ionic_steps_of_spin_runs_on_several_ranks(self) -> None:
+        # PARSEC_SPIN_SECTOR_FORCES=off: the rule of before, every forces, relaxation and dynamics run of spin on
+        # several ranks refused; auto: those that keep the sectors run (a cluster whose structure keeps its group).
+        import os
+        from unittest import mock
+
         from parsec_python.acceleration.benchmarks.mpi_full_scf import _refuse_spin_ionic_steps
 
         scf = SimpleNamespace(spin_polarized=True)
-        single = SimpleNamespace(problem=SimpleNamespace(scf=scf), compute_forces=False,
-                                 relaxation=None, molecular_dynamics=None)
-        _refuse_spin_ionic_steps(single, 2)  # a single point is divided among the ranks
-        for changed in (dict(compute_forces=True), dict(relaxation=object()), dict(molecular_dynamics=object())):
-            translation = SimpleNamespace(**{**vars(single), **changed})
-            with self.assertRaisesRegex(ValueError, "spin-polarized calculation are not available on several ranks"):
-                _refuse_spin_ionic_steps(translation, 2)
-            _refuse_spin_ionic_steps(translation, 1)  # one rank (a serial control) is one process
+        single = SimpleNamespace(problem=SimpleNamespace(scf=scf, periodic_cell=None), compute_forces=False,
+                                 relaxation=None, molecular_dynamics=None, ignore_symmetry=False, use_symmetry=True)
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_SECTOR_FORCES": "off"}):
+            _refuse_spin_ionic_steps(single, 2)  # a single point is divided among the ranks
+            for changed in (dict(compute_forces=True), dict(relaxation=object()), dict(molecular_dynamics=object())):
+                translation = SimpleNamespace(**{**vars(single), **changed})
+                with self.assertRaisesRegex(ValueError, "spin-polarized calculation are not available on several ranks"):
+                    _refuse_spin_ionic_steps(translation, 2)
+                _refuse_spin_ionic_steps(translation, 1)  # one rank (a serial control) is one process
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_SECTOR_FORCES": "auto"}):
+            _refuse_spin_ionic_steps(SimpleNamespace(**{**vars(single), "compute_forces": True}), 2)
+            # (since 2026-11-21) the moves without a point group run as one sector of the identity of both channels
+            from parsec_python.acceleration.benchmarks.mpi_full_scf import _spin_moves_without_group
+
+            self.assertFalse(_spin_moves_without_group(single))
+            # a hybrid or a meta-GGA keeps one device per basis in that layout: refused as before
+            for functional in ("is_hybrid", "is_meta_gga"):
+                translation = SimpleNamespace(**{**vars(single), "molecular_dynamics": object(), "problem": SimpleNamespace(
+                    scf=SimpleNamespace(spin_polarized=True, **{functional: True}), periodic_cell=None)})
+                self.assertFalse(_spin_moves_without_group(translation))
+                with self.assertRaisesRegex(ValueError, "molecular dynamics uses no symmetry"):
+                    _refuse_spin_ionic_steps(translation, 2)
+            for changed in (dict(molecular_dynamics=object()), dict(compute_forces=True, ignore_symmetry=True)):
+                translation = SimpleNamespace(**{**vars(single), **changed})
+                with self.subTest(changed=changed):
+                    self.assertTrue(_spin_moves_without_group(translation))
+                    _refuse_spin_ionic_steps(translation, 2)
+                    _refuse_spin_ionic_steps(translation, 1)
 
 
 @unittest.skipUnless(native_available(), "native extension is unavailable")
@@ -422,7 +450,9 @@ class CuPyBackendTests(_BackendCases, unittest.TestCase):
                 self.assertIn("sectors", details["spin_symmetry_sectors"])
             else:
                 self.assertTrue(details["orbital_symmetry"].startswith("full grid (spin-polarized"))
-                self.assertIn("local spin density", details["xc_implementation"])
+                # (the device spin CA-LDA of a cluster since 2026-11-28; "vectorized NumPy CA/PZ local spin density"
+                # under PARSEC_DEVICE_SPIN_XC_CLUSTERS=off, test_cluster_spin_xc.py)
+                self.assertEqual(details["xc_implementation"], "CuPy float64 spin-polarized CA-LDA")
                 self.assertIsNone(system.scalar_field_adapter)
             totals[mode] = result.energies.total
         _, plain_system, plain = _solve("h2o_nospin_ca", self.backend)

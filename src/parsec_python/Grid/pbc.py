@@ -19,6 +19,7 @@ Two sets of routines build them (``PeriodicGridSettings.fortran_routines``, the 
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -29,6 +30,12 @@ from .cell import is_diagonal_lattice
 
 #: ``parsec_tol`` of PARSEC 1.5 (``math/const.F90:36``), the slack of the exit test of ``adjust_step``.
 _PARSEC_TOL = 1.0e-15
+
+#: Relative slack of the last attempt of :func:`adjusted_steps`, for a loop that does not settle with
+#: ``parsec_tol`` alone: a translation off its fraction by round-off (positions written 4.401000000000001 and
+#: 11.999000000000001 give ``0.025 + 1.3e-16`` of a 16 bohr side) makes the commensurate step ``x L`` and ``L/n``
+#: differ by a few units of the last place, more than ``1e-15`` of a step near 1 bohr, in every pass.
+_ROUND_OFF_SETTLE = 1.0e-12
 
 
 @dataclass(frozen=True)
@@ -273,6 +280,66 @@ def _commensurate_step(length: float, stepin: float, taus: tuple[float, ...], ma
     return step
 
 
+def _simple_fraction(value: float) -> float:
+    """``value`` as the simplest fraction ``p/q`` (``q <= 48``) where it lies within round-off (``1e-14``) of one, else
+    ``value`` (the deviations :func:`parsec_python.Grid.space_group.snapped_translation` keeps)."""
+
+    from .space_group import TRANSLATION_DENOMINATORS, TRANSLATION_ROUND_OFF
+
+    for denominator in range(1, TRANSLATION_DENOMINATORS + 1):
+        fraction = math.floor(value * denominator + 0.5) / denominator
+        if abs(value - fraction) <= TRANSLATION_ROUND_OFF:
+            return fraction
+    return value
+
+
+def _step_passes(
+    lengths: list[float],
+    spacing: float,
+    taus: list[tuple[float, ...]],
+    maximum: int,
+    passes: int,
+    relative: float,
+) -> tuple[list[int], list[float]] | None:
+    """The passes of :func:`adjusted_steps`: ``(points, steps)``, or ``None`` where they do not settle.
+
+    ``relative = 0`` is PARSEC 1.5's loop (both tests with ``parsec_tol``); a positive ``relative`` widens both
+    tests to ``relative`` times the step, and a step within it of ``L/n`` takes ``L/n``.
+    """
+
+    steps = [spacing] * len(lengths)
+    points = [0] * len(lengths)
+    stepin = spacing
+    for _ in range(passes):
+        hold = stepin
+        for axis, length in enumerate(lengths):
+            step = _commensurate_step(length, stepin, taus[axis], maximum)
+            if step is not None:
+                steps[axis] = step
+            elif not taus[axis]:
+                raise ValueError(
+                    f"a lattice vector of {length:.6g} bohr is shorter than two grid "
+                    f"spacings of {stepin:.6g} bohr; PARSEC needs an even number of "
+                    "points along every lattice direction"
+                )
+        stepin = min(steps)
+        settled = abs(hold - stepin) < max(_PARSEC_TOL, relative * stepin)
+        for axis, length in enumerate(lengths):
+            count = int(np.floor(length / steps[axis] + 0.5))
+            if count == 0:
+                count = int(np.ceil(length / steps[axis]))
+            points[axis] = count
+            fitted = length / float(count)
+            deviation = abs(steps[axis] - fitted)
+            if deviation > _PARSEC_TOL:
+                if deviation > relative * fitted:
+                    settled = False
+                steps[axis] = fitted
+        if settled:
+            return points, steps
+    return None
+
+
 def adjusted_steps(
     lengths,
     spacing: float,
@@ -308,8 +375,16 @@ def adjusted_steps(
     The slack ``1e-15`` (``parsec_tol``) of the exit test is PARSEC 1.5's (``inipbc.f90:586-588``): a side that is
     an even multiple of ``h`` up to round-off keeps that number of points (9.6 bohr at ``h = 0.4``: 24, where the
     test without it, the previous Fortran tree's, gave 22 because ``1/24`` is a rounding below ``0.4/9.6``).
-    Raises ``ValueError`` where a side is shorter than two steps (Fortran would make one point) or the loop does
-    not settle within ``passes`` passes.
+
+    A loop that does not settle within ``passes`` passes (PARSEC 1.5's ``do while`` has no end there): a translation
+    that lies a rounding off its fraction (an atom pair at 4.401000000000001 and 11.999000000000001 of a 16 bohr side
+    swapped by a mirror, ``0.025 + 1.3e-16``) gives a commensurate step ``x L`` a few units of the last place from
+    ``L/n`` in every pass.  The loop then runs again with every translation within ``1e-14`` of a fraction ``p/q``
+    (``q <= 48``, :func:`_simple_fraction`) taken as that fraction, the translations of the rounded input, and gives
+    its counts and steps where that loop settles; what still does not settle (a translation near no such fraction)
+    runs once more with the relative slack ``1e-12`` in both tests, a step within it of ``L/n`` taking ``L/n``, whose
+    counts can differ from those of a rounded input.  Every input that settles in the first loop keeps its bits.
+    Raises ``ValueError`` where a side is shorter than two steps (Fortran would make one point) or nothing settles.
     """
 
     lengths = [float(value) for value in lengths]
@@ -317,36 +392,18 @@ def adjusted_steps(
     taus = [tuple(float(value) for value in entry) for entry in (translations or [()] * len(lengths))]
     if len(taus) != len(lengths):
         raise ValueError("one set of translations per periodic direction")
-    steps = [spacing] * len(lengths)
-    points = [0] * len(lengths)
-    stepin = spacing
-    for _ in range(passes):
-        hold = stepin
-        for axis, length in enumerate(lengths):
-            step = _commensurate_step(length, stepin, taus[axis], maximum)
-            if step is not None:
-                steps[axis] = step
-            elif not taus[axis]:
-                raise ValueError(
-                    f"a lattice vector of {length:.6g} bohr is shorter than two grid "
-                    f"spacings of {stepin:.6g} bohr; PARSEC needs an even number of "
-                    "points along every lattice direction"
-                )
-        stepin = min(steps)
-        settled = abs(hold - stepin) < _PARSEC_TOL
-        for axis, length in enumerate(lengths):
-            count = int(np.floor(length / steps[axis] + 0.5))
-            if count == 0:
-                count = int(np.ceil(length / steps[axis]))
-            points[axis] = count
-            fitted = length / float(count)
-            if abs(steps[axis] - fitted) > _PARSEC_TOL:
-                settled = False
-                steps[axis] = fitted
-        if settled:
-            break
-    else:
+    settled = _step_passes(lengths, spacing, taus, maximum, passes, 0.0)
+    if settled is None:
+        # the translations within round-off of a simple fraction as that fraction (those of the rounded input), PARSEC
+        # 1.5's loop again; then the relative slack for what still does not settle
+        exact = [tuple(_simple_fraction(value) for value in entry) for entry in taus]
+        if exact != taus:
+            settled = _step_passes(lengths, spacing, exact, maximum, passes, 0.0)
+        if settled is None:
+            settled = _step_passes(lengths, spacing, exact, maximum, passes, _ROUND_OFF_SETTLE)
+    if settled is None:
         raise ValueError(f"PARSEC's grid steps along {lengths} at {spacing:.6g} bohr do not settle")
+    points, steps = settled
     for axis, length in enumerate(lengths):
         if points[axis] < 2:
             raise ValueError(

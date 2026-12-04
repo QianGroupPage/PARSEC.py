@@ -34,6 +34,7 @@ in Rydberg, like every energy of the solver.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from time import perf_counter
 from typing import Callable, Sequence
 
@@ -42,14 +43,94 @@ import scipy.sparse as sp
 
 from ..Grid import RealSpaceGrid
 from ..models import HartreeSettings
+from ..Occupations.fermi_dirac import FERMI_COUNT_TOLERANCE
 
 
 # An orbital whose occupation is below this bound is not occupied: with the
 # Coulomb integrals of valence orbitals (below a few Hartree) it would change
-# the exchange energy by less than 1e-11 Hartree.
+# the exchange energy by less than 1e-11 Hartree.  The cut of
+# ``PARSEC_EXCHANGE_OCCUPATION_CUT=off``; :func:`exchange_occupation_threshold`
+# gives the cut in force.
 OCCUPATION_THRESHOLD = 1.0e-12
 # Occupations this close to zero or one count as integers in the report.
 FRACTIONAL_TOLERANCE = 1.0e-8
+
+#: ``PARSEC_EXCHANGE_OCCUPATION_CUT``: ``on`` (default) leaves out of the exact
+#: exchange (energy, Fock and ACE operators, of clusters, cells and k-points)
+#: every orbital whose occupation does not exceed the electron-count tolerance
+#: of the Fermi-level search, ``FERMI_COUNT_TOLERANCE`` (1e-10, ``small`` of
+#: PARSEC 1.5's ``flevel.f90``).  In a gap that bisection stops at the first
+#: level whose count is within the tolerance, so the empty levels keep
+#: occupations anywhere between zero and about 1e-10 that the search does not
+#: resolve (under ``PARSEC_FERMI_GAP_ROOT=off``; its default places the level
+#: at the root of the count, where the lowest empty level holds about
+#: ``exp(-gap/2kT)``: above 1e-10 in a gap narrower than about 46 kT, below
+#: 1e-12 in one wider than about 55 kT); each
+#: such orbital adds a Poisson solve per occupied orbital and changes the
+#: energy by less than 1e-10 Ry.  ``off``: the cut :data:`OCCUPATION_THRESHOLD`
+#: (1e-12), as before.
+EXCHANGE_OCCUPATION_CUT_ENV = "PARSEC_EXCHANGE_OCCUPATION_CUT"
+
+
+def exchange_occupation_cut_setting() -> str:
+    """``on`` (default) or ``off``, from ``PARSEC_EXCHANGE_OCCUPATION_CUT``; another value is an error."""
+
+    value = os.environ.get(EXCHANGE_OCCUPATION_CUT_ENV, "on").strip().lower() or "on"
+    if value not in ("on", "off"):
+        raise ValueError(f"{EXCHANGE_OCCUPATION_CUT_ENV} must be on or off, got {value!r}")
+    return value
+
+
+#: The interpolated pair densities of the device Fock loop (``acceleration/Hamiltonian/exchange_isdf.py``):
+#: ``off`` (default), ``on`` (:data:`ISDF_DEFAULT_RANK` points per electron) or the rank ``c``.
+ISDF_SETTING = "PARSEC_FOCK_ISDF"
+ISDF_DEFAULT_RANK = 12.0
+
+
+#: The columns of the ACE of the interpolated exchange (``acceleration/Hamiltonian/exchange_isdf.py``): ``auto``
+#: (default) the occupied states and the lowest empty ones of each sector, ``all`` every column, as before.
+ISDF_ACE_SETTING = "PARSEC_FOCK_ISDF_ACE"
+
+
+def isdf_ace_setting() -> str:
+    """``PARSEC_FOCK_ISDF_ACE``: ``auto`` (default) or ``all``; another value is an error."""
+
+    value = os.environ.get(ISDF_ACE_SETTING, "auto").strip().lower() or "auto"
+    if value not in ("auto", "all"):
+        raise ValueError(f"{ISDF_ACE_SETTING} must be auto or all, got {value!r}")
+    return value
+
+
+def fock_isdf_setting() -> float | None:
+    """``PARSEC_FOCK_ISDF``: ``None`` for ``off`` (the default), else the rank ``c`` (``on``: :data:`ISDF_DEFAULT_RANK`);
+    another value is an error.  ``PARSEC_FOCK_ISDF_ACE`` is read and checked here too (:func:`isdf_ace_setting`)."""
+
+    import math
+
+    isdf_ace_setting()
+    raw = os.environ.get(ISDF_SETTING, "off").strip().lower() or "off"
+    if raw == "off":
+        return None
+    if raw == "on":
+        return float(ISDF_DEFAULT_RANK)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{ISDF_SETTING} must be off, on or a positive number of points per electron, not {raw!r}")
+    return value
+
+
+def exchange_occupation_threshold() -> float:
+    """The occupation an orbital must exceed to take part in the exact exchange.
+
+    ``FERMI_COUNT_TOLERANCE`` (1e-10) with ``PARSEC_EXCHANGE_OCCUPATION_CUT=on``
+    (default), :data:`OCCUPATION_THRESHOLD` (1e-12) with ``off``.  The same
+    bound applies to an occupation that carries a k-point or sector weight.
+    """
+
+    return FERMI_COUNT_TOLERANCE if exchange_occupation_cut_setting() == "on" else OCCUPATION_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -77,14 +158,17 @@ class ExactExchangeResult:
 
 def occupied_columns(
     occupations: np.ndarray,
-    threshold: float = OCCUPATION_THRESHOLD,
+    threshold: float | None = None,
 ) -> np.ndarray:
     """Return the indices of the orbitals that carry electrons.
 
     Occupations must lie in ``[0, 1]`` (one is a doubly occupied orbital);
-    anything else is refused rather than clipped.
+    anything else is refused rather than clipped.  ``threshold`` ``None``:
+    :func:`exchange_occupation_threshold`.
     """
 
+    if threshold is None:
+        threshold = exchange_occupation_threshold()
     occupations = np.asarray(occupations, dtype=np.float64)
     if occupations.ndim != 1:
         raise ValueError("occupations must be a one-dimensional array")
@@ -105,7 +189,7 @@ def exact_exchange_energy(
     volume_element: float,
     solve_pair_potential: Callable[[np.ndarray], object],
     *,
-    occupation_threshold: float = OCCUPATION_THRESHOLD,
+    occupation_threshold: float | None = None,
     progress: Callable[[int, int, float], None] | None = None,
 ) -> ExactExchangeResult:
     """Accumulate ``-sum_ij f_i f_j (ij|ij)`` over the occupied orbitals.
@@ -127,6 +211,9 @@ def exact_exchange_energy(
         :class:`parsec_python.Hartree.HartreeResult`).  It must be linear in
         ``rho``: a solver that adds a static term to its boundary values,
         such as the atomic tail of the total density, is not one.
+    occupation_threshold
+        The occupation an orbital must exceed to enter; ``None``:
+        :func:`exchange_occupation_threshold`.
     progress
         Optional ``progress(done, total, seconds)`` called after each solve.
     """
@@ -210,7 +297,7 @@ def spin_exact_exchange_energy(
     volume_element: float,
     solve_pair_potential: Callable[[np.ndarray], object],
     *,
-    occupation_threshold: float = OCCUPATION_THRESHOLD,
+    occupation_threshold: float | None = None,
     progress: Callable[[int, int, float], None] | None = None,
 ) -> ExactExchangeResult:
     """Exact exchange energy of the orbitals of two spin channels.
@@ -232,6 +319,8 @@ def spin_exact_exchange_energy(
 
     if len(wavefunctions) != 2 or len(occupations) != 2:
         raise ValueError("the orbitals and occupations of two spin channels are needed")
+    if occupation_threshold is None:
+        occupation_threshold = exchange_occupation_threshold()
     started = perf_counter()
     pair_counts = []
     for channel_occupations in occupations:
@@ -307,10 +396,13 @@ def reference_pair_poisson(
 
 
 __all__ = [
+    "EXCHANGE_OCCUPATION_CUT_ENV",
     "FRACTIONAL_TOLERANCE",
     "OCCUPATION_THRESHOLD",
     "ExactExchangeResult",
     "exact_exchange_energy",
+    "exchange_occupation_cut_setting",
+    "exchange_occupation_threshold",
     "occupied_columns",
     "pair_hartree_settings",
     "reference_pair_poisson",

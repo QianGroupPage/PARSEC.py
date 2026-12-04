@@ -13,9 +13,12 @@ where ``grad`` is the gradient with respect to the electron coordinate.  For
 
 ``grad beta = w(|d|)*grad Y + w'(|d|)*Y*d/|d|``.
 
-The radial derivative ``w'`` is the table ``dvw`` of ``pseudo.f90``.  Both
-overlaps are plain sums over the grid because orbitals and projectors carry
-the factor ``sqrt(dV)``.
+The radial derivative ``w'`` is the table ``dvw`` of ``pseudo.f90`` (for a
+species with ``Cubic_Spline`` the derivative of the spline; under
+``PARSEC_LINEAR_TABLE_SLOPES=interpolant`` the slope of the linear
+interpolant of ``w`` that the projectors sample).  Both overlaps are plain
+sums over the grid because orbitals and projectors carry the factor
+``sqrt(dV)``.
 """
 
 from __future__ import annotations
@@ -30,7 +33,10 @@ from ..Grid import RealSpaceGrid
 from ..models import Atom, SpeciesPotential
 from ..Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
 from ..Pseudopotential.radial_derivatives import (
+    linear_projector_slope,
+    linear_slope_setting,
     radial_projector_with_derivative,
+    separable_channel_slopes,
     spline_derivative,
 )
 from ..V_ion import NonlocalProjectorOperator
@@ -42,6 +48,8 @@ def real_harmonics_with_gradients(
     angular_momentum: int,
     directions: np.ndarray,
     inverse_radius: np.ndarray,
+    *,
+    inside: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Real harmonics and their Cartesian gradients through ``l = 3``.
 
@@ -56,6 +64,10 @@ def real_harmonics_with_gradients(
     ``grad P = (dP/du - u*(u . dP/du))/|d|``,
 
     which is what ``ylm_real`` of ``nonloc.F90`` writes out term by term.
+
+    ``inside`` (optional mask): points whose ``directions`` are ``d/c`` with a
+    fixed centre radius ``c`` (``inverse_radius`` ``1/c``) take the gradient
+    of ``P(d/c)`` itself, ``dP/du / c``, without the radial projection.
     """
 
     unit = np.asarray(directions, dtype=np.float64)
@@ -124,6 +136,8 @@ def real_harmonics_with_gradients(
     for column, slope in enumerate(slopes):
         polynomial_gradient = np.column_stack(slope)
         radial_part = np.einsum("ij,ij->i", unit, polynomial_gradient)
+        if inside is not None:
+            radial_part = np.where(inside, 0.0, radial_part)
         gradients[:, column, :] = (
             polynomial_gradient - radial_part[:, None] * unit
         ) * inverse[:, None]
@@ -193,8 +207,11 @@ def build_nonlocal_projector_gradients(
 
     The loops, column order, support radius and radial interpolation are
     those of :func:`parsec_python.V_ion.build_nonlocal_projectors` for an
-    isolated system.  As in ``nonloc.F90``, a distance below the first radial
-    sample is replaced by that sample, also in the direction ``d/|d|``.
+    isolated system.  A distance below the first radial sample is replaced
+    by that sample, also in the direction ``d/|d|``, as in ``nonloc.F90``
+    (``PARSEC_PROJECTOR_CENTER=tip`` and ``off``); under ``auto``, the default,
+    a distance below 3e-3 bohr is replaced by that distance
+    (:func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance`).
     With ``Double_Grid_Order > 1`` the gradients are averaged over the double
     grid as the projectors are (:func:`double_grid_projector_gradients`).
 
@@ -210,6 +227,8 @@ def build_nonlocal_projector_gradients(
         return double_grid_projector_gradients(
             grid, atoms, potentials, specifications, order=order, atom_indices=atom_indices
         )
+    center_setting = _ionic.projector_center_setting()
+    slopes = linear_slope_setting()
     rows: list[np.ndarray] = []
     columns: list[np.ndarray] = []
     values: tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]] = ([], [], [])
@@ -217,7 +236,8 @@ def build_nonlocal_projector_gradients(
     labels: list[tuple[int, int, int]] = []
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
-    tables: dict[tuple[str, int], tuple] = {}
+    tables: dict[tuple[str, object], tuple] = {}
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index in _selected_atoms(atoms, atom_indices):
         atom = atoms[atom_index]
@@ -233,19 +253,18 @@ def build_nonlocal_projector_gradients(
         support = radius <= support_radius
         support_rows = box_rows[support]
         relative = relative[support]
-        clamped = np.maximum(radius[support], potential.radii[0])
+        clamped = _ionic.projector_gradient_clamp(radius[support], potential, center_setting)
         inverse = 1.0 / clamped
         unit = relative * inverse[:, None]
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
             # The radial tables belong to the species, not to the atom.
-            key = (atom.symbol, angular_momentum)
+            key = (atom.symbol, channel.key)
             if key not in tables:
-                radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                    potential, angular_momentum, local_l
-                )
+                radial_grid, radial_slope, sign = channel.table, channel_slope, channel.sign
                 spline = (
                     ParsecRadialSpline.from_positive_grid(
                         potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -260,14 +279,14 @@ def build_nonlocal_projector_gradients(
                 slope = spline_derivative(spline, clamped)
             else:
                 radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
-                slope = np.interp(clamped, potential.radii, radial_slope, right=0.0)
+                slope = linear_projector_slope(clamped, potential.radii, radial_grid, radial_slope, slopes)
 
             harmonics, harmonic_gradients = real_harmonics_with_gradients(
                 angular_momentum, unit, inverse
             )
             for harmonic_index in range(2 * angular_momentum + 1):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
                 gradient = sqrt_dv * (
                     radial[:, None] * harmonic_gradients[:, harmonic_index, :]
                     + (slope * harmonics[:, harmonic_index])[:, None] * unit
@@ -310,7 +329,8 @@ def double_grid_projector_gradients(
     ``nonloc.F90:544-568``: every fine point of a coarse point that lies
     within the projector radius adds ``w(dx) w(dy) w(dz)`` times
     ``w(|d|)*grad Y + w'(|d|)*Y*d/|d|``, with ``|d|`` clamped below to the
-    first radial sample.  The coarse points and the column order are those of
+    first radial sample (``PARSEC_PROJECTOR_CENTER=tip`` and ``off``) or to
+    3e-3 bohr (``auto``).  The coarse points and the column order are those of
     :func:`parsec_python.V_ion.double_grid.build_double_grid_projectors`;
     ``order = 1`` gives :func:`build_nonlocal_projector_gradients` exactly;
     ``atom_indices`` selects atoms as there.
@@ -318,6 +338,8 @@ def double_grid_projector_gradients(
 
     from ..V_ion.double_grid import double_grid_support
 
+    center_setting = _ionic.projector_center_setting()
+    slopes = linear_slope_setting()
     rows: list[np.ndarray] = []
     columns: list[np.ndarray] = []
     values: tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]] = ([], [], [])
@@ -341,7 +363,7 @@ def double_grid_projector_gradients(
         )
         points, fine = support.radius.shape
         relative = support.relative.reshape(-1, 3)
-        clamped = np.maximum(support.radius.reshape(-1), potential.radii[0])
+        clamped = _ionic.projector_gradient_clamp(support.radius.reshape(-1), potential, center_setting)
         inverse = 1.0 / clamped
         unit = relative * inverse[:, None]
 
@@ -367,7 +389,7 @@ def double_grid_projector_gradients(
                 slope = spline_derivative(spline, clamped)
             else:
                 radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
-                slope = np.interp(clamped, potential.radii, radial_slope, right=0.0)
+                slope = linear_projector_slope(clamped, potential.radii, radial_grid, radial_slope, slopes)
             harmonics, harmonic_gradients = real_harmonics_with_gradients(
                 angular_momentum, unit, inverse
             )
@@ -405,11 +427,12 @@ def double_grid_projector_gradients(
     )
 
 
-# Below this distance (bohr) from an atom the radial gradient of a projector is taken at this distance.  The first samples of
-# a POTRE table (r from 1e-6 bohr on) are rounding noise: u_l(r)/r flattens to a constant there instead of growing as r**l,
-# and ``nonloc.F90``'s replacement of a shorter distance by the first sample then multiplies noise by 1/r for the
-# gradient of the grid point of an atom that sits on a grid point (a p projector's gradient there came out 3 times
-# too large at 1e-4 bohr and 800 times at the first sample).  From 1e-3 bohr the tables are smooth.
+# Under ``PARSEC_PROJECTOR_CENTER=tip`` and ``off``: below this distance (bohr) from an atom the radial gradient of a projector
+# is taken at this distance.  The first samples of a POTRE table (r from 1e-6 bohr on) are rounding noise: u_l(r)/r flattens to
+# a constant there instead of growing as r**l, and ``nonloc.F90``'s replacement of a shorter distance by the first sample then
+# multiplies noise by 1/r for the gradient of the grid point of an atom that sits on a grid point (a p projector's gradient
+# there came out 3 times too large at 1e-4 bohr and 19 times at the first sample).  ``auto`` takes the distance
+# :data:`parsec_python.V_ion.ionic_potential.PROJECTOR_GRADIENT_FLOOR`, which covers the FHI tables as well.
 _PROJECTOR_GRADIENT_FLOOR = 1.0e-3
 
 
@@ -433,19 +456,30 @@ def build_periodic_projector_gradients(
     ``F_a = 4 sum_k w_k sum_n f_n sum_q s_q Re[conj(<beta_q|u_n>) <G_q|u_n>]``.
 
     The images, support radius, radial interpolation (spline or PARSEC's table) and column order are those of the
-    projector builder; with ``k_point=None`` the columns are real (the Gamma point).  Within
-    ``_PROJECTOR_GRADIENT_FLOOR`` of an atom the gradient is evaluated at that distance (see there).
+    projector builder; with ``k_point=None`` the columns are real (the Gamma point).  Under
+    ``PARSEC_PROJECTOR_CENTER=auto`` the gradient within 3e-3 bohr of an atom is evaluated at that distance
+    (:func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance`): the slope of the energy over the steps
+    of a relaxation.  ``off``: within ``_PROJECTOR_GRADIENT_FLOOR`` (1e-3 bohr) at that distance.  ``tip``: the same,
+    except that the points within the first radial sample ``rs(2)`` take ``w(rs(2)) dP/du / rs(2)``, the derivative of
+    the projector ``w(rs(2)) P(d/rs(2))`` for displacements within ``rs(2)`` only (19 times that slope for the p
+    channel of a POTRE table).
     ``atom_indices`` builds the columns of those atoms only, in the order given and labelled with their index in
     ``atoms``: the columns of the whole build with these labels, bit for bit (the representative atoms of the
     symmetry sectors of a cell).  ``None`` builds every atom.
 
-    Known limitation: the projector of an atom that sits exactly on a grid point has no defined value at that point
-    (the direction of a zero displacement; the harmonics of ``l >= 2`` evaluate to nonzero constants there), so the
-    nonlocal energy has a small jump as the atom crosses the grid point.  The force is the derivative of the energy at
-    the point, not of its smooth neighbours: for a hydrogen pair on a 0.7 bohr grid they differ by about 3 %.
+    Known limitation under ``PARSEC_PROJECTOR_CENTER=off``: the projector of an atom that sits exactly on a grid point
+    has no defined value at that point (the direction of a zero displacement; the harmonics of ``l >= 2`` evaluate to
+    nonzero constants there), so the nonlocal energy has a small jump as the atom crosses the grid point.  The force
+    is the derivative of the energy at the point, not of its smooth neighbours: for a hydrogen pair on a 0.7 bohr grid
+    they differ by about 3 %.  Under ``auto`` the projector is continuous there (``w(rs(2)) P(d/rs(2))``).
     """
 
     complex_valued = k_point is not None
+    # PARSEC_PROJECTOR_CENTER (V_ion.ionic_potential.projector_center_setting): auto evaluates the gradient of every
+    # point within 3e-3 bohr at that distance, off within 1e-3 bohr; tip as off, with the value nonloc.F90 forms within
+    # rs(2)
+    center_setting = _ionic.projector_center_setting()
+    slopes = linear_slope_setting()
     value_dtype = complex if complex_valued else float
     k_point = None if k_point is None else np.asarray(k_point, dtype=float)
     lattice_vectors = np.asarray(lattice_vectors, dtype=float)
@@ -456,7 +490,8 @@ def build_periodic_projector_gradients(
     labels: list[tuple[int, int, int]] = []
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
-    tables: dict[tuple[str, int], tuple] = {}
+    tables: dict[tuple[str, object], tuple] = {}
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index in _selected_atoms(atoms, atom_indices):
         atom = atoms[atom_index]
@@ -476,20 +511,35 @@ def build_periodic_projector_gradients(
                 if k_point is None
                 else np.exp(-1j * ((grid.coordinates[support_rows] - translation) @ k_point))
             )
-            clamped = np.maximum(radius, max(potential.radii[0], _PROJECTOR_GRADIENT_FLOOR))
+            rule = _ionic.projector_gradient_rule(potential, center_setting)
+            clamped = (
+                _ionic.projector_gradient_distance(radius, potential)
+                if rule == "floor"
+                else np.maximum(radius, max(potential.radii[0], _PROJECTOR_GRADIENT_FLOOR))
+            )
+            inside = None
+            if rule == "tip":
+                # Within rs(2) the projector is w(rs(2)) P(d/rs(2)) (nonloc.F90's rnorm): the value nonloc.F90 forms
+                # there is w(rs(2)) dP/du / rs(2), with no radial slope.  It is the derivative of that projector for
+                # displacements within rs(2) only; the table is flat there, so it is about 19 times the slope of the
+                # energy over a larger step of a p channel on a POTRE table, which auto gives.
+                center = float(potential.radii[0])
+                near = radius < center
+                if np.any(near):
+                    clamped = np.where(near, center, clamped)
+                    inside = near
             inverse = 1.0 / clamped
-            images.append((support_rows, relative * inverse[:, None], clamped, inverse, phase))
+            images.append((support_rows, relative * inverse[:, None], clamped, inverse, phase, inside))
         if not images:
             continue
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            key = (atom.symbol, angular_momentum)
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
+            key = (atom.symbol, channel.key)
             if key not in tables:
-                radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                    potential, angular_momentum, local_l
-                )
+                radial_grid, radial_slope, sign = channel.table, channel_slope, channel.sign
                 spline = (
                     ParsecRadialSpline.from_positive_grid(
                         potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -503,16 +553,20 @@ def build_periodic_projector_gradients(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
 
-            for support_rows, unit, clamped, inverse, phase in images:
+            for support_rows, unit, clamped, inverse, phase, inside in images:
                 if spline is not None:
                     radial = spline(clamped)
                     slope = spline_derivative(spline, clamped)
                 else:
                     radial = np.interp(clamped, potential.radii, radial_grid, right=0.0)
-                    slope = np.interp(clamped, potential.radii, radial_slope, right=0.0)
-                harmonics, harmonic_gradients = real_harmonics_with_gradients(angular_momentum, unit, inverse)
+                    slope = linear_projector_slope(clamped, potential.radii, radial_grid, radial_slope, slopes)
+                if inside is not None:
+                    slope = np.where(inside, 0.0, slope)
+                harmonics, harmonic_gradients = real_harmonics_with_gradients(
+                    angular_momentum, unit, inverse, inside=inside
+                )
                 for harmonic_index, target in enumerate(channel_columns):
                     scale = sqrt_dv if k_point is None else (phase * sqrt_dv)[:, None]
                     gradient = scale * (

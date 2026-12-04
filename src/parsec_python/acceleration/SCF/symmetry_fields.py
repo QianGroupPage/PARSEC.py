@@ -22,6 +22,7 @@ import numpy as np
 
 from parsec_python.Mixer import make_mixer
 from parsec_python.Mixer.anderson import safeguard_anderson_candidate
+from parsec_python.Mixer.anderson_schedule import anderson_schedule, weighted_norm
 from parsec_python.models import CorrectedEnergyBreakdown, EnergyBreakdown, MixingSettings
 
 from ..Symmetry.axis_reflection import AxisReflectionReduction
@@ -49,6 +50,41 @@ def scf_buffers_requested() -> bool:
         "no",
         "off",
     }
+
+
+_INPUT_GROUP_AVERAGE_SWITCH = "PARSEC_SECTOR_INPUT_GROUP_AVERAGE"
+
+
+def sector_input_group_average_setting() -> str:
+    """``PARSEC_SECTOR_INPUT_GROUP_AVERAGE``: ``auto`` (the default since 2026-11-19) or ``off``.
+
+    The weighted sectors of a subgroup ``H`` of the point group ``G``
+    (:class:`..Symmetry.axis_reflection.PointGroupReduction`) count the
+    partners of a level of ``G`` with weights, which assumes a Hamiltonian
+    invariant under all of ``G``.  The full-grid fields that enter the SCF
+    from outside (the local ionic potential, the start density of SAD, ML,
+    ``Initial_Density`` or ``Restart_Run``, the core density, and the fields
+    of a full-grid evaluator) are reduced to one value per orbit by the
+    orbit average.  ``auto`` averages such a field over the orbits of ``H``
+    and then over the cosets of ``G`` (``PointGroupReduction.symmetrize_values``),
+    so that a structure accepted within ``PARSEC_SYMMETRY_ATOM_TOLERANCE``
+    solves the Hamiltonian averaged over ``G``; for atoms that are images in
+    every bit the fields change by round-off only.  ``off`` keeps the
+    average over ``H`` alone, bit for bit as before.  Reductions without
+    cosets (abelian sectors, k-point little groups) are not touched.
+    """
+
+    value = os.environ.get(_INPUT_GROUP_AVERAGE_SWITCH, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{_INPUT_GROUP_AVERAGE_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def group_average_applies(reduction) -> bool:
+    """Whether ``reduction`` has cosets of a larger group to average its full-grid inputs over."""
+
+    images = getattr(reduction, "coset_images", None)
+    return images is not None and int(np.asarray(images).shape[0]) > 1 and hasattr(reduction, "symmetrize_values")
 
 
 @dataclass(frozen=True)
@@ -117,9 +153,17 @@ class SymmetryResidualMetrics:
 
 @dataclass(frozen=True)
 class SymmetrySCFReducer:
-    """Evaluate invariant scalar-field operations on one value per orbit."""
+    """Evaluate invariant scalar-field operations on one value per orbit.
+
+    ``group_average_inputs``: a full-grid field reduced by :meth:`wedge_values`
+    (and so :meth:`from_full`) is also averaged over the cosets of the full
+    group of a :class:`PointGroupReduction` (``PARSEC_SECTOR_INPUT_GROUP_AVERAGE``,
+    decided by the driver at preparation); ``False`` (the default of the
+    constructor): the orbit average alone, as before.
+    """
 
     reduction: AxisReflectionReduction
+    group_average_inputs: bool = False
 
     @cached_property
     def weights(self) -> np.ndarray:
@@ -175,7 +219,12 @@ class SymmetrySCFReducer:
             weights=array,
             minlength=self.reduction.wedge_size,
         )
-        return sums / self.reduction.multiplicities
+        values = sums / self.reduction.multiplicities
+        if self.group_average_inputs:
+            # The average over the full group G of the H-orbit values: what the weighted sectors assume of every
+            # field that enters from the full grid (PARSEC_SECTOR_INPUT_GROUP_AVERAGE).
+            values = self.reduction.symmetrize_values(values)
+        return values
 
     def expand_values(self, wedge_values) -> np.ndarray:
         """Expand physical orbit values without wavefunction normalization."""
@@ -587,7 +636,9 @@ class SymmetryAndersonMixer:
             iteration = self._calls + 1
         if iteration < 1:
             raise ValueError("SCF iteration numbers start at one")
-        if (iteration - 1) % self.settings.restart == 0:
+        # PARSEC_ANDERSON_PERIOD / PARSEC_ANDERSON_DEPTH (Mixer/anderson_schedule.py); off: anderson.f90
+        schedule = anderson_schedule()
+        if schedule.clears(iteration, self.settings.restart):
             self._clear_history()
 
         buffered = scf_buffers_requested()
@@ -599,11 +650,20 @@ class SymmetryAndersonMixer:
             )
         else:
             residual = output_wedge - input_wedge
-        if not self._residuals:
+        previous_inputs = self._inputs[-self.settings.memory :]
+        previous_residuals = self._residuals[-self.settings.memory :]
+        if schedule.adaptive and self._residuals:
+            weights = self.reducer.weights
+            count = schedule.window(
+                [weighted_norm(previous, weights) for previous in self._residuals],
+                weighted_norm(residual, weights),
+                self.settings.memory,
+            )
+            previous_inputs = self._inputs[len(self._inputs) - count :] if count else []
+            previous_residuals = self._residuals[len(self._residuals) - count :] if count else []
+        if not previous_residuals or not schedule.extrapolates(iteration):
             mixed = input_wedge + self.settings.parameter * residual
         else:
-            previous_inputs = self._inputs[-self.settings.memory :]
-            previous_residuals = self._residuals[-self.settings.memory :]
             if buffered:
                 differences, weighted_differences, weighted_residual = (
                     self._weighted_differences(residual, previous_residuals)
@@ -621,6 +681,10 @@ class SymmetryAndersonMixer:
                 rhs = differences.T @ (
                     self.reducer.reduction.multiplicities * residual
                 )
+            drop = schedule.conditioned(gram, rhs)
+            if drop:
+                gram, rhs = gram[drop:, drop:], rhs[drop:]
+                previous_inputs, previous_residuals = previous_inputs[drop:], previous_residuals[drop:]
             if self.settings.regularization:
                 scale = max(float(np.trace(gram)) / max(gram.shape[0], 1), 1.0)
                 gram = gram + self.settings.regularization * scale * np.eye(
@@ -680,7 +744,7 @@ class SymmetryAndersonMixer:
         else:
             self._inputs.append(input_wedge.copy())
             self._residuals.append(residual.copy())
-        if len(self._inputs) > self.settings.memory:
+        if len(self._inputs) > schedule.capacity(self.settings.memory):
             left = [self._inputs.pop(0), self._residuals.pop(0)]
             self._spare = left if buffered else []
         self._calls = iteration

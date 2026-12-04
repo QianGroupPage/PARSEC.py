@@ -528,6 +528,31 @@ def ewald_local_ionic_potential(
     eta: float | None = None,
     tolerance: float = 1.0e-14,
 ) -> np.ndarray:
+    """The periodic local ionic potential on ``grid`` (Ry): the Ewald split of :func:`_split_local_ionic_potential`
+    plus, for a species of a UPF file, the tail of its local potential beyond its split out to 10 bohr, summed in
+    reciprocal space (:func:`parsec_python.V_ion.upf_tail.upf_tail_potential`; the same array where no species has
+    one)."""
+
+    total = _split_local_ionic_potential(
+        grid, atoms, potentials, specifications, lattice_vectors, eta=eta, tolerance=tolerance
+    )
+    if not atoms:
+        return total
+    from .upf_tail import add_upf_tail
+
+    return add_upf_tail(total, grid, atoms, potentials, specifications, np.asarray(lattice_vectors, dtype=np.float64))
+
+
+def _split_local_ionic_potential(
+    grid,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+    lattice_vectors: np.ndarray,
+    *,
+    eta: float | None = None,
+    tolerance: float = 1.0e-14,
+) -> np.ndarray:
     """Return the periodic local ionic potential on ``grid``, in Rydberg.
 
     This applies the same real-space/reciprocal-space Ewald split as

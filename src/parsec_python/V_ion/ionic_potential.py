@@ -48,6 +48,7 @@ from ..Pseudopotential import (
     read_martins_wang_pseudopotential,
     read_parsec_pseudopotential,
 )
+from ..Pseudopotential.potre import separable_channels_of
 from ..Pseudopotential.radial_derivatives import valence_density_table
 
 #: ``eps`` of ``corecd.f90``: a superposed core density whose most negative
@@ -101,8 +102,18 @@ def load_pseudopotentials(
     (:func:`parsec_python.V_xc.libxc.libxc_pseudopotential_functional`); a
     file of another label is used with a warning.
     """
+    from ..Pseudopotential.fhipp import fhi_origin_setting
+    from ..Pseudopotential.local_filter import core_filter_setting, local_filter_mask_setting, local_filter_setting
+    from ..Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from ..V_xc.libxc import is_libxc_functional
 
+    # an unknown value is refused here, before any projector is built
+    projector_tail_setting()
+    fhi_origin_setting()
+    local_filter_setting()
+    local_filter_mask_setting()
+    core_filter_setting()
+    spline_coulomb_tail_setting()
     libxc = is_libxc_functional(xc_functional)
     result: dict[str, ParsecPseudopotential] = {}
     hybrid_labels = hybrid_pseudopotential_labels(xc_functional.strip().lower())
@@ -163,7 +174,19 @@ def load_pseudopotentials(
             result[symbol] = potential
             continue
         # Files are loaded once per species, not once per atom.
-        potential = read_parsec_pseudopotential(specification.path)
+        if specification.pseudopotential_format == "upf":
+            from ..Pseudopotential.upf import read_upf_pseudopotential
+
+            # a norm-conserving UPF table with its own projectors; SO_PSP decides its scalar channels
+            potential = read_upf_pseudopotential(specification.path, spin_orbit=specification.spin_orbit)
+            if specification.local_angular_momentum not in potential.channel_potentials:
+                raise ValueError(
+                    f"species {symbol!r}: the local potential of the UPF table {specification.path} takes the "
+                    f"channel l={sorted(potential.channel_potentials)[0]}, not "
+                    f"l={specification.local_angular_momentum}"
+                )
+        else:
+            potential = read_parsec_pseudopotential(specification.path)
         if potential.symbol.lower() != physical_element.lower():
             raise ValueError(
                 f"species {symbol!r} represents element {physical_element!r}, but "
@@ -516,9 +539,11 @@ def coulomb_tail_radius(potential: ParsecPseudopotential, local_l: int) -> float
     one with ``|r V + 2 Z| > max(10 f, 1e-10 x 2 Z)``: from 1.3 bohr (H) to 14 bohr (Cs) for the FHIPP files of the
     library, 6.1 bohr for its silicon.  Beyond it a periodic image adds
     to the Ewald split of the local potential only ``-2 Z erfc(eta r)/r`` and the noise of the file (below
-    ``1e-9/r`` Ry per image for the FHIPP files), and, for a ``Cubic_Spline`` species, the error of the spline of
-    ``V`` between the samples of ``-2 Z/r``, which grows to 1e-5 Ry near the end of the table and must not be summed
-    over the images.  ``None`` where the outer half deviates by more than ``1e-6 x 2 Z`` (no Coulomb tail, such as
+    ``1e-9/r`` Ry per image for the FHIPP files), and, for a ``Cubic_Spline`` species under
+    ``PARSEC_SPLINE_COULOMB_TAIL=off``, the error of the spline of ``V`` between the samples of ``-2 Z/r``, which grows
+    to 1e-4 Ry near the end of the table and must not be summed over the images (under ``auto``, the default, the
+    spline takes ``-2 Z/r`` from twelve samples past :func:`coulomb_onset_radius` on).  ``None`` where the outer half
+    deviates by more than ``1e-6 x 2 Z`` (no Coulomb tail, such as
     ``examples/h2_full_nonlocal/H_POTRE.DAT``: 4.6e-5 x 2 Z) or no sample settles: the callers then sum to the end
     of the table, the deviation being part of the potential, and :func:`warn_spline_without_coulomb_tail` warns
     that a ``Cubic_Spline`` species adds the spline error of that tail too.
@@ -526,7 +551,7 @@ def coulomb_tail_radius(potential: ParsecPseudopotential, local_l: int) -> float
 
     radii = np.asarray(potential.radii, dtype=float)
     two_z = 2.0 * float(potential.ionic_charge)
-    deviation = np.abs(radii * np.asarray(potential.channel_potentials[local_l], dtype=float) + two_z)
+    deviation = np.abs(radii * np.asarray(potential.local_channel_potential(local_l), dtype=float) + two_z)
     scale = max(two_z, 1.0)
     floor = float(np.max(deviation[radii >= 0.5 * radii[-1]], initial=0.0))
     if floor > _COULOMB_TAIL_NOISE_LIMIT * scale:
@@ -545,8 +570,11 @@ def warn_spline_without_coulomb_tail(potential: ParsecPseudopotential, local_l: 
     """Warn where the periodic sum of a ``Cubic_Spline`` local potential reaches the end of its table.
 
     A table that is not ``-2 Z/r`` at its end (:func:`coulomb_tail_radius` is ``None``) is summed over the images out
-    to ``rs(ns-1)``, where the cubic spline of ``V`` misses ``-2 Z/r`` by up to 1e-5 Ry: the error enters every image
-    (for a silicon crystal 0.05 Ry in the mean potential).  The linear interpolation of ``r V`` has no such error.
+    to ``rs(ns-1)``, where the cubic spline of ``V`` (clamped with zero slope at the last sample, ``-2 Z/r`` has
+    ``2 Z/r^2``) misses the table by up to 1e-3 Ry over the last intervals: the error enters every image (for a
+    silicon crystal 0.05 Ry in the mean potential; fcc Cu with the PseudoDojo UPF table before the UPF tables were
+    split, 2026-12-02: -205 meV/atom against Quantum ESPRESSO).  The UPF tables never get here: the reader makes them
+    ``-2 Z/r`` from their split on (:mod:`parsec_python.V_ion.upf_tail`).  The linear interpolation of ``r V`` has no such error.
     A table with a Coulomb tail is silent even where the erfc reach passes its end (beyond it the sums take
     ``-2 Z/r`` itself).
     """
@@ -560,8 +588,12 @@ def warn_spline_without_coulomb_tail(potential: ParsecPseudopotential, local_l: 
     warnings.warn(
         f"{potential.symbol}: the local potential (l={local_l}) of {getattr(potential, 'source', 'its file')} is not "
         f"-2Z/r at the end of its table, so its periodic images are summed out to {reach:.1f} bohr, where the cubic "
-        "spline of Cubic_Spline: .true. adds its interpolation error (up to 1e-5 Ry per image); Cubic_Spline: .false. "
-        "interpolates r V linearly without it",
+        "spline (Cubic_Spline: .true., also the default of a species without the label) is clamped with zero slope at "
+        "the last sample instead of the slope 2Z/r^2 of the Coulomb tail: it misses the table by up to 1e-3 Ry over "
+        "the last intervals, and through the mean density of a crystal that can move the total energy by 0.1 eV per "
+        "atom or more (fcc Cu with a PseudoDojo UPF table read so: -0.2 eV/atom against Quantum ESPRESSO); "
+        "Cubic_Spline: .false. (or PARSEC_CUBIC_SPLINE_DEFAULT=off for a species without the label) interpolates r V "
+        "linearly without that error, and a table that is -2Z/r beyond its core avoids both",
         UserWarning,
         stacklevel=3,
     )
@@ -577,7 +609,8 @@ def coulomb_onset_radius(potential: ParsecPseudopotential, local_l: int) -> floa
     """
 
     radii = np.asarray(potential.radii, dtype=float)
-    deviation = np.abs(np.asarray(potential.channel_potentials[local_l], dtype=float) + 2.0 * potential.ionic_charge / radii)
+    table = np.asarray(potential.local_channel_potential(local_l), dtype=float)
+    deviation = np.abs(table + 2.0 * potential.ionic_charge / radii)
     significant = np.flatnonzero(deviation > _COULOMB_ONSET_TOLERANCE)
     if significant.size == 0:
         return float(radii[1])
@@ -595,12 +628,47 @@ def _coulomb_to_round_off(potential: ParsecPseudopotential, local_l: int) -> boo
 
     radii = np.asarray(potential.radii, dtype=float)
     two_z = 2.0 * float(potential.ionic_charge)
-    deviation = np.abs(radii * np.asarray(potential.channel_potentials[local_l], dtype=float) + two_z)
+    deviation = np.abs(radii * np.asarray(potential.local_channel_potential(local_l), dtype=float) + two_z)
     deviating = np.flatnonzero(deviation > COULOMB_ROUND_OFF_TOLERANCE * max(two_z, 1.0))
     if deviating.size == 0:
         return True
     following = int(deviating[-1]) + 1
     return following < radii.size and float(radii[following]) < potential.interpolation_cutoff
+
+
+def atomic_density_images(
+    grid,
+    position: np.ndarray,
+    potential: ParsecPseudopotential,
+    specification: SpeciesPotential,
+    lattice_vectors: np.ndarray | None,
+    *,
+    core: bool,
+    periodic_dimensions: int = 3,
+) -> tuple[float, np.ndarray]:
+    """``(support, translations)``: the radius of the terms of one atom in :func:`superpose_atomic_density` (it adds
+    the points at distances below it) and the translations of the atom's images it sums."""
+
+    if lattice_vectors is not None and periodic_dimensions == 2:
+        # a slab of Andrew Grieder's slab_boundary: the images along the in-plane vectors, to the table's end
+        support = potential.interpolation_cutoff
+        return support, _periodic_image_translations(lattice_vectors, support, periodic_dimensions)
+    if lattice_vectors is not None and (
+        not uses_fortran_routines(grid)
+        # Two sums of the Fortran-derived routines take his too (the same fields to 2.4e-10 Ry):
+        # Fortran's general (oblique) grid, whose readable sum to the end of the table took 34-300 s, and a
+        # Cubic_Spline core density of a bulk cell (the spline of the whole table at every image: 137 s, Ge3)
+        or (
+            not getattr(grid, "is_confined_periodic", False)
+            and (getattr(grid, "is_general_periodic", False) or (core and specification.use_spline))
+        )
+    ):
+        # Andrew Grieder's periodic sum: the images of the atom out to where its density is below 1e-16
+        support = atomic_density_support_radius(potential, specification, core=core)
+        return support, _periodic_image_translations(lattice_vectors, support)
+    # an isolated system (one centre), and the Fortran-derived routines: the cutoff of the table
+    support = potential.interpolation_cutoff
+    return support, _image_translations(grid, lattice_vectors, position, support)
 
 
 def superpose_atomic_density(
@@ -658,27 +726,10 @@ def superpose_atomic_density(
             continue
 
         position = np.asarray(atom.position, dtype=np.float64)
-        if lattice_vectors is not None and periodic_dimensions == 2:
-            # a slab of Andrew Grieder's slab_boundary: the images along the in-plane vectors, to the table's end
-            support = potential.interpolation_cutoff
-            translations = _periodic_image_translations(lattice_vectors, support, periodic_dimensions)
-        elif lattice_vectors is not None and (
-            not uses_fortran_routines(grid)
-            # Two sums of the Fortran-derived routines take his too (the same fields to 2.4e-10 Ry):
-            # Fortran's general (oblique) grid, whose readable sum to the end of the table took 34-300 s, and a
-            # Cubic_Spline core density of a bulk cell (the spline of the whole table at every image: 137 s, Ge3)
-            or (
-                not getattr(grid, "is_confined_periodic", False)
-                and (getattr(grid, "is_general_periodic", False) or (core and specification.use_spline))
-            )
-        ):
-            # Andrew Grieder's periodic sum: the images of the atom out to where its density is below 1e-16
-            support = atomic_density_support_radius(potential, specification, core=core)
-            translations = _periodic_image_translations(lattice_vectors, support)
-        else:
-            # an isolated system (one centre), and the Fortran-derived routines: the cutoff of the table
-            support = potential.interpolation_cutoff
-            translations = _image_translations(grid, lattice_vectors, position, support)
+        support, translations = atomic_density_images(
+            grid, position, potential, specification, lattice_vectors, core=core,
+            periodic_dimensions=periodic_dimensions,
+        )
         reconstruct_from_wavefunctions = not core and not specification.read_valence_density
         # A table interpolated linearly below: the density rebuilt from the
         # radial functions, or the one fourier_f.f90 filtered, which replaces
@@ -726,13 +777,28 @@ def superpose_atomic_density(
     return density
 
 
-def check_core_density(core_density: np.ndarray) -> np.ndarray:
+def filtered_cores(potentials: Mapping[str, ParsecPseudopotential]) -> bool:
+    """Whether any species of ``potentials`` carries a core density filtered to the grid
+    (``ParsecPseudopotential.core_density_filtered``, ``PARSEC_CORE_DENSITY_FILTER``): its superposition keeps its
+    negative lobes (``check_core_density(..., clip=False)``)."""
+
+    return any(getattr(potential, "core_density_filtered", False) is True for potential in potentials.values())
+
+
+def check_core_density(core_density: np.ndarray, *, clip: bool = True) -> np.ndarray:
     """Apply the sign check of ``corecd.f90:193-213`` to a core density.
 
     A superposed core density with negative values whose most negative one
     lies within ``CORE_DENSITY_TOLERANCE`` of zero is set to zero there (a
     new array); a more negative one raises ``ValueError`` (Fortran error
     381).  Without negative values the array itself is returned.
+
+    ``clip=False`` keeps the small negative values (the error stays): the
+    superposition of a core density filtered to the grid
+    (``PARSEC_CORE_DENSITY_FILTER``, :func:`filtered_cores`), whose ringing
+    has shallow negative lobes.  The forces differentiate the tables, so the
+    energy must take the same core density: a clipped superposition breaks
+    force = slope (Ge2 at h 0.575: 1.6e-5 Ry/bohr, against 3e-8 unclipped).
     """
 
     values = np.asarray(core_density)
@@ -742,7 +808,7 @@ def check_core_density(core_density: np.ndarray) -> np.ndarray:
     if lowest >= 0.0:
         return values
     if abs(lowest) < CORE_DENSITY_TOLERANCE:
-        return np.maximum(values, 0.0)
+        return np.maximum(values, 0.0) if clip else values
     raise ValueError(
         "negative core-correction charge density: its most negative value is "
         f"{lowest:.6g} electrons/bohr**3 (PARSEC stops with error 381 below "
@@ -862,7 +928,117 @@ def ion_ion_energy(
 
 PROJECTOR_CENTER_ROUND_OFF = 1.0e-6
 """Bohr: a projector's grid point closer than this (and than the first radial knot) to its atom is the center,
-the clamp of the nonlocal forces (``Forces.periodic.ROUND_OFF_DISTANCE``)."""
+the clamp of the nonlocal forces (``Forces.periodic.ROUND_OFF_DISTANCE``), under ``PARSEC_PROJECTOR_CENTER=off``."""
+
+#: The switch of the centre radius of the projector harmonics and of their gradients (:func:`projector_center_setting`).
+PROJECTOR_CENTER_ENV = "PARSEC_PROJECTOR_CENTER"
+
+#: Bohr: under ``PARSEC_PROJECTOR_CENTER=auto`` the gradient of a projector at a grid point closer to its atom than this
+#: is evaluated at this distance (:func:`projector_gradient_distance`).  Every projector table of the package follows
+#: its ``c r^l`` from here on.  Next to the origin the POTRE tables are flat out to at most 2.7e-4 bohr, and the first
+#: eight samples of the FHI tables, out to 2.5e-3 bohr (Li), lie 25 to 48 % above ``c r`` for a p channel (as the file
+#: gives them; a table continued by ``PARSEC_FHI_ORIGIN=auto`` takes twice its 17th sample instead).
+PROJECTOR_GRADIENT_FLOOR = 3.0e-3
+
+
+def projector_center_setting() -> str:
+    """``PARSEC_PROJECTOR_CENTER``: the projector harmonics within the first radial sample ``rs(2)`` and the gradients
+    of the projectors next to an atom.
+
+    ``auto`` (default): the projector *values* take the rule of ``nonloc.F90`` (``rnorm = max(|d|, rrmin)`` in
+    ``ylm_real``, ``ylm_cplx`` and the radial interpolation): inside the first sample a channel ``l`` is
+    ``w(rs(2)) Y_l(d/rs(2))``, which goes to its zero limit like ``|d|^l``.  The *gradients* deliberately depart from
+    PARSEC 1.5 there: within :data:`PROJECTOR_GRADIENT_FLOOR` of the atom they are evaluated at that distance
+    (:func:`projector_gradient_distance`), which is the gradient of the smooth ``c r^l`` the table follows.  The tables
+    are not ``c r^l`` next to the origin (Au ``l = 1``: ``w`` about -6.7e-6 out to 7e-6 bohr, then -0.9045 ``r``; the
+    first eight samples of an FHI table as the file gives it lie 25 to 48 % above ``c r``; under the default
+    ``PARSEC_FHI_ORIGIN=auto`` the reader continues it to 1e-5 bohr), so the value ``w(rs(2))/rs(2)`` that
+    ``nonloc.F90`` forms at the point is about 19 times the slope of a p projector on a POTRE table (350 times for d)
+    and 1.48 times on an FHI table: the exact derivative for displacements within ``rs(2)`` (4e-7 to 2e-3 bohr), but
+    not the slope of the energy over the steps a relaxation takes.
+
+    ``tip``: the same values, with the gradients as ``nonloc.F90`` forms them at the point on the Fortran-derived
+    routines, clusters, wires, slabs and the double grid, and on the default routines of a cell within ``rs(2)`` (from
+    there to 1e-3 bohr their gradient is taken at 1e-3 bohr, and that of their spin-orbit projectors at every distance
+    below it): the forces of ``auto`` as first published.
+
+    ``off``: ``min(rs(2), 1e-6 bohr)`` (:data:`PROJECTOR_CENTER_ROUND_OFF`), as before that: between 1e-6 bohr and the
+    first sample the harmonics took the true direction, so the projector had the full ``w(rs(2))`` in the direction
+    of the atom and its gradient grew as ``w(rs(2))/|d|`` up to ``w(rs(2))/1e-6``; an atom within round-off of a grid
+    point got a nonlocal force of up to about 1.2 Ry/bohr (spin C7N cell, carbon POTRE table, first sample 1.3e-5
+    bohr) from that one point.  The projectors that used the true direction at every distance (the
+    double grid, the spin-orbit projectors) take ``rs(2)`` under ``auto`` and ``tip``.
+    """
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(PROJECTOR_CENTER_ENV, "auto")
+    if value not in ("auto", "tip", "off"):
+        raise ValueError(f"{PROJECTOR_CENTER_ENV} must be auto, tip or off, not {value!r}")
+    return value
+
+
+def projector_gradient_rule(potential, setting: str) -> str:
+    """The rule of the projector gradients of ``potential`` under ``setting``: ``"floor"`` where ``auto`` evaluates them
+    at :data:`PROJECTOR_GRADIENT_FLOOR` (a table whose first radial sample lies below it: every table of the package with
+    projectors; the H and He FHI tables, first samples 6.25e-3 and 3.1e-3 bohr, have none),
+    else ``setting`` itself, with ``auto`` as ``tip``.  A table whose first sample lies at or beyond the floor (a coarse
+    test table) has the polynomial ``w(rs(2)) Y(d/rs(2))`` of the energy on every step a relaxation takes, whose
+    derivative ``tip`` gives."""
+
+    if setting == "auto":
+        return "floor" if float(potential.radii[0]) < PROJECTOR_GRADIENT_FLOOR else "tip"
+    return setting
+
+
+def projector_gradient_distance(radius, potential) -> np.ndarray:
+    """The distance at which ``PARSEC_PROJECTOR_CENTER=auto`` evaluates the gradient of a projector.
+
+    ``max(|d|, rs(2), PROJECTOR_GRADIENT_FLOOR)``.  With ``c`` that distance, ``u = d/c`` and the radial function and
+    its slope taken at ``c``, ``w(c) (dY/du - u (u . dY/du))/c + w'(c) Y(u) u`` is the gradient of ``c_l r^l Y_l`` for
+    a table that follows ``c_l r^l`` at ``c`` (for ``l <= 2`` exactly, also with the ``3 z^2 - 1`` form of the
+    harmonics), and it joins the gradient at the true distance continuously at ``|d| = c``.
+
+    A table continued to 1e-5 bohr by ``PARSEC_FHI_ORIGIN=auto`` (``origin_samples``) takes ``2 r(17)``, twice its 17th
+    sample (about 3e-5 bohr; within it the values of ``pseudo.f90``'s first eight samples, ``vw(j) = vw(2*mor)``):
+    beyond it the gradient is the exact derivative of the projector the energy samples.  Its s projector is not
+    ``c0 + c2 r^2`` out to 3e-3 bohr to the accuracy a force needs (``w'(r)/r`` varies there, by FHI98PP's start in
+    the first samples of the file and in the finer generation by its own structure), and with the continuation of
+    the first form (a power law below the first sample) the gradient at 3e-3 bohr missed the slope of the energy
+    over converged steps by up to 2.0e-5 Ry/bohr (O2, an atom 1e-3 bohr from a grid point).
+    """
+
+    floor = PROJECTOR_GRADIENT_FLOOR
+    if getattr(potential, "origin_samples", 0) and potential.radii.size > 17:
+        floor = 2.0 * float(potential.radii[16])
+    return np.maximum(radius, max(float(potential.radii[0]), floor))
+
+
+def projector_gradient_clamp(radius, potential, setting: str) -> np.ndarray:
+    """The distance of the gradients of the builders that clamp at the first radial sample (clusters, wires, slabs and
+    the double grid): :func:`projector_gradient_distance` under ``auto`` (:func:`projector_gradient_rule`),
+    ``max(|d|, rs(2))`` (``nonloc.F90``) under ``tip`` and ``off``."""
+
+    if projector_gradient_rule(potential, setting) == "floor":
+        return projector_gradient_distance(radius, potential)
+    return np.maximum(radius, potential.radii[0])
+
+
+def projector_center_radius(potential, setting: str | None = None, *, off_radius: float | None = None) -> float:
+    """The centre radius of the projector harmonics of ``potential`` under ``setting`` (read when ``None``).
+
+    ``auto`` and ``tip``: the first radial sample.  ``off``: ``off_radius`` when given (the builders that used the true
+    direction pass 0), else ``min(first sample, PROJECTOR_CENTER_ROUND_OFF)``.
+    """
+
+    first = float(potential.radii[0])
+    if setting is None:
+        setting = projector_center_setting()
+    if setting in ("auto", "tip"):
+        return first
+    if off_radius is not None:
+        return float(off_radius)
+    return min(first, PROJECTOR_CENTER_ROUND_OFF)
 
 
 def real_spherical_harmonics(
@@ -886,12 +1062,14 @@ def real_spherical_harmonics(
 
     ``center_radius`` (bohr, default 0): the cosines are ``x/max(r, c)``, so a
     point within ``c`` of the center goes continuously to that limit.  The
-    projectors pass the radius their radial table is clamped to, as the forces
-    do (:data:`parsec_python.Forces.periodic.ROUND_OFF_DISTANCE`): a grid point
-    on an atom up to round-off (``1e-16`` to ``1e-12`` bohr) otherwise takes the
-    random direction of its round-off, which breaks the symmetry of the
-    operator (diamond with atoms on the points of its grid: ``2e-4`` of
-    ``V_NL`` under a two-fold axis).
+    projectors pass :func:`projector_center_radius`: the first radial sample,
+    the radius their radial table is clamped to (``nonloc.F90``, the default
+    since 2026-11-21), or under ``PARSEC_PROJECTOR_CENTER=off``
+    ``min(rs(2), 1e-6 bohr)`` (:data:`parsec_python.Forces.periodic.ROUND_OFF_DISTANCE`):
+    a grid point on an atom up to round-off (``1e-16`` to ``1e-12`` bohr)
+    otherwise takes the random direction of its round-off, which breaks the
+    symmetry of the operator (diamond with atoms on the points of its grid:
+    ``2e-4`` of ``V_NL`` under a two-fold axis).
 
     Columns span the complete channel.  Orthogonal rotations, permutations,
     or sign changes within that channel leave
@@ -1275,7 +1453,10 @@ def build_nonlocal_projectors(
         else None
     )
     # one radial table (and spline) per species and channel, shared by its atoms and their images
-    channels: dict[tuple[str, int], tuple[np.ndarray, float, ParsecRadialSpline | None]] = {}
+    channels: dict[tuple[str, object], tuple[np.ndarray, float, ParsecRadialSpline | None]] = {}
+    separable: dict[str, tuple] = {}  # the separable channels of each species (separable_channels)
+    # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER), read once
+    center_setting = projector_center_setting()
 
     for atom_index, atom in enumerate(atoms):
         potential = potentials[atom.symbol]
@@ -1317,19 +1498,19 @@ def build_nonlocal_projectors(
         if not images:
             continue
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
+        if atom.symbol not in separable:
             # V_local is handled as a diagonal potential and has no separable
-            # projector of its own.
-            if angular_momentum == local_l:
-                continue
+            # projector of its own; one channel per l but the local one for a
+            # PARSEC table, several per l for a UPF table.
+            separable[atom.symbol] = separable_channels_of(potential, local_l)
+        for separable_channel in separable[atom.symbol]:
+            angular_momentum = separable_channel.angular_momentum
 
-            # radial_projector returns DeltaV_l*u_l/r/sqrt(|D_l|) together
-            # with sign(D_l), which is applied by NonlocalProjectorOperator.
-            key = (atom.symbol, angular_momentum)
+            # the table is DeltaV_l*u_l/r/sqrt(|D_l|) (radial_projector) with
+            # sign(D_l), which is applied by NonlocalProjectorOperator.
+            key = (atom.symbol, separable_channel.key)
             if key not in channels:
-                radial_grid, denominator_sign = potential.radial_projector(
-                    angular_momentum, local_l
-                )
+                radial_grid, denominator_sign = separable_channel.table, separable_channel.sign
                 channels[key] = (
                     radial_grid,
                     denominator_sign,
@@ -1353,13 +1534,13 @@ def build_nonlocal_projectors(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(denominator_sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, separable_channel.label_offset + harmonic_index))
 
             for support_rows, relative_support, radius_support, phase in images:
                 if radial_spline is not None:
                     # ``nonloc.F90`` clamps the radial interpolation coordinate
-                    # to the first positive POTRE radius.  Angular harmonics
-                    # still use the actual atom-image-grid displacement below.
+                    # to the first positive POTRE radius (and, under
+                    # PARSEC_PROJECTOR_CENTER=auto, the harmonics below too).
                     interpolation_radius = np.maximum(
                         radius_support, potential.radii[0]
                     )
@@ -1375,12 +1556,14 @@ def build_nonlocal_projectors(
 
                 # The same normalized radial function is paired with every one
                 # of the 2*l+1 real harmonics in this angular-momentum channel.
-                # A grid point on the atom up to round-off takes the center's
-                # zero-limit direction (the radial value is clamped there too).
+                # A grid point within the centre radius of the atom divides by
+                # that radius (projector_center_setting: the first radial sample,
+                # nonloc.F90's rnorm, or under off min(rs(2), 1e-6 bohr)), so it
+                # goes continuously to the zero-limit direction of the centre.
                 harmonics = real_spherical_harmonics(
                     angular_momentum,
                     relative_support,
-                    center_radius=min(float(potential.radii[0]), PROJECTOR_CENTER_ROUND_OFF),
+                    center_radius=projector_center_radius(potential, center_setting),
                 )
                 for harmonic_index, target_column in enumerate(channel_columns):
                     projector = phase * (sqrt_dv * radial * harmonics[:, harmonic_index])

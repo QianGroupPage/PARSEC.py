@@ -13,7 +13,8 @@ with ``f_a = V_a + 2 Z_a erf(eta r)/r`` over the images within its reach, ``d_T 
 ``dV sum_r V_xc rho_c'`` and the self-consistency term of ``forcloc.f90``
 ``dV sum_r (V_out - V_in) rho_atom'`` are summed over the images within the reach of the
 densities.  The slopes are those of the linear interpolants the fields sample, as in
-:mod:`parsec_python.Forces.periodic`.  The short-ranged sums run in one CUDA kernel (one thread per
+:mod:`parsec_python.Forces.periodic` (within ``2 rs(2)`` of an atom those of the smooth behaviour of the
+local potential and the core density under ``PARSEC_SPLINE_FORCE_CENTER=auto``).  The short-ranged sums run in one CUDA kernel (one thread per
 atom and chunk of grid points, the chunk sums of an atom added in grid order), the long-ranged sum
 as one FFT on the device.
 
@@ -37,6 +38,12 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from parsec_python.Forces import LocalForceTerms
+from parsec_python.Forces.periodic import (
+    _density_slope,
+    local_potential_slope,
+    smooth_center_radius,
+    spline_force_center_setting,
+)
 
 from ..V_ion import periodic_device as _fields
 from ..V_ion import periodic_setup_fortran as _setup
@@ -104,10 +111,12 @@ void periodic_local_force_chunks(
     const double* v_table = valence + offsets[kind];
     const double* c_table = core + offsets[kind];
     const int samples = counts[kind];
-    const double* p = parameters + 10 * kind;
+    const double* p = parameters + 12 * kind;
     const double scale_a = p[0], scale_b = p[1], first_radius = p[2], cutoff = p[3];
     const double ionic_reach = p[4], valence_reach = p[5], core_reach = p[6];
     const double two_z = p[7], eta = p[8];
+    // PARSEC_SPLINE_FORCE_CENTER=auto: within smooth (0: none) the slopes over r of the smooth behaviour
+    const double smooth = p[9], smooth_local = p[10], smooth_core = p[11];
     double reach = ionic_reach;
     if (valence_reach > reach) reach = valence_reach;
     if (core_reach > reach) reach = core_reach;
@@ -143,21 +152,27 @@ void periodic_local_force_chunks(
                     const double r = sqrt(dx * dx + dy * dy + dz * dz);
                     if (!(r > 0.0) || r > reach) continue;
                     const double inverse = 1.0 / r;
+                    const bool near = r < smooth;
                     if (r <= ionic_reach) {
-                        double slope;
-                        if (r >= cutoff) {
-                            slope = two_z / (r * r);
-                        } else if (r <= first_radius) {
-                            slope = 0.0;
+                        double weight;
+                        if (near) {
+                            weight = rho * (smooth_local + erf_slope_over_r(two_z, r, eta));
                         } else {
-                            // d/dr of p(r)/r, p the linear interpolant of r V
-                            const long long j = radial_segment(r, r_table, samples, scale_a, scale_b);
-                            const double value = linear_value(r, r_table, rv_table, j);
-                            const double derivative =
-                                (rv_table[j + 1] - rv_table[j]) / (r_table[j + 1] - r_table[j]);
-                            slope = (derivative - value / r) / r;
+                            double slope;
+                            if (r >= cutoff) {
+                                slope = two_z / (r * r);
+                            } else if (r <= first_radius) {
+                                slope = 0.0;
+                            } else {
+                                // d/dr of p(r)/r, p the linear interpolant of r V
+                                const long long j = radial_segment(r, r_table, samples, scale_a, scale_b);
+                                const double value = linear_value(r, r_table, rv_table, j);
+                                const double derivative =
+                                    (rv_table[j + 1] - rv_table[j]) / (r_table[j + 1] - r_table[j]);
+                                slope = (derivative - value / r) / r;
+                            }
+                            weight = rho * (slope * inverse + erf_slope_over_r(two_z, r, eta));
                         }
-                        const double weight = rho * (slope * inverse + erf_slope_over_r(two_z, r, eta));
                         sums[0] += weight * dx;
                         sums[1] += weight * dy;
                         sums[2] += weight * dz;
@@ -170,8 +185,9 @@ void periodic_local_force_chunks(
                         sums[5] += weight * dz;
                     }
                     if (r < core_reach && r < cutoff) {
-                        const double weight =
-                            vxc * table_slope(r, r_table, c_table, samples, scale_a, scale_b) * inverse;
+                        const double weight = near
+                            ? vxc * smooth_core
+                            : vxc * table_slope(r, r_table, c_table, samples, scale_a, scale_b) * inverse;
                         sums[6] += weight * dx;
                         sums[7] += weight * dy;
                         sums[8] += weight * dz;
@@ -221,6 +237,7 @@ void periodic_lattice_density_force_chunks(
     const int* offsets,
     const int* counts,
     const double* parameters,
+    const double* smooth_slopes,
     double* partial)
 {
     const long long task = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -235,6 +252,8 @@ void periodic_lattice_density_force_chunks(
     const double* p = parameters + 6 * kind;
     const double scale_a = p[0], scale_b = p[1], cutoff = p[2];
     const double valence_reach = p[3], core_reach = p[4];
+    // PARSEC_SPLINE_FORCE_CENTER=auto: within smooth (0: none) the core slope over r of the smooth behaviour
+    const double smooth = p[5], smooth_core = smooth_slopes[kind];
     double reach = valence_reach;
     if (core_reach > reach) reach = core_reach;
     double sums[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -271,8 +290,9 @@ void periodic_lattice_density_force_chunks(
                             sums[2] += weight * ez;
                         }
                         if (r <= core_reach) {
-                            const double weight =
-                                vxc * lattice_table_slope(r, r_table, c_table, samples, scale_a, scale_b) * inverse_r;
+                            const double weight = r < smooth
+                                ? vxc * smooth_core
+                                : vxc * lattice_table_slope(r, r_table, c_table, samples, scale_a, scale_b) * inverse_r;
                             sums[3] += weight * ex;
                             sums[4] += weight * ey;
                             sums[5] += weight * ez;
@@ -326,7 +346,8 @@ def device_lattice_density_forces(
     residual_present = bool(np.any(residual != 0.0))
     xc_present = bool(np.any(xc != 0.0))
     symbols = list(dict.fromkeys(atom.symbol for atom in atoms))
-    radii, valence, core, offsets, counts, parameters = [], [], [], [], [], []
+    radii, valence, core, offsets, counts, parameters, smooth_slopes = [], [], [], [], [], [], []
+    center = spline_force_center_setting()
     cursor = 0
     for symbol in symbols:
         potential = potentials[symbol]
@@ -341,6 +362,10 @@ def device_lattice_density_forces(
         offsets.append(cursor)
         counts.append(samples.size)
         cursor += samples.size
+        # within 2 rs(2) the slope of the smooth behaviour of the linear core table
+        # (PARSEC_SPLINE_FORCE_CENTER=auto); 0: none
+        smooth = smooth_center_radius(potential, center) if has_core else 0.0
+        smooth_slopes.append(_density_slope(potential, np.array([smooth]), core_table)[0] / smooth if smooth else 0.0)
         parameters.append(
             [
                 potential.radial_parameter_a,
@@ -350,7 +375,7 @@ def device_lattice_density_forces(
                 _fields.density_reach(potential, core_table)
                 if has_core and xc_present and symbol not in host_core
                 else 0.0,
-                0.0,
+                smooth,
             ]
         )
     lattice = np.ascontiguousarray(np.asarray(lattice_vectors, dtype=np.float64))
@@ -376,6 +401,7 @@ def device_lattice_density_forces(
             "offsets": cp.asarray(np.asarray(offsets, dtype=np.int32)),
             "counts": cp.asarray(np.asarray(counts, dtype=np.int32)),
             "parameters": cp.asarray(np.asarray(parameters, dtype=np.float64).reshape(-1)),
+            "smooth": cp.asarray(np.asarray(smooth_slopes, dtype=np.float64)),
         }
         kernel = _lattice_density_force_kernel(cp)
         for start in range(0, count, batch):
@@ -405,6 +431,7 @@ def device_lattice_density_forces(
                     device["offsets"],
                     device["counts"],
                     device["parameters"],
+                    device["smooth"],
                     partial,
                 ),
             )
@@ -576,6 +603,7 @@ def _device_local_forces(
     symbols = list(dict.fromkeys(atom.symbol for atom in atoms))
     residual_present = bool(np.any(fields[1] != 0.0))
     radii, local_rv, valence, core, offsets, counts, parameters = [], [], [], [], [], [], []
+    center = spline_force_center_setting()
     cursor = 0
     for symbol in symbols:
         potential = potentials[symbol]
@@ -583,7 +611,7 @@ def _device_local_forces(
         local_l = specification.local_angular_momentum
         samples = np.asarray(potential.radii, dtype=np.float64)
         radii.append(samples)
-        local_rv.append(samples * np.asarray(potential.channel_potentials[local_l], dtype=np.float64))
+        local_rv.append(samples * np.asarray(potential.local_channel_potential(local_l), dtype=np.float64))
         valence_table = np.asarray(_fields.valence_density_table(potential, specification), dtype=np.float64)
         valence.append(valence_table)
         has_core = bool(potential.has_nonlinear_core_correction)
@@ -594,6 +622,10 @@ def _device_local_forces(
         offsets.append(cursor)
         counts.append(samples.size)
         cursor += samples.size
+        # within 2 rs(2) the slopes over r of the smooth behaviour of the linear tables
+        # (PARSEC_SPLINE_FORCE_CENTER=auto); 0: none
+        smooth = smooth_center_radius(potential, center)
+        at = np.array([smooth])
         parameters.append(
             [
                 potential.radial_parameter_a,
@@ -605,7 +637,9 @@ def _device_local_forces(
                 _fields.density_reach(potential, core_table) if has_core and symbol not in host_core else 0.0,
                 2.0 * float(potential.ionic_charge),
                 split.eta,
-                0.0,
+                smooth,
+                float(local_potential_slope(potential, at, local_l)[0]) / smooth if smooth else 0.0,
+                float(_density_slope(potential, at, core_table)[0]) / smooth if smooth and has_core else 0.0,
             ]
         )
     positions = np.array([np.asarray(atom.position, dtype=np.float64) for atom in atoms])
@@ -746,13 +780,16 @@ def with_periodic_operations(backend):
     (:func:`.sector_symmetry.sector_force_operations` not ``None``) takes the full group ``G``
     of its reduction with its translations instead, and a cell in Abelian sectors their group ``H``
     (:func:`.sector_symmetry.sector_symmetry_operations`): the group its forces are averaged over
-    and its moved atoms must keep (:func:`.sector_symmetry.check_sector_atoms`).  Those are formed
+    and its moved atoms must keep (:func:`.sector_symmetry.check_sector_atoms`); a cell of the
+    Fortran-derived routines in sectors the group generated by both
+    (:func:`.sector_symmetry.fortran_force_operations`).  Those are formed
     once per structure (the system of moved atoms has another reference and other positions).
     """
 
     from parsec_python.Forces.periodic import periodic_force_operations
+    from parsec_python.Grid.pbc import uses_fortran_routines
 
-    from .sector_symmetry import sector_symmetry_operations
+    from .sector_symmetry import fortran_force_operations, sector_symmetry_operations
 
     kept: dict = {}
 
@@ -761,12 +798,14 @@ def with_periodic_operations(backend):
         positions = np.ascontiguousarray([atom.position for atom in system.atoms], dtype=np.float64)
         if kept.get("reference") is not reference or not np.array_equal(kept.get("positions"), positions):
             found = sector_symmetry_operations(system)
+            if found is None:
+                found = periodic_force_operations(system, None)
+            elif uses_fortran_routines(system.grid):
+                # The Fortran-derived routines in sectors (PARSEC_FORTRAN_SECTOR_FORCES=auto): the group of their
+                # own operations and those of the sectors, which the moved atoms keep.
+                found = fortran_force_operations(periodic_force_operations(system, None), found)
             kept.clear()
-            kept.update(
-                reference=reference,
-                positions=positions,
-                operations=periodic_force_operations(system, None) if found is None else found,
-            )
+            kept.update(reference=reference, positions=positions, operations=found)
         return kept["operations"]
 
     return replace(backend, symmetry_operations=operations)
@@ -776,12 +815,13 @@ def with_periodic_operations(backend):
 # The accelerated Gamma-point path.
 
 
-def periodic_projector_gradients(system):
+def periodic_projector_gradients(system, atom_indices=None):
     """Gradients of the projectors (with their lattice images) of a prepared periodic cell at Gamma.
 
     :func:`parsec_python.Forces.periodic.build_periodic_projector_gradients` with the slopes of
     ``PARSEC_PERIODIC_FORCE_SLOPES``, as :func:`~parsec_python.Forces.periodic.compute_periodic_forces`
-    takes them.
+    takes them; ``atom_indices`` (the representative atoms of the orbits of the sectors) samples those
+    atoms only, each column as in the gradients of every atom.
     """
 
     from parsec_python.Forces.periodic import build_periodic_projector_gradients, radial_slope_setting
@@ -793,6 +833,7 @@ def periodic_projector_gradients(system):
         system.input.pseudopotentials,
         system.input.periodic_cell.lattice_vectors,
         radial_slopes=radial_slope_setting(),
+        atom_indices=atom_indices,
     )
 
 
@@ -854,6 +895,50 @@ def _spline_species_local_forces(system, atoms, specifications, lattice, density
         return fortran_spline_local_forces(*arguments, xp=xp, erf=erf, self_consistency=on_device, clock=clock)
 
 
+def _sector_operations(system):
+    """The group of the sectors a cell is solved in (:func:`.sector_symmetry.sector_symmetry_operations`), or ``None``
+    on the full grid or one sector of the identity."""
+
+    from .sector_symmetry import sector_symmetry_operations
+
+    sectors = getattr(getattr(system, "backend", None), "symmetry_eigensolver", None)
+    reduction = getattr(getattr(sectors, "decomposition", None), "reduction", None)
+    if reduction is None or int(getattr(reduction, "group_order", 1)) <= 1:
+        return None
+    return sector_symmetry_operations(system)
+
+
+def _local_orbit_operations(system):
+    """The group whose orbits the local terms of a cell of these routines in sectors are summed over, or ``None``.
+
+    The density, the exchange-correlation potential and the residual ``V_out - V_in`` of a cell in the sectors of a
+    point group are averaged over its full group ``G``, those of Abelian sectors are fields of the orbits of their group
+    ``H``: the three local terms are then equivariant, and the sums of one atom per orbit turned onto the others give
+    them (:func:`.periodic_local.orbit_local_forces`), as for the default routines: ``G`` under
+    ``PARSEC_PERIODIC_SECTOR_LOCAL_FORCES=orbits`` (the default), ``H`` under ``PARSEC_PERIODIC_LOCAL_ORBITS=auto``
+    (the default); ``None`` (the sums of every atom) on the full grid, under the ``all``/``off`` values, or where an
+    operation maps no atom onto an atom.
+    """
+
+    from .periodic_local import periodic_local_orbits_setting, periodic_sector_local_forces_setting
+    from .sector_symmetry import abelian_cell_operations, sector_force_operations
+
+    sectors = getattr(getattr(system, "backend", None), "symmetry_eigensolver", None)
+    reduction = getattr(getattr(sectors, "decomposition", None), "reduction", None)
+    if reduction is None or int(getattr(reduction, "group_order", 1)) <= 1:
+        return None
+    try:
+        completion = sector_force_operations(system)
+        if completion is not None:
+            return completion if periodic_sector_local_forces_setting() == "orbits" else None
+        if periodic_local_orbits_setting() == "off":
+            return None
+        abelian = abelian_cell_operations(system)
+    except ValueError:
+        return None
+    return abelian if abelian is not None and len(abelian) > 1 else None
+
+
 def compute_device_periodic_forces(system, result, *, symmetrize: bool = True, operations=None):
     """Forces of a finished accelerated SCF loop of a periodic cell at Gamma.
 
@@ -868,6 +953,17 @@ def compute_device_periodic_forces(system, result, *, symmetrize: bool = True, o
     the orbitals on the device with the projector gradients of the cell images,
     ``Hamiltonian/hubbard_device.py``, which an ionic loop keeps there), symmetrization over
     :func:`parsec_python.Forces.periodic.periodic_force_operations`, net force removed.
+
+    A cell solved in the sectors of its point group (``PARSEC_FORTRAN_SECTOR_FORCES=auto``) takes the same terms:
+    the local ones read the density and potentials the result holds on the full grid (the sectors expand them from
+    their orbits), the nonlocal term is contracted in the sectors with these projector gradients (those of one atom
+    per orbit where the sectors keep those projectors) and completed over the group of the sectors
+    (:func:`.compute._sector_atom_forces`), and the total is averaged over the group generated by the operations of
+    these routines and those of the sectors (:func:`.sector_symmetry.fortran_force_operations`) where the caller
+    names none (an ionic loop passes those of :func:`with_periodic_operations`).  The three local terms, equivariant
+    for the fields of the sectors, are those of one atom per orbit of the group of the sectors turned onto the others
+    (:func:`_local_orbit_operations`; ``phase_seconds["local_representatives"]`` and ``["local_site_asymmetry"]``,
+    Ry/bohr, report how many were summed and how far the checked atoms are from their turned values).
     """
 
     from parsec_python.Forces import assemble_forces
@@ -879,12 +975,20 @@ def compute_device_periodic_forces(system, result, *, symmetrize: bool = True, o
     )
     from .compute import _nonlocal_forces, correction_forces
 
-    if getattr(system.grid, "is_confined_periodic", False) or getattr(
-        system.grid, "is_general_periodic", False
-    ):
+    if getattr(system.grid, "is_confined_periodic", False):
         raise NotImplementedError(
-            "the accelerated forces of a periodic cell take the orthorhombic grid of a bulk "
-            "cell; wires, slabs and Fortran's general grid run on the reference solver"
+            "the accelerated forces of a periodic cell take the grid of a bulk cell; wires and slabs run on the "
+            "reference solver"
+        )
+    if getattr(system.grid, "is_general_periodic", False) and (
+        getattr(system, "hubbard", None) is not None or getattr(system, "hubbard_device", None) is not None
+    ):
+        # Fortran's general grid (since 2026-11-23): the local terms of its potential (Forces/periodic_spline.py over
+        # its lattice balls, or the readable sums) and the nonlocal term of the projectors with their lattice images,
+        # as on the orthorhombic grid; the LDA+U term was not validated there.
+        raise NotImplementedError(
+            "the accelerated LDA+U forces of a cell on Fortran's general grid are not validated: the reference "
+            "solver computes them"
         )
     started = perf_counter()
     clock: dict[str, float] = {}
@@ -896,13 +1000,28 @@ def compute_device_periodic_forces(system, result, *, symmetrize: bool = True, o
     clock["ion_ion"] = perf_counter() - started
     mark = perf_counter()
     density, residual, xc = periodic_force_fields(system, result)
-    # The readable entry: inside device_periodic_forces it differentiates the
-    # device fields on the device, outside the fields of the readable builders.
-    local = _spline_species_local_forces(system, atoms, specifications, lattice, density, residual, xc, clock)
-    if local is None:
-        local = periodic_local_forces(
-            system.grid, atoms, system.pseudopotentials, specifications, lattice, density, residual, xc
+
+    def local_terms(chosen):
+        # The readable entry: inside device_periodic_forces it differentiates the
+        # device fields on the device, outside the fields of the readable builders.
+        return periodic_local_forces(
+            system.grid, chosen, system.pseudopotentials, specifications, lattice, density, residual, xc
         )
+
+    # Fortran's G-space local potential with Cubic_Spline species: the FFT ionic term and the CUDA kernel of the
+    # self-consistency term (_spline_species_local_forces); else the readable sums, over one atom per orbit in sectors.
+    local = _spline_species_local_forces(system, atoms, specifications, lattice, density, residual, xc, clock)
+    orbits = None if local is not None else _local_orbit_operations(system)
+    if local is None and orbits is None:
+        local = local_terms(atoms)
+    elif local is None:
+        # In sectors (PARSEC_FORTRAN_SECTOR_FORCES=auto): the terms of one atom per orbit of the group of the
+        # sectors, turned onto the others; a few other atoms checked against their turned values (Ry/bohr).
+        from .periodic_local import orbit_local_forces
+
+        local, details = orbit_local_forces(local_terms, atoms, orbits, self_consistency=True)
+        clock["local_representatives"] = float(details["representatives"])
+        clock["local_site_asymmetry"] = float(details["site_asymmetry"])
     clock["local"] = perf_counter() - mark
     mark = perf_counter()
     separable = _nonlocal_forces(system, result, clock)
@@ -912,6 +1031,13 @@ def compute_device_periodic_forces(system, result, *, symmetrize: bool = True, o
         operations = None
     elif operations is None:
         operations = periodic_force_operations(system, None)
+        # In the sectors of the point group of the cell (PARSEC_FORTRAN_SECTOR_FORCES=auto) also over the group of
+        # the sectors, which the nonlocal term is complete over (_sector_atom_forces) and the moved atoms keep.
+        sectors = _sector_operations(system)
+        if sectors is not None:
+            from .sector_symmetry import fortran_force_operations
+
+            operations = fortran_force_operations(operations, sectors)
     forces = assemble_forces(
         positions,
         repulsion,

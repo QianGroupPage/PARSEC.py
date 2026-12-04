@@ -346,6 +346,38 @@ over the `(2N-1)^3` points `r_i + (dx,dy,dz)h/N` with the weights
 any of its fine points lies within the projector radius. That is separate
 from the kinetic finite-difference order.
 
+The weights are those of linear interpolation from the coarse grid, so
+`h³ sum_j beta_alm(j) psi_j` becomes the integral of the projector against the
+linear interpolant of the orbital. For an orbital that varies on the scale of
+`h`, that interpolant is too small near the atom and every projection loses
+weight at order `h²`, while plain sampling of a smooth projector is already
+accurate. The 4d pseudo-orbital of the Ag table of the tests
+(`tests/data/Ag_POTRE.DAT`, local s) projects onto its own projector with
+0.876 of the radial value at `h = 0.45` bohr with `Double_grid_order 2`
+(0.943 at 0.30, 0.974 at 0.20 bohr; order 3: 0.856, 0.933, 0.969), and with
+1.000 within 6e-4 at order one; the s channels of POTRE tables of C, Si and
+O lose 0.4 to 3.4 % at 0.45 bohr. The nonlocal energy of a channel scales with
+the square of its projections, so the d channel of Ag, -7.3 Ry per electron in
+its atomic orbital, loses about a quarter. An Ag3 cluster (sphere of 10 bohr,
+order-12 stencil) gives -181.212 Ry at `h = 0.45` bohr with order 2 and
+-177.681 Ry with order 3 against -218.482 Ry with order one, and -197.226
+against -218.406 Ry at 0.30 bohr; PARSEC 1.5 gives the same energies (within
+1e-8 Ry with `Hartree_Boundary_Tolerance: off`, within 6e-5 Ry with the
+default boundary values). With the order-8 stencil the gap closes as `h²`,
+from 37.6 Ry at 0.45 bohr to 10.6 Ry at 0.20 bohr, while order one moves by
+0.52 Ry over the same range; fcc Ag at the Gamma point lies 55 Ry higher per
+four atoms at `h = a/16`. With LDA+U on the Ag d shell, the d levels of the
+order-2 cluster reach the Fermi level and the SCF does not converge in 400
+iterations, in PARSEC 1.5 as here, while order one converges in under 30. For
+s and p valence the shifts are small: 8 mRy for CH4 at 0.4 bohr, 10 mRy for
+Si5H12 at 0.45 bohr, 12 mRy for the Si8 cell at 0.43 bohr; H2O at 0.4 bohr
+comes out 0.30 Ry lower (the oxygen s channel is repulsive). The forces are
+the derivatives of the double-grid energy. The report prints these
+projections after the double-grid warning, for every species and channel
+whose share falls below 0.99, with the first-order change of the nonlocal
+energy of the reference configuration
+(`V_ion/double_grid.double_grid_note_lines`; output only).
+
 ### Ion-ion energy
 
 For an isolated system, `forceion.f90:39-96` uses
@@ -582,8 +614,15 @@ sum_i f_i = Ne/2
 ```
 
 Each `f_i` lies in `[0,1]`; the factor two for spin degeneracy is applied
-elsewhere. The bisection count tolerance is `1e-12`, maximum iterations 100,
-and exponent cutoff 35.
+elsewhere. The bisection count tolerance is `1e-10`, maximum iterations 1000,
+and exponent cutoff 36.7 (`flevel.f90:43-51` of PARSEC 1.5; the tree before
+had `1e-12`, 100 and 35). The bisection stops at the first level whose count
+is within the tolerance, so inside a gap, where the count differs from
+`Ne/2` only by the thermal tails, the level it reports can lie anywhere the
+tails stay below the tolerance. This port places such a level at the root of
+the count, `midgap + (kB T/2) ln(g_h/g_l)` for a highest filled level of
+degeneracy `g_h` and a lowest empty one of `g_l`
+(`PARSEC_FERMI_GAP_ROOT=on`, the default; `off` keeps the bisection's level).
 
 A negative `Fermi_Temp` replaces the search by the occupations of the file
 `occup.in` (`initial.f90:461-523`). Each spin channel has a section there: a
@@ -671,11 +710,28 @@ fbar = f_n + sum_i c_i (f_(n-i)-f_n)
 x_(n+1) = xbar + beta fbar.
 ```
 
-No Kerker preconditioner is applied in this default isolated path. A 3-D
-periodic cell may filter the residual by `Mixing_Preconditioner: kerker`
+No preconditioner is applied in this default path, except in a 3-D periodic
+cell whose state screens as a metal at the cell's longest wavelengths
+(`Mixing_Preconditioner: auto`, the default, under
+`PARSEC_BULK_METAL_PRECONDITIONER=auto`, `Mixer/metal_class.py`): where the
+plain step `alpha (1 + q^2/G_min^2)` exceeds 2 (`q` the Thomas-Fermi
+wavevector of the run's own density of states at the Fermi level, `G_min` the
+smallest wavevector of the cell, also where a supercell stands for its k-point
+mesh) and the LDOS model of the
+response says that the filter halves its condition number, the residual is
+filtered by Kerker's `P(G) = G^2/(G^2 + q^2)` at that `q`; clusters, slabs,
+wires, gapped states and small cells keep the plain mixer bit for bit, as does
+a state whose levels hold no occupied band over which a density of states
+could be measured (one atom's half-filled band at the Gamma point: a single
+occupied level at the Fermi level, whose `1/(2 kT)` is a width of `Fermi_Temp`
+and not a density of states).  Any
+geometry may filter the residual by `Mixing_Preconditioner: kerker`
 (`Mixer/preconditioner.py`, opt-in; Fortran PARSEC has no such option):
 `R -> P R` with `P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`, `P(0) = 1`, before the
-mixer sees it.
+mixer sees it (a slab, wire or cluster on the box of its grid), or take the
+step `(1 - v_c chi0)^-1 R` of the local density of states at the Fermi level
+by `Mixing_Preconditioner: ldos` (`Mixer/ldos_preconditioner.py`, opt-in;
+Herbst and Levitt's model).
 
 ## Total energy
 
@@ -758,7 +814,8 @@ hence the path of the SCF loop and not its fixed point.
 2. `flevel.f90` finds **one** Fermi level for both channels by the same
    bisection, with `sum_s sum_i f_s,i = N_e` and `f` in `[0, 1]`. It starts
    at the highest eigenvalue with the lowest and highest as bounds, so the
-   level it reports inside a gap is a property of that bisection. The
+   level it reports inside a gap is a property of that bisection (this port
+   reports the root of the count there, see "Occupations and density"). The
    electrons of a channel are `totel(s) = sum_i f_s,i`; the net magnetic
    moment is `totel(up) - totel(down)` Bohr magnetons.
 3. `newrho.F90` builds `rho_s = h^-3 sum_i f_s,i |psi_s,i|^2` (its factor

@@ -262,6 +262,24 @@ def fortran_periodic_backend(
                 convergence_criterion=convergence_criterion,
                 **state,
             )
+        # An MPI run on the k-point pools, which gather no orbitals of the k-points: for a bulk cell the nonlocal force
+        # summed by the ranks over their columns in the last step (compute_forces "fortran"); for a wire or slab
+        # without spin none (its forces solve every k-point again from the returned potential,
+        # Forces.wire_slab.wire_slab_kpoint_nonlocal_forces; the command line refuses one with spin under --mpi);
+        # otherwise the orbitals of every k-point kept for the forces, as before
+        pooled = _kpoints_on_mpi_pools()
+        confined = bool(getattr(system.grid, "is_confined_periodic", False))
+        if pooled and confined:
+            if system.input.scf.spin_polarized:
+                raise NotImplementedError(
+                    "the forces of a spin-polarized wire or slab with k-points read the orbitals of every k-point, "
+                    "which the MPI k-point pools do not gather: run it without --mpi"
+                )
+            orbitals = {}
+        elif pooled:
+            orbitals = {"compute_forces": "fortran"}
+        else:
+            orbitals = {"keep_wavefunctions": True}
         if system.input.scf.spin_polarized:
             from ..SCF.kpoints import run_scf_kpoints_spin_polarized
 
@@ -272,8 +290,8 @@ def fortran_periodic_backend(
                 k_points,
                 k_weights,
                 callback=callback,
-                keep_wavefunctions=True,
                 initial_potentials=warm_start,
+                **orbitals,
                 **state,
             )
         if convergence_criterion is not None:
@@ -308,7 +326,7 @@ def fortran_periodic_backend(
             k_weights,
             callback=callback,
             initial_potential=initial,
-            keep_wavefunctions=True,
+            **orbitals,
             **state,
             **meta,
         )
@@ -327,6 +345,31 @@ def fortran_periodic_backend(
         ),
         symmetry_operations=operations,
     )
+
+
+def _kpoints_on_mpi_pools() -> bool:
+    """Whether the scalar and collinear spin k-point drivers of this run solve on the MPI k-point pools (``--mpi``,
+    ``parsec_python.acceleration.SCF.kpoint_pools``), which keep no orbitals of the k-points; ``False`` in one process
+    or without the accelerated package."""
+
+    try:
+        from ..acceleration.Parallel import mpi
+    except ImportError:
+        return False
+    return bool(mpi.requested())
+
+
+def _spinors_on_mpi_pools() -> bool:
+    """Whether the spinor k-point drivers of this run solve on the MPI k-point pools (``--mpi`` and
+    ``PARSEC_MPI_SPINOR_POOLS=auto``, ``parsec_python.acceleration.SCF.kpoint_pools``); ``False`` in one process or
+    without the accelerated package."""
+
+    try:
+        from ..acceleration.Parallel import mpi
+        from ..acceleration.SCF.kpoint_pools import mpi_spinor_pools_setting
+    except ImportError:
+        return False
+    return bool(mpi.requested() and mpi_spinor_pools_setting() == "auto")
 
 
 def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicBackend:
@@ -424,12 +467,17 @@ def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicB
                 driver = run_self_consistent_soc_kpoints_spin_polarized
             else:
                 driver = run_self_consistent_soc_kpoints
+            # An MPI run on the k-point pools (PARSEC_MPI_SPINOR_POOLS=auto), which gather no spinors of the k-points:
+            # the terms of the forces summed by the ranks over their columns in the last step (compute_forces
+            # "fortran"); otherwise the spinors of every k-point kept for the forces, as before
+            pooled = _spinors_on_mpi_pools()
             return driver(
                 system,
                 k_points,
                 weights,
                 callback=callback,
-                keep_wavefunctions=True,
+                keep_wavefunctions=not pooled,
+                **({"compute_forces": "fortran"} if pooled else {}),
                 **start,
                 **start_state,
             )
@@ -469,7 +517,7 @@ def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicB
 
 
 def periodic_backend(
-    k_points=None, k_weights=None, potential_extrapolation: str = "none"
+    k_points=None, k_weights=None, potential_extrapolation: str = "none", *, file_keep=None
 ) -> IonicBackend:
     """The readable path for a periodic cell: the Gamma point, or a uniform k-point sampling.
 
@@ -481,6 +529,9 @@ def periodic_backend(
     the irreducible wedge of a mesh (``PARSEC_KPOINT_FORCE_WEDGE``) they are completed and averaged over its group,
     which keeps the structure in it.  The
     k-point loops start their eigenproblems cold after a move; the Gamma loop carries its eigensubspace over.
+    ``file_keep`` (a function of no arguments) gives the keywords that make the k-point loop of every structure keep
+    its orbitals for ``parsec.dat`` (:meth:`parsec_python.Output.output_files.RunOutputFiles.kpoint_keep`); the other
+    fields that keeping adds are dropped, so the energies, forces and moves are those without it.
     """
 
     from functools import partial
@@ -513,14 +564,21 @@ def periodic_backend(
                 compute_forces=True,
             )
         if sampled:
-            return run_scf_kpoints(
-                system,
-                k_points,
-                k_weights,
-                callback=callback,
-                compute_forces=True,
-                warm_start=warm_start,
-                convergence_criterion=convergence_criterion,
+            from ..Output.output_files import orbitals_for_file_only
+
+            keep = {} if file_keep is None else dict(file_keep())
+            return orbitals_for_file_only(
+                run_scf_kpoints(
+                    system,
+                    k_points,
+                    k_weights,
+                    callback=callback,
+                    compute_forces=True,
+                    warm_start=warm_start,
+                    convergence_criterion=convergence_criterion,
+                    **keep,
+                ),
+                bool(keep),
             )
         return run_scf(
             system, callback=callback, warm_start=warm_start, convergence_criterion=convergence_criterion
@@ -529,6 +587,13 @@ def periodic_backend(
     def forces(system, result, *, symmetrize=False, operations=None):
         if symmetrize or operations is not None:
             raise ValueError("a periodic cell has no point-group symmetrization of its forces here")
+        if sampled and getattr(system.input.scf, "is_hybrid", False):
+            # a hybrid whose Fock loop moved to the deferred wedge of its mesh (PARSEC_HYBRID_KPOINT_FORCE_WEDGE=auto,
+            # the default, with PARSEC_HYBRID_KPOINT_WEDGE=auto): its forces are completed and averaged over the
+            # wedge's group
+            from ..SCF.hybrid_periodic import hybrid_force_system
+
+            system = hybrid_force_system(system, result)
         return compute_periodic_forces(system, result)
 
     keywords = extrapolation_keywords(potential_extrapolation)

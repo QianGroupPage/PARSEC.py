@@ -14,11 +14,17 @@ through ``r - R_a``, so
 
 with ``grad`` the gradient with respect to the electron coordinate and
 ``D`` built from the final orbitals.  The gradient of a sampled projector is
-``sqrt(h^3) [R_d grad Y + R_d' Y d/|d|]`` with ``R_d'`` the slope of the
-linear interpolant of :func:`parsec_python.Hamiltonian.hubbard.interpolate_hubbard_radial`:
-the exact derivative of the sampled projector, so the forces are the exact
-derivative of the discrete energy except where a grid point crosses the
-projector radius (the projector is cut where ``R_d`` is not zero).
+``sqrt(h^3) [R_d grad Y + R_d' Y d/|d|]`` with ``R_d'`` the slope of
+:func:`parsec_python.Hamiltonian.hubbard.interpolate_hubbard_radial`: the
+exact derivative of the sampled projector.  With the smooth projectors of
+``PARSEC_LDAU_SMOOTH_PROJECTORS`` (the default) the energy is twice
+differentiable in the positions and the forces are its derivative.  Under
+``off`` (the projectors of ``upot.F90``, cut where ``R_d`` is not zero and
+interpolated linearly) the forces are the exact derivative of the discrete
+energy except where a grid point crosses the projector radius (the energy
+jumps) or the distance of a point crosses a sample of the radial table (the
+derivative jumps), so over finite steps the slope of the energy differs from
+the force there.
 
 With ``J != 0`` the potential matrix of PARSEC is not symmetric and not the
 derivative of its energy (see the module of the term), so there is no force
@@ -37,12 +43,33 @@ from ..Hamiltonian.hubbard import (
     HUBBARD_ORBITALS,
     HubbardProjectors,
     hubbard_support,
+    support_tree,
     hubbard_terms_from_orbitals,
     interpolate_hubbard_radial,
+    ldau_smooth_projectors_fraction,
     periodic_replica_translations,
 )
 from ..models import Atom
+from ..V_ion.ionic_potential import projector_center_setting, projector_gradient_distance, projector_gradient_rule
 from .nonlocal_force import real_harmonics_with_gradients
+
+
+def _gradient_samples(potential, distance: np.ndarray, setting: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(R_d, R_d', 1/|d|)`` of a gradient sample at ``distance`` (``PARSEC_PROJECTOR_CENTER``).
+
+    ``auto``: all three at :func:`parsec_python.V_ion.ionic_potential.projector_gradient_distance` (3e-3 bohr next to
+    the atom, ``|d|`` beyond), the rule of the Kleinman-Bylander gradients; the d tables follow ``c r^2`` from their
+    first sample on to 1e-5, so this changes the gradients by round-off and keeps every route on one rule.  ``tip`` and
+    ``off``: ``upot.F90``'s clamp of the distance at the first radial sample, as before.  Smooth projectors
+    (``PARSEC_LDAU_SMOOTH_PROJECTORS``) take that clamp under every setting: the exact derivative of their values.
+    """
+
+    if not ldau_smooth_projectors_fraction() and projector_gradient_rule(potential, setting) == "floor":
+        sampled = projector_gradient_distance(distance, potential)
+        radial, slope = interpolate_hubbard_radial(potential, sampled)
+        return radial, slope, 1.0 / sampled
+    radial, slope = interpolate_hubbard_radial(potential, distance)
+    return radial, slope, 1.0 / np.maximum(distance, potential.radii[0])
 
 
 def _double_grid_hubbard_gradients(
@@ -60,6 +87,7 @@ def _double_grid_hubbard_gradients(
     coordinates = np.asarray(grid.coordinates, dtype=np.float64)
     spacing = float(grid.spacing)
     position = np.asarray(position, dtype=np.float64)
+    setting = projector_center_setting()
     rows: list[np.ndarray] = []
     values: list[np.ndarray] = []
     for translation in translations:
@@ -71,8 +99,7 @@ def _double_grid_hubbard_gradients(
         points, fine = support.radius.shape
         distance = support.radius.reshape(-1)
         relative = support.relative.reshape(-1, 3)
-        radial, slope = interpolate_hubbard_radial(potential, distance)
-        inverse = 1.0 / np.maximum(distance, potential.radii[0])
+        radial, slope, inverse = _gradient_samples(potential, distance, setting)
         unit = relative * inverse[:, None]
         harmonics, harmonic_gradients = real_harmonics_with_gradients(
             HUBBARD_ANGULAR_MOMENTUM, unit, inverse
@@ -98,9 +125,11 @@ def build_hubbard_projector_gradients(
     """``grad phi_a,m`` for every column of ``projectors`` (x, y, z).
 
     The support entries and the radial interpolation are those of
-    :func:`parsec_python.Hamiltonian.hubbard.build_hubbard_projectors`.
+    :func:`parsec_python.Hamiltonian.hubbard.build_hubbard_projectors`; next to an atom the distance of the gradient
+    follows ``PARSEC_PROJECTOR_CENTER`` (:func:`_gradient_samples`).
     """
 
+    setting = projector_center_setting()
     translations = periodic_replica_translations(lattice_vectors)
     coordinates = np.asarray(grid.coordinates, dtype=np.float64)
     sqrt_volume = np.sqrt(grid.volume_element)
@@ -108,6 +137,8 @@ def build_hubbard_projector_gradients(
     columns: list[np.ndarray] = []
     values: tuple[list, list, list] = ([], [], [])
     order = int(getattr(getattr(grid, "settings", None), "double_grid_order", 1) or 1)
+    # (the support of each atom from the points a tree finds near its images: the same entries bit for bit)
+    tree = support_tree(coordinates) if order == 1 else None
     for block, index in enumerate(projectors.atom_indices):
         atom = atoms[index]
         potential = potentials[atom.symbol]
@@ -135,11 +166,11 @@ def build_hubbard_projector_gradients(
             atom.position,
             projectors.cutoff_radii[atom.symbol],
             translations,
+            tree=tree,
         )
         distance = np.linalg.norm(relative, axis=1)
-        radial, slope = interpolate_hubbard_radial(potential, distance)
-        # ylm_real sees rr/max(|rr|, rs(2)), as upot.F90 clamps rnorm.
-        inverse = 1.0 / np.maximum(distance, potential.radii[0])
+        # ylm_real sees rr/max(|rr|, rs(2)), as upot.F90 clamps rnorm (tip, off); auto: the distance of the KB gradients
+        radial, slope, inverse = _gradient_samples(potential, distance, setting)
         unit = relative * inverse[:, None]
         harmonics, harmonic_gradients = real_harmonics_with_gradients(
             HUBBARD_ANGULAR_MOMENTUM, unit, inverse

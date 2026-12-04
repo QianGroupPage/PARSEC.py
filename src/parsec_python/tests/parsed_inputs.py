@@ -139,6 +139,13 @@ def reference_cache_key(problem, roots: dict[str, Path]) -> tuple[str, str]:
     environment = {
         name: value for name, value in os.environ.items() if name not in _KEY_SWITCHES
     }
+    # the stored records were made under the quadrature of the KB denominators of PARSEC 1.5 (the default before
+    # 2026-11-23), which the key leaves out
+    environment["PARSEC_KB_QUADRATURE"] = "trapezoid"
+    # and under the tables as the files give them (PARSEC_LOCAL_FILTER=off; the filter to the grid is the default
+    # since 2026-11-23)
+    environment["PARSEC_LOCAL_FILTER"] = "off"
+    environment["PARSEC_LDAU_SMOOTH_PROJECTORS"] = "off"
     with (
         patch.object(driver, "sha256", lambda: recorder),
         patch.dict(os.environ, environment, clear=True),
@@ -212,12 +219,16 @@ def input_record(
     """Parse an input and describe the problem, or the error it stops with."""
 
     try:
-        translation = parse_parsec_input(
-            path, pseudopotential_directory=pseudopotential_directory
-        )
+        # the stored records were made when a species without Cubic_Spline took PARSEC 1.5's linear tables
+        with patch.dict(os.environ, {"PARSEC_CUBIC_SPLINE_DEFAULT": "off"}):
+            translation = parse_parsec_input(
+                path, pseudopotential_directory=pseudopotential_directory
+            )
     except Exception as error:
         return {"error": [type(error).__name__, portable(str(error), roots)]}
-    return problem_record(translation, roots)
+    # and when the spline of a local potential reached rs(ns-1) (the set-up key of a Cubic_Spline species)
+    with patch.dict(os.environ, {"PARSEC_SPLINE_COULOMB_TAIL": "off"}):
+        return problem_record(translation, roots)
 
 
 # Benzene with every keyword the mistakes below touch.  Its pseudopotentials

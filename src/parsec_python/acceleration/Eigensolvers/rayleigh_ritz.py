@@ -10,6 +10,7 @@ import numpy as np
 from scipy.linalg import solve_triangular
 
 from ..backends.cupy import device_stage, require_cupy
+from ..backends.device_checks import all_finite
 from .handover import (
     HANDOVER_MODES,
     HandoverStep,
@@ -95,6 +96,20 @@ def generalized_ritz_requested(row_count: int, column_count: int) -> bool:
         )
     work = int(row_count) * int(column_count) * int(column_count)
     return work >= threshold
+
+
+def ritz_route_rows(operator: Any, rows: int) -> int:
+    """The rows by which :func:`generalized_ritz_requested` chooses the Ritz route of ``operator``'s basis.
+
+    ``rows`` itself, but for a unit of irreducible representations on partner rows
+    (``PARSEC_ORBITAL_IRREP_ROWS=partner``): its operator names the rows of the sector of ``H`` it was cut from
+    (``ritz_route_rows``), whose route it keeps.  The work threshold of the route was measured on sectors; on the
+    halved rows of a 1728-atom diamond cube the QR route took the units twice the time of the generalized step
+    per call (0.23 against 0.12 s on A100).
+    """
+
+    route = getattr(operator, "ritz_route_rows", None)
+    return int(rows) if route is None else int(route)
 
 
 def _generalized_condition_limit() -> float:
@@ -568,8 +583,10 @@ def streaming_workspace_bytes(rows: int, columns: int) -> int:
     a shared basis count theirs (:func:`gram_multiple`): the count does not
     move with that switch, and the same sectors stay on their devices at
     every multiple.  The buffer itself is the count with a multiple of 1
-    and never more: a slab cut down to a whole multiple leaves the tile as
-    the larger view, which is within ``8 * columns`` bytes of the budget.
+    and never more, but where the budget binds: there it is the budget
+    (:func:`_streaming_workspace`), less than ``8 * columns`` bytes more.
+    A slab cut down to a whole multiple leaves the tile as the larger view,
+    which is within ``8 * columns`` bytes of the budget.
     """
 
     rows, columns = int(rows), int(columns)
@@ -595,12 +612,26 @@ def _streaming_workspace(matrix: Any):
     solve on the device (:func:`dense_solve_on_device`) therefore takes its
     work arrays, a few ``m x m`` ones, in addition to the buffer and not out
     of a released slab.
+
+    Where the budget binds (a basis larger than it: the tile holds fewer
+    rows than the basis), the buffer is the budget itself, of which the
+    larger view takes all but less than a row of the tile (``8 * columns``
+    bytes).  The sectors of one device that share a budget then take
+    buffers of one size, and the block that one gave back serves the next:
+    sized by their views, a buffer of a sector of 307 columns was 2 KiB
+    larger than that of the sector of 363 before it, which the memory pool
+    could then not hand it, so that the nanodiamond C1213H412 in four
+    sectors on one A100 took two more buffers of 1 GiB in every later SCF
+    step (pool 14,081 MiB for 11,916 MiB in use).  The views, and every
+    number, are the same.
     """
 
     cp, _ = require_cupy()
     rows, columns = map(int, matrix.shape)
     width, tile = _streaming_shape(matrix)
-    backing = cp.empty(max(rows * width, tile * columns), dtype=cp.float64)
+    used = max(rows * width, tile * columns)
+    budget = _streaming_bytes(int(matrix.nbytes), one_array_buffer_limit(rows)) // 8
+    backing = cp.empty(budget if tile < rows and used <= budget else used, dtype=cp.float64)
     slab = cp.ndarray(
         (rows, width), dtype=cp.float64, memptr=backing.data, order="F"
     )
@@ -981,7 +1012,7 @@ def _device_overlap_condition(overlap: Any) -> float:
 
     cp, _ = require_cupy()
     policy = _condition_policy(on_device=True)
-    if policy == "symmetric" and bool(cp.isfinite(overlap).all().item()):
+    if policy == "symmetric" and all_finite(overlap):
         try:
             with cupyx.errstate(linalg="raise"):
                 values = cp.asnumpy(cp.linalg.eigvalsh(overlap))
@@ -1243,7 +1274,7 @@ def solve_whitened_ritz_on_device(
             # The triangular solves report nothing.  A non-finite whitened
             # matrix is rejected here, before cuSOLVER, as the host
             # eigensolver or the audit rejects it.
-            if not bool(cp.isfinite(whitened).all().item()):
+            if not all_finite(whitened):
                 raise np.linalg.LinAlgError("whitened projection is not finite")
             # cuSOLVER reads the lower triangle of the whitened matrix only.
             if eigensolver is not None:
@@ -1405,7 +1436,7 @@ def solve_whitened_handover_on_device(
                 left_projected.T,
                 lower=True,
             ).T
-            if not bool(cp.isfinite(whitened).all().item()):
+            if not all_finite(whitened):
                 raise np.linalg.LinAlgError("whitened projection is not finite")
             if mode == "triangular":
                 eigenvalues, whitened_vectors = cp.linalg.eigh(whitened)
@@ -1811,6 +1842,7 @@ __all__ = [
     "generalized_rayleigh_ritz",
     "generalized_ritz_requested",
     "gram_multiple",
+    "ritz_route_rows",
     "one_array_buffer_limit",
     "rayleigh_ritz",
     "solve_whitened_ritz",

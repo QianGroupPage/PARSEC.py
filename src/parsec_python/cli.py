@@ -62,7 +62,13 @@ from .SCF.bands import (
     run_band_structure,
 )
 from .SCF.kpoints import run_scf_kpoints, run_scf_kpoints_spin_polarized
-from .SCF.kpoint_solver import parallel_backend_report, parallel_backend_uses_device
+from .SCF.wedge_check import run_checked_wedge, wedge_check_applies
+from .SCF.kpoint_solver import (
+    parallel_backend_report,
+    parallel_backend_uses_device,
+    start_kpoint_setup_notes,
+    stop_kpoint_setup_notes,
+)
 from .SCF.noncollinear import (
     run_self_consistent_noncollinear,
     run_self_consistent_noncollinear_kpoints,
@@ -182,7 +188,7 @@ def _k_point_payload(result) -> dict[str, np.ndarray]:
     eigenvalues = getattr(result, "eigenvalues", None)
     if eigenvalues is None:
         eigenvalues = result.eigenvalues_up
-    return {
+    payload = {
         "k_points_cartesian_inv_bohr": k_points,
         "k_weights": np.asarray(weights, dtype=float),
         "n_kpoints": np.asarray(k_points.shape[0]),
@@ -190,6 +196,12 @@ def _k_point_payload(result) -> dict[str, np.ndarray]:
             np.asarray(eigenvalues).size // k_points.shape[0]
         ),
     }
+    # A k-point mesh solved as its supercell lists at every k-point the levels its Bloch phases give it, which can be
+    # fewer than the states of a k-point of the run (SCF/supercell_levels.py): those are kept for --bands-from.
+    run_states = getattr(result, "run_states_per_kpoint", None)
+    if run_states is not None:
+        payload["run_states_per_kpoint"] = np.asarray(int(run_states))
+    return payload
 
 
 def _scf_potential_payload(result) -> dict[str, np.ndarray]:
@@ -277,6 +289,12 @@ def _ionic_payload(forces=None, relaxation=None, dynamics=None) -> dict[str, np.
         spin_orbit = getattr(forces, "spin_orbit", None)
         if spin_orbit is not None:
             payload["forces_spin_orbit"] = np.asarray(spin_orbit)
+        boundary = getattr(forces, "hartree_boundary", None)
+        if boundary is not None:
+            payload["forces_hartree_boundary"] = np.asarray(boundary)
+        nuclear = getattr(forces, "nuclear_gradient", None)
+        if nuclear is not None:
+            payload["forces_nuclear_gradient"] = np.asarray(nuclear)
     if relaxation is not None and relaxation.records:
         records = relaxation.records
         payload["relaxation_positions"] = np.asarray([item.positions for item in records])
@@ -458,6 +476,11 @@ def save_result_archive(
             [channel.electron_count for channel in channels]
         )
         payload["net_magnetic_moment"] = np.asarray(result.net_magnetic_moment)
+        # The weighted sectors list every partner of the last multiplet of each channel, so the two channels may
+        # hold different numbers of levels: the shorter lists are padded (levels NaN, occupations and sector labels
+        # 0) and spin_state_counts says how many each channel holds.  Lists of equal lengths are written as before.
+        counts = [np.asarray(channel.eigenvalues).size for channel in channels]
+        unequal = len(set(counts)) > 1
         for name, member in (
             ("eigenvalues", "spin_eigenvalues_ry"),
             ("occupations", "spin_occupations"),
@@ -468,9 +491,20 @@ def save_result_archive(
             ("output_effective_potential", "spin_output_effective_potential_ry"),
             ("next_effective_potential", "spin_next_effective_potential_ry"),
         ):
-            payload[member] = np.asarray(
-                [getattr(channel, name) for channel in channels]
-            )
+            values = [getattr(channel, name) for channel in channels]
+            if unequal and name in ("eigenvalues", "occupations", "representations") and all(
+                value is not None for value in values
+            ):
+                arrays = [np.asarray(value).ravel() for value in values]
+                width = max(array.size for array in arrays)
+                fill = np.nan if name == "eigenvalues" else 0
+                values = [
+                    np.concatenate((array, np.full(width - array.size, fill, dtype=np.result_type(array, fill))))
+                    for array in arrays
+                ]
+            payload[member] = np.asarray(values)
+        if unequal:
+            payload["spin_state_counts"] = np.asarray(counts)
         payload["scf_spin_history"] = np.asarray(
             [
                 [
@@ -923,19 +957,32 @@ def start_output_files(files: RunOutputFiles, translation, system, log, *, k_sam
     spinors = bool(problem.scf.self_consistent_spin_orbit or problem.scf.noncollinear)
     # Spinors (wfnsave.F90 with mxwd = 2) take two complex components per point.
     spin_count = 2 if problem.scf.spin_polarized or spinors else 1
+    from .Output.parsec_dat import kpoint_wavefunctions_setting
+
     files.plan_wavefunctions(
         system.grid.size,
         planned_state_count(problem, system.electron_count),
         spin_count,
         complex_values=k_sampling is not None or spinors,
+        # PARSEC_KPOINT_WAVEFUNCTIONS=auto: a block of orbitals for every k-point of the scalar and collinear loops
+        **(
+            {"kpoint_count": len(k_sampling[0])}
+            if k_sampling is not None and not spinors and kpoint_wavefunctions_setting() == "auto"
+            else {}
+        ),
     )
     # Spinor runs and wires and slabs write
     # parsec.dat as every other run.
     files.start()
 
 
-def load_restart_start(translation, system, log, directory: Path, *, k_sampling=None):
-    """``Restart_Run``: the warm start of the first SCF loop, ``None`` without it."""
+def load_restart_start(translation, system, log, directory: Path, *, k_sampling=None, fields_out=None):
+    """``Restart_Run``: the warm start of the first SCF loop, ``None`` without it.
+
+    ``fields_out``, a list, receives the :class:`parsec_python.SCF.restart.RestartFields` read (the
+    accelerated CLI tests their densities against the point group of the atoms without reading the file
+    again).
+    """
 
     if not translation.restart_run:
         return None
@@ -944,6 +991,8 @@ def load_restart_start(translation, system, log, directory: Path, *, k_sampling=
         from .SCF.restart import load_wfndat_restart, wfndat_report_lines
 
         restart, warm_start = load_wfndat_restart(directory / "wfn.dat", system)
+        if fields_out is not None:
+            fields_out.append(restart.fields)
         log.write("\n".join(wfndat_report_lines(restart)))
         if getattr(translation.problem.eigensolver, "fixed_state_count", False):
             from .SCF.restart import check_fixed_state_count
@@ -953,7 +1002,7 @@ def load_restart_start(translation, system, log, directory: Path, *, k_sampling=
                 planned_state_count(translation.problem, system.electron_count),
             )
         return warm_start
-    from .SCF.restart import load_restart, restart_report_lines
+    from .SCF.restart import fortran_routine_counts, load_restart, restart_report_lines
 
     scf = translation.problem.scf
     fields, warm_start = load_restart(
@@ -962,7 +1011,11 @@ def load_restart_start(translation, system, log, directory: Path, *, k_sampling=
         complex_wavefunctions=k_sampling is not None,
         # restart_run.F90 with stype(2) = 2: the two spin components.
         spinors=bool(scf.self_consistent_spin_orbit and not scf.noncollinear),
+        # (error 364 says whether the file holds the grid of the Fortran-derived routines of this input)
+        fortran_counts=lambda: fortran_routine_counts(translation),
     )
+    if fields_out is not None:
+        fields_out.append(fields)
     log.write("\n".join(restart_report_lines(fields)))
     if getattr(translation.problem.eigensolver, "fixed_state_count", False):
         from .SCF.restart import check_fixed_state_count
@@ -970,6 +1023,7 @@ def load_restart_start(translation, system, log, directory: Path, *, k_sampling=
         check_fixed_state_count(
             fields.stored_states,
             planned_state_count(translation.problem, system.electron_count),
+            stored_kpoints=fields.stored_kpoints,
         )
     return warm_start
 
@@ -1008,8 +1062,12 @@ def _write_band_outputs(band_result, reporter, directory: Path, start: float) ->
     reporter.band_structure(band_result, files, time.perf_counter() - start)
 
 
-def _run_band_structure(system, translation, result, reporter, directory: Path) -> None:
-    """Fortran ``calc_bands``: bands along the ``bandstruc`` path after the SCF."""
+def _run_band_structure(system, translation, result, reporter, directory: Path, *, symmetry=None) -> None:
+    """Fortran ``calc_bands``: bands along the ``bandstruc`` path after the SCF.
+
+    ``symmetry``: the operations of the potential of an accelerated Gamma-cell SCF in sectors
+    (``SCF.bands.solve_kpoint_bands``); ``None`` here.
+    """
     bands = translation.problem.bands
     if bands is None:
         return
@@ -1032,6 +1090,7 @@ def _run_band_structure(system, translation, result, reporter, directory: Path) 
         fermi_level=result.fermi_level,
         number_of_states=np.asarray(eigenvalues).size // k_count,
         callback=_band_progress(reporter),
+        symmetry=symmetry,
     )
     _write_band_outputs(band_result, reporter, directory, start)
 
@@ -1105,7 +1164,7 @@ def _run_nscf(system, translation, reporter, log, arguments, *, start, archive_p
     from .Output.parsec_dat import read_parsec_dat
     from .Output.post_processing_output import nscf_report_lines
     from .SCF.nscf import restart_fermi_level, run_nscf
-    from .SCF.restart import RestartError, restart_fields, restart_report_lines
+    from .SCF.restart import RestartError, fortran_routine_counts, restart_fields, restart_report_lines
 
     problem = translation.problem
     settings = translation.nscf
@@ -1123,6 +1182,7 @@ def _run_nscf(system, translation, reporter, log, arguments, *, start, archive_p
         spin_count=spin_count,
         complex_wavefunctions=k_sampling is not None,
         spinors=spinors,
+        fortran_counts=lambda: fortran_routine_counts(translation),
     )
     log.write("\n".join(restart_report_lines(fields)))
     temperature = float(problem.scf.fermi_temperature_kelvin)
@@ -1458,6 +1518,89 @@ def _gamma_spin_on_kpoint_driver(translation, is_periodic: bool, has_soc_species
     return parallel_backend_uses_device()
 
 
+SPIN_IONIC_KPOINT_ENV = "PARSEC_SPIN_IONIC_KPOINT"
+
+
+def spin_ionic_kpoint_setting() -> str:
+    """``PARSEC_SPIN_IONIC_KPOINT``: ``auto`` (the default since 2026-11-21) or ``off``.
+
+    ``auto``: the forces, relaxation and molecular dynamics of a collinear spin-polarized bulk cell at the Gamma point
+    that run on the Fortran-derived routines of this CLI (the default for the forces of a spin-polarized PBE cell and
+    of ``Cubic_Spline`` inputs, ``Use_Fortran_Routines: .true.``; the command line of ``main.py`` hands them here)
+    take the 1x1x1 k-point run, whose eigenproblems the device k-point solver holds, as the single point of such a
+    cell does (:func:`_gamma_spin_on_kpoint_driver`); :func:`spin_ionic_kpoint_sampling` says for which inputs.
+    ``off``: the Gamma-point loop ``run_spin_scf`` with the eigensolvers of the host, as before (on A100 nodes 5 s
+    per SCF iteration of a 63-atom diamond vacancy against 0.15 s).
+    """
+
+    value = os.environ.get(SPIN_IONIC_KPOINT_ENV, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{SPIN_IONIC_KPOINT_ENV} must be auto or off, got {value!r}")
+    return value
+
+
+def spin_ionic_kpoint_sampling(translation, k_sampling, is_periodic: bool, has_soc_species: bool, *, restart=None):
+    """The k-point sampling of the ionic loop of the Fortran-derived periodic backend (``fortran_periodic_backend``).
+
+    ``k_sampling`` where the input has one.  Under ``PARSEC_SPIN_IONIC_KPOINT=auto`` a collinear spin-polarized bulk
+    cell at the Gamma point with a semilocal functional (no hybrid, meta-GGA, LDA+U, TS, ``occup.in``,
+    ``Symmetrize_Charge_Density``, spin-orbit species or spinors) runs as the 1x1x1 k-point mesh where the single
+    point of the cell takes the device k-point driver (:func:`_gamma_spin_on_kpoint_driver`): the loop of
+    :func:`parsec_python.SCF.kpoints.run_scf_kpoints_spin_polarized` keeps its Bloch orbitals of ``k = 0`` for the
+    forces of :mod:`parsec_python.Forces.periodic` (and ``parsec.dat``, which then holds them as the complex
+    wavefunctions of one k-point, with the mixed potentials), and a moved structure starts from the two channel
+    potentials of the one before.  ``None`` (the Gamma-point loop) otherwise.  The ``restart`` and
+    ``Energy_Refinement`` checks are defensive: the parser refuses a self-consistent ``Restart_Run`` of a periodic
+    spin cell and ``Energy_Refinement`` of a periodic input before this is asked.
+    """
+
+    if k_sampling is not None:
+        return k_sampling
+    if spin_ionic_kpoint_setting() == "off" or restart is not None:
+        return None
+    if getattr(translation, "energy_refinement", None) is not None:
+        return None
+    problem = translation.problem
+    scf = problem.scf
+    if not (scf.spin_polarized and is_periodic) or getattr(problem.grid, "periodicity", 3) != 3:
+        return None
+    if (
+        scf.is_hybrid
+        or getattr(scf, "is_meta_gga", False)
+        or scf.self_consistent_spin_orbit
+        or scf.noncollinear
+        or getattr(scf, "van_der_waals", False)
+        or getattr(scf, "symmetrize_density", False)
+        or scf.fixed_occupations is not None
+        or any(getattr(item, "has_hubbard", False) for item in problem.pseudopotentials.values())
+    ):
+        return None
+    if not _gamma_spin_on_kpoint_driver(translation, is_periodic, has_soc_species):
+        return None
+    return (np.zeros((1, 3)), np.ones(1))
+
+
+def _gamma_hybrid_on_kpoint_driver(translation, is_periodic: bool) -> bool:
+    """Whether an unpolarized Gamma-point hybrid of a bulk cell runs as the 1x1x1 k-point run in the sectors of the
+    little group of Gamma (``PARSEC_GAMMA_HYBRID_SECTORS=kpoint``, an opt-in).
+
+    The accelerated command line hands such an input to this solver
+    (``acceleration/SCF/gamma_hybrid_route.py``: a cell whose basis reaches the floor of the k-point sectors and
+    whose abelian little group at least halves the work of its eigensolver); its GPU k-point workers then solve the
+    sectors, where the Gamma loop of ``run_scf`` would solve the full grid on the host.  ``False`` without such
+    workers, in an MPI run and for any other input.
+    """
+    if not is_periodic or not parallel_backend_uses_device():
+        return False
+    if os.environ.get("PARSEC_MPI", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
+    try:
+        from parsec_python.acceleration.SCF.gamma_hybrid_route import gamma_hybrid_sector_route
+    except ImportError:
+        return False
+    return gamma_hybrid_sector_route(translation) is not None
+
+
 def _run_periodic_hybrid(
     system,
     translation,
@@ -1533,6 +1676,21 @@ def _run_periodic_hybrid(
     log.write(f" Total Python wall time [sec] : {total_elapsed:11.2f}")
     log.write(f"Text log: {log_path}")
     return 0 if result.converged else 3
+
+
+def _parsec_dat_keep(files, keep: dict, *, whole: bool = False) -> dict:
+    """The keywords that make a k-point loop keep its orbitals for ``parsec.dat``
+    (:meth:`parsec_python.Output.output_files.RunOutputFiles.kpoint_keep`); ``{}`` without files."""
+
+    return {} if files is None else files.kpoint_keep(keep, whole=whole)
+
+
+def _orbitals_for_file_only(result, kept_for_file: bool):
+    """:func:`parsec_python.Output.output_files.orbitals_for_file_only`."""
+
+    from .Output.output_files import orbitals_for_file_only
+
+    return orbitals_for_file_only(result, kept_for_file)
 
 
 def _run_extended_drivers(
@@ -1747,6 +1905,21 @@ def _run_extended_drivers(
             # A Gamma-only periodic spin run is the 1x1x1 k-point run.  Through the k-point driver
             # it runs on the device; the Gamma driver has no device path.
             k_sampling = (np.zeros((1, 3)), np.ones(1))
+            from .Output.parsec_dat import gamma_parsec_dat_setting, kpoint_wavefunctions_setting
+
+            if (
+                files is not None
+                and kpoint_wavefunctions_setting() == "auto"
+                and gamma_parsec_dat_setting() == "off"
+            ):
+                # parsec.dat then holds the complex orbitals of k = 0 (PARSEC_GAMMA_PARSEC_DAT=off): the limit of
+                # its default wavefunctions counts them so (auto writes them real, as planned)
+                files.plan_wavefunctions(
+                    system.grid.size,
+                    planned_state_count(translation.problem, system.electron_count),
+                    2,
+                    complex_values=True,
+                )
         # Single-point forces of a wire or slab with spin and k-points
         # (parsec_python.Forces.wire_slab) read the orbitals of the loop.
         spin_kpoint_forces = bool(
@@ -1758,14 +1931,57 @@ def _run_extended_drivers(
             keep = {"keep_wavefunctions": True}
         if k_sampling is not None:
             k_points, k_weights = k_sampling
-            result = run_scf_kpoints_spin_polarized(
-                system,
-                k_points,
-                k_weights,
-                callback=reporter.iteration_spin_polarized,
-                **keep,
-                **state,
+            # the orbitals of every k-point that parsec.dat selects (PARSEC_KPOINT_WAVEFUNCTIONS; all the states of
+            # k = 0 of an input without k-points, which are made real)
+            file_keep = _parsec_dat_keep(
+                files, keep, whole=not getattr(translation.problem, "has_kpoint_sampling", True)
             )
+            # PARSEC_KPOINT_LIST_DENSITY_GROUP=staged: a second SCF with the stage group's density average from the
+            # input potentials of the first (SCF.staged_density); a Kpoint_List, never the mesh of the check below
+            from .SCF.staged_density import stage_note, staged_density_system
+
+            stage = staged_density_system(system)
+            if stage is None and wedge_check_applies(system, restart=restart) and not spin_kpoint_forces:
+                # PARSEC_FORTRAN_MESH_WEDGE=check: the wedge of every operation, checked (SCF/wedge_check.py)
+                result, system = run_checked_wedge(
+                    run_scf_kpoints_spin_polarized,
+                    system,
+                    k_points,
+                    k_weights,
+                    spin=True,
+                    callback=reporter.iteration_spin_polarized,
+                    iteration_state_callback=state.get("iteration_state_callback"),
+                    write=reporter.write,
+                    **keep,
+                    **file_keep,
+                )
+            else:
+                result = run_scf_kpoints_spin_polarized(
+                    system,
+                    k_points,
+                    k_weights,
+                    callback=reporter.iteration_spin_polarized,
+                    **(
+                        {**keep, **file_keep, "keep_wavefunctions": True}
+                        if stage is not None
+                        else {**keep, **file_keep}
+                    ),
+                    **state,
+                )
+                if stage is not None and result.converged:
+                    log.write(stage_note(result.iterations, stage.input.space_group))
+                    result = run_scf_kpoints_spin_polarized(
+                        stage,
+                        k_points,
+                        k_weights,
+                        callback=reporter.iteration_spin_polarized,
+                        initial_potentials=tuple(result.scf_input_potentials),
+                        **keep,
+                        **file_keep,
+                        **state,
+                    )
+                    system = stage
+            result = _orbitals_for_file_only(result, bool(file_keep))
         elif getattr(translation, "polarizability_field", None) is not None:
             # polar.f90 around the spin loop of a spin-orbit species (the
             # perturbative correction follows the last loop).
@@ -1833,15 +2049,51 @@ def _run_extended_drivers(
 
     # Scalar (spin-unpolarized, no spin-orbit) k-point sampling.
     k_points, k_weights = k_sampling
-    result = run_scf_kpoints(
-        system,
-        k_points,
-        k_weights,
-        callback=reporter.iteration,
-        **({} if restart is None else {"initial_potential": restart.input_potential}),
-        **keep,
-        **state,
-    )
+    # the orbitals of every k-point that parsec.dat selects (PARSEC_KPOINT_WAVEFUNCTIONS)
+    file_keep = _parsec_dat_keep(files, keep)
+    # PARSEC_KPOINT_LIST_DENSITY_GROUP=staged: a second SCF with the stage group's density average (SCF.staged_density);
+    # a Kpoint_List, never the mesh of the check below
+    from .SCF.staged_density import stage_note, staged_density_system
+
+    stage = staged_density_system(system)
+    if stage is None and wedge_check_applies(system, restart=restart):
+        # PARSEC_FORTRAN_MESH_WEDGE=check: the wedge of every operation, checked (SCF/wedge_check.py)
+        result, system = run_checked_wedge(
+            run_scf_kpoints,
+            system,
+            k_points,
+            k_weights,
+            spin=False,
+            callback=reporter.iteration,
+            iteration_state_callback=state.get("iteration_state_callback"),
+            write=reporter.write,
+            **keep,
+            **file_keep,
+        )
+    else:
+        result = run_scf_kpoints(
+            system,
+            k_points,
+            k_weights,
+            callback=reporter.iteration,
+            **({} if restart is None else {"initial_potential": restart.input_potential}),
+            **({**keep, **file_keep, "keep_wavefunctions": True} if stage is not None else {**keep, **file_keep}),
+            **state,
+        )
+        if stage is not None and result.converged:
+            log.write(stage_note(result.iterations, stage.input.space_group))
+            result = run_scf_kpoints(
+                stage,
+                k_points,
+                k_weights,
+                callback=reporter.iteration,
+                initial_potential=result.scf_input_potential,
+                **keep,
+                **file_keep,
+                **state,
+            )
+            system = stage
+    result = _orbitals_for_file_only(result, bool(file_keep))
     scf_elapsed = time.perf_counter() - scf_start
     forces = None
     if translation.compute_forces and getattr(system.grid, "is_confined_periodic", False):
@@ -1886,6 +2138,7 @@ def _run_polarizability(
     iteration_state_callback=None,
     warm_start_builder=None,
     compute_forces=None,
+    field_loop=None,
 ):
     """The seven field loops of ``Polarizability``, reported, with ``polar.dat``.
 
@@ -1905,7 +2158,13 @@ def _run_polarizability(
     (``run_scf`` and the k-point runner); a given ``scf_runner`` carries its
     own.  ``compute_forces(system, result, symmetrize=, operations=)``
     replaces the forces of the reference backend (the accelerated CLI gives
-    those of its driver).
+    those of its driver).  ``field_loop`` replaces
+    :func:`parsec_python.SCF.polarizability.run_polarizability` (the
+    accelerated loops in the sectors of the group each field keeps,
+    ``acceleration/SCF/symmetry_off_inputs.py``): it may report the loops out
+    of the order of ``polar.f90`` and give loops that are images of a solved
+    one (``after_run(index, None, None, record, source=, operation=)``); the
+    lines of ``polar.dat`` keep that order.
     """
 
     from .Output.polarizability_output import (
@@ -1922,6 +2181,16 @@ def _run_polarizability(
     with path.open("w", encoding="utf-8") as stream:
         stream.write(polar_header(system.atoms, list(system.pseudopotentials), field))
         stream.flush()
+        # The line of every loop, written in the order of polar.f90 (a field_loop may finish them out of it).
+        pending: dict[int, str] = {}
+        written = [0]
+
+        def write_line(index: int, line: str) -> None:
+            pending[index] = line
+            while written[0] in pending:
+                stream.write(pending.pop(written[0]))
+                written[0] += 1
+            stream.flush()
 
         def before_run(index, direction):
             log.write(
@@ -1931,7 +2200,20 @@ def _run_polarizability(
             log.write()
             clock["start"] = time.perf_counter()
 
-        def after_run(index, run_system, result, record):
+        def after_run(index, run_system, result, record, *, source=None, operation=None):
+            if result is None:
+                # A loop that is the image of the solved loop ``source`` under ``operation``: not solved.
+                matrix = "" if operation is None else " " + str(np.rint(np.asarray(operation)).astype(int).tolist())
+                log.write(
+                    f" Polarizability run {index + 1} of 7: field {field:.5f} along {names[index]}: the image of "
+                    f"run {source + 1} ({names[source]}) under the operation{matrix} of the atoms, not solved: "
+                    f"total energy {record.total_energy:.8f} Ry, dipole "
+                    + " ".join(f"{value:.6f}" for value in np.asarray(record.dipole.dipole_debye))
+                    + " Debye"
+                )
+                log.write()
+                write_line(index, polar_run_line(record.direction, record.total_energy, record.dipole.dipole_debye))
+                return
             elapsed = time.perf_counter() - clock["start"]
             forces = None
             if index == 6 and translation.compute_forces:
@@ -1950,10 +2232,7 @@ def _run_polarizability(
                     finish_report(result, elapsed, forces=forces)
             else:
                 reporter.finish(result, elapsed, forces=forces)
-            stream.write(
-                polar_run_line(record.direction, record.total_energy, record.dipole.dipole_debye)
-            )
-            stream.flush()
+            write_line(index, polar_run_line(record.direction, record.total_energy, record.dipole.dipole_debye))
 
         extra = {}
         if scf_runner is not None:
@@ -1991,7 +2270,7 @@ def _run_polarizability(
                         iteration_state_callback=iteration_state_callback,
                     )
                 }
-        polarization, _, result = run_polarizability(
+        polarization, _, result = (run_polarizability if field_loop is None else field_loop)(
             system,
             field,
             callback=reporter.iteration if iteration_report is None else iteration_report,
@@ -1999,6 +2278,8 @@ def _run_polarizability(
             after_run=after_run,
             **extra,
         )
+        if pending or written[0] != 7:
+            raise RuntimeError("the polarizability did not finish its seven field loops in order")
         stream.write(polar_summary(polarization))
     log.write(f" Polarizability results: {path}")
     return polarization, result, clock.get("forces")
@@ -2173,22 +2454,142 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Input error: {error}", file=sys.stderr)
             return 2
 
-    # PARSEC_SUPERCELL_KPOINTS=auto: a Gamma-point cell that repeats a smaller one, solved as that cell with the
-    # Gamma-centred k-point mesh of the repeats (SCF/kpoint_supercell.py; the same energies, the Bloch kinetic term)
+    # PARSEC_SUPERCELL_KPOINTS=auto: a Gamma-point cell that repeats a smaller one, solved as a cell of it with a
+    # Gamma-centred k-point mesh that divides the repeats (PARSEC_SUPERCELL_KPOINTS_MESH), reduced to the wedge of the
+    # cell's operations (PARSEC_SUPERCELL_KPOINTS_WEDGE): SCF/kpoint_supercell.py and SCF/supercell_mesh.py, the same
+    # energies with the Bloch kinetic term
     import dataclasses as _dataclasses
 
-    from .SCF.kpoint_supercell import describe as _describe_bloch_cells, kpoints_of_supercell as _bloch_cells
+    from .SCF.supercell_mesh import supercell_mesh_route as _supercell_mesh_route
 
-    _found_cells = _bloch_cells(translation.problem)
+    _supercell_route_notes: list[str] = []
+    try:
+        _found_cells = _supercell_mesh_route(translation, notes=_supercell_route_notes)
+    except ValueError as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return 2
+    # why a cell that repeats a smaller one stays at the Gamma point (its smallest cell too small for the stencil)
+    _found_cells_notes = [f" NOTE: {note}" for note in _supercell_route_notes]
+    for _note in _supercell_route_notes:
+        print(f"NOTE: {_note}")
     if _found_cells is not None:
-        translation = _dataclasses.replace(translation, problem=_found_cells[0])
+        translation = _dataclasses.replace(translation, problem=_found_cells.problem)
         # the mesh reproduces the supercell with the Bloch kinetic term
         import os as _os
 
         _os.environ["PARSEC_KPOINT_KINETIC"] = "bloch"
-        print(_describe_bloch_cells("cell", _found_cells[1]))
+        print(_found_cells.describe())
+        _found_cells_notes = [f" NOTE: {_found_cells.describe()}", *(f" NOTE: {note}" for note in _found_cells.notes)]
 
     is_periodic = translation.problem.periodic_cell is not None
+    if is_periodic:
+        # The switches of the k-point sectors of the k-point loops and of the detection of their cell group
+        # (acceleration/SCF/kpoint_sectors.py: PARSEC_SYMMETRY_ATOM_TOLERANCE, PARSEC_PERIODIC_DEFECT_CENTRE, ...),
+        # read here so that a value they do not know is refused before the run and not at the setup of its solver.
+        from parsec_python.acceleration.SCF.kpoint_sectors import check_kpoint_sector_switches
+
+        try:
+            check_kpoint_sector_switches(translation.problem)
+            # PARSEC_KPOINT_WAVEFUNCTIONS and PARSEC_GAMMA_PARSEC_DAT: the orbitals and the kind of parsec.dat of a
+            # k-point loop, read before the run
+            from .Output.parsec_dat import validate_settings as validate_parsec_dat_settings
+
+            validate_parsec_dat_settings()
+        except ValueError as error:
+            print(f"Input error: {error}", file=sys.stderr)
+            return 2
+    # PARSEC_STATES_CLOSE_MULTIPLET: more states where States_Num cuts an occupied multiplet (SCF/state_extension.py)
+    from parsec_python.SCF.state_extension import close_multiplet_setting
+    # PARSEC_EXCHANGE_OCCUPATION_CUT: the occupation an orbital needs to enter the exact exchange (V_xc/exact_exchange.py)
+    from parsec_python.V_xc.exact_exchange import exchange_occupation_cut_setting
+    # PARSEC_FOCK_DIIS_TAIL: the orbitals the window of the outer DIIS of a Fock loop stores (SCF/fock_diis.py)
+    from parsec_python.SCF.fock_diis import fock_diis_tail_setting
+    # PARSEC_FOCK_DEXX_FLOOR and PARSEC_FOCK_SPIN_STABILITY: the stop of a Fock loop (SCF/fock_stability.py)
+    from parsec_python.SCF.fock_stability import dexx_floor_setting, spin_stability_setting
+    # PARSEC_FERMI_GAP_ROOT: the Fermi level of a gap (Occupations/fermi_dirac.py)
+    from parsec_python.Occupations.fermi_dirac import fermi_gap_root_setting
+    # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back where a loop stalls (SCF/filter_degree.py),
+    # PARSEC_APPROACH_CRITERION: the residual below which a loop lowers that degree (the same module)
+    from parsec_python.SCF.filter_degree import approach_criterion_setting, filter_degree_stall_setting
+    # PARSEC_ANDERSON_PERIOD, PARSEC_ANDERSON_DEPTH, PARSEC_MAGNETIZATION_MIXING, PARSEC_MAGNETIZATION_ROTATION_MIXING,
+    # PARSEC_MIXING_STALL: the mixer schemes (Mixer/schemes.py)
+    from parsec_python.Mixer.schemes import validate_mixer_switches
+    # PARSEC_FILTER_DEGREE_PLAN: the degree of each column of the later-SCF filter (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import filter_degree_plan_setting
+    # PARSEC_FIRST_SOLVE_LOCKING: the converged columns of a converged first solve (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import first_solve_locking_setting
+    # PARSEC_KPOINT_FILTER_MERGE: the later k-point filter in shared launches (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import kpoint_filter_merge_setting
+
+    try:
+        close_multiplet_setting()
+        exchange_occupation_cut_setting()
+        fock_diis_tail_setting()
+        dexx_floor_setting()
+        spin_stability_setting()
+        fermi_gap_root_setting()
+        filter_degree_stall_setting()
+        approach_criterion_setting()
+        validate_mixer_switches()
+        filter_degree_plan_setting()
+        first_solve_locking_setting()
+        kpoint_filter_merge_setting()
+    except ValueError as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return 2
+    if translation.problem.scf.spin_polarized:
+        # PARSEC_SPIN_START: the start of the spin-polarized k-point loop and of run_scf_spin_polarized
+        from parsec_python.SCF.spin_polarized import (
+            spin_first_solve_setting,
+            spin_scf_start_setting,
+            spin_start_setting,
+        )
+
+        try:
+            spin_start_setting()
+            # PARSEC_SPIN_SCF_START, PARSEC_SPIN_FIRST_SOLVE: the start of run_spin_scf and its first solve
+            spin_scf_start_setting()
+            spin_first_solve_setting()
+            # PARSEC_SPIN_SRE_TEST: the residual test of the spin loops with one joined norm
+            from parsec_python.SCF.spin_residual import spin_sre_test_setting
+
+            spin_sre_test_setting()
+            # PARSEC_SPIN_IONIC_KPOINT: the ionic loops of a spin cell at the Gamma point on the k-point solver
+            spin_ionic_kpoint_setting()
+            # PARSEC_SPIN_CONSTRAINED_START (SCF/moment_constraint.py) and PARSEC_SPIN_FULL_GRID_STABILITY (the
+            # accelerated driver's test of the full grid, read in every spin run)
+            from parsec_python.SCF.moment_constraint import spin_constrained_start_setting
+            from parsec_python.acceleration.SCF.full_grid_stability import spin_full_grid_stability_setting
+
+            spin_constrained_start_setting()
+            spin_full_grid_stability_setting()
+        except ValueError as error:
+            print(f"Input error: {error}", file=sys.stderr)
+            return 2
+    # PARSEC_LDAU_SMOOTH_PROJECTORS: the shape of the LDA+U projectors (Hamiltonian/hubbard.py), read in every run as
+    # the accelerated command line does, so that a value it does not know is refused before the SCF
+    from parsec_python.Hamiltonian.hubbard import ldau_smooth_projectors_fraction
+
+    from parsec_python.V_xc.nuclear_gradient import forces_refusal, nuclear_gradient_setting
+
+    try:
+        ldau_smooth_projectors_fraction()
+        # PARSEC_GGA_NUCLEAR_GRADIENT: the density gradient of the gradient functionals beside the nuclei
+        nuclear_gradient_setting()
+        # PARSEC_GGA_HOLE_WEIGHT: the gradient term at unresolved density holes (V_xc/hole_weight.py)
+        from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+        hole_weight_setting()
+        # PARSEC_NONCOLLINEAR_GGA_FRAME: the frame of a non-collinear gradient functional (V_xc/noncollinear.py)
+        from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
+
+        noncollinear_gga_frame_setting()
+        refusal = forces_refusal(translation)
+        if refusal is not None:
+            raise ValueError(refusal)
+    except ValueError as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return 2
     if (
         getattr(translation, "polarizability_field", None) is not None
         and getattr(translation, "energy_refinement", None) is not None
@@ -2242,7 +2643,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             restarted=translation.problem is not problem_of_input,
             progress=None if arguments.quiet else print,
         )
-        restart_notes = [*restart_notes, *mlff_notes]
+        # PARSEC_SUPERCELL_KPOINTS=auto: what was solved, in parsec.out too
+        restart_notes = [*restart_notes, *mlff_notes, *_found_cells_notes]
+        # PARSEC_SYMMETRIZE_POSITIONS=on: the positions averaged over the group found within
+        # PARSEC_SYMMETRY_ATOM_TOLERANCE, before anything reads them (off, the default: as given).
+        from .Forces.position_symmetry import symmetrize_input_positions
+
+        translation, position_notes = symmetrize_input_positions(translation)
+        restart_notes = [*restart_notes, *position_notes]
+        if translation.problem.scf.spin_polarized:
+            # PARSEC_SPIN_SECTOR_STABILITY (the stability test of the spin sectors of the accelerated driver): read in
+            # every spin run; this solver has no such sectors, which parsec.out says under auto
+            from parsec_python.acceleration.SCF.kpoint_spin_stability import spin_stability_kpoints_setting
+            from parsec_python.acceleration.SCF.sector_stability import spin_sector_stability_setting
+
+            # (PARSEC_SPIN_STABILITY_KPOINTS=auto, the default: a run that reaches the collinear spin k-point loop, a
+            # cell with k-points or the 1x1x1 run of a Gamma cell, takes the tests there and says in a NOTE what its
+            # test found or why it does not run; the other routes of this solver have none and say so here)
+            from parsec_python.acceleration.SCF.kpoint_spin_stability import collinear_kpoint_route
+
+            problem = translation.problem
+            kpoint_tests = spin_stability_kpoints_setting() == "auto" and collinear_kpoint_route(problem) and (
+                bool(getattr(problem, "has_kpoint_sampling", False))
+                or _gamma_spin_on_kpoint_driver(translation, True, False)
+            )
+            if spin_sector_stability_setting() == "auto" and not kpoint_tests:
+                restart_notes = [
+                    *restart_notes,
+                    "NOTE: PARSEC_SPIN_SECTOR_STABILITY=auto is not applied to this run: the reference solver (the "
+                    "k-point drivers of a spin cell, or a route the accelerated path does not cover) has no symmetry "
+                    "sectors of the spin guard to test",
+                ]
+            from parsec_python.acceleration.SCF.full_grid_stability import spin_full_grid_stability_setting
+
+            if spin_full_grid_stability_setting() == "auto" and not kpoint_tests:
+                # (the forces, relaxations and dynamics of a periodic spin cell, a spin cell with k-points, LDA+U at the
+                # Gamma point: the test of the accelerated full grid does not run here)
+                restart_notes = [
+                    *restart_notes,
+                    "NOTE: PARSEC_SPIN_FULL_GRID_STABILITY=auto is not applied to this run: the reference solver (the "
+                    "k-point drivers of a spin cell, or a route the accelerated path does not cover) has no test of "
+                    "the state of the full grid",
+                ]
         use_symmetry, symmetry_note = symmetry_decision(translation)
         # AFM_Scan: one folder per scan or part of a scan.
         scan_folder_note = None
@@ -2491,6 +2933,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         # (acceleration/SCF/hybrid_periodic.py); the Gamma loop of run_scf has no device path for two channels of a
         # periodic cell.  Its energy equals the real loop's to the SCF convergence.
         periodic_hybrid_gamma = False
+    # PARSEC_GAMMA_HYBRID_SECTORS=kpoint: an unpolarized Gamma-point hybrid of a large bulk cell where the k-point
+    # workers run on the GPUs as the 1x1x1 Bloch loop in the sectors of the little group of Gamma; its energy equals
+    # the real loop's to the SCF convergence.
+    gamma_hybrid_kpoint = bool(
+        periodic_hybrid_gamma
+        and not spin_polarized
+        and not (self_consistent_spin_orbit or noncollinear)
+        and _gamma_hybrid_on_kpoint_driver(translation, is_periodic)
+    )
+    if gamma_hybrid_kpoint:
+        periodic_hybrid_gamma = False
+        uses_extended_drivers = True
     if periodic_hybrid_gamma:
         uses_extended_drivers = False
     if uses_extended_drivers and not (periodic_ionic or spinor_ionic) and (
@@ -2561,9 +3015,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     # its seconds belong to the calculation.  None for an input with a radius.
     start = time.perf_counter() - translation.domain_rule_seconds
     run_log = _RunLog(log_path, quiet=arguments.quiet)
+    setup_notes = None
     try:
         with run_log as log:
             reporter = ParsecTextReporter(log.write, translation)
+            # the cell group of the k-point sectors and its tolerance, or why there are none, as each k-point solver
+            # is made, before its first solve (SCF/kpoint_solver.py; the K-point solver detail block repeats it)
+            setup_notes = start_kpoint_setup_notes(log.write)
             reporter.header()
             # What usrinputfile.F90 prints about the output keywords the input gives.
             for line in output_header_lines(
@@ -2600,6 +3058,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     spin_polarized
                     and _gamma_spin_on_kpoint_driver(translation, is_periodic, has_soc_species)
                 )
+                or gamma_hybrid_kpoint
             ):
                 # these drivers hand their eigenproblems to the k-point solver: say where it runs
                 for line in parallel_backend_report():
@@ -2706,6 +3165,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     backend = periodic_backend(
                         *(backend_k_sampling if backend_k_sampling is not None else (None, None)),
                         extrapolation,
+                        # the orbitals of every k-point that parsec.dat selects (PARSEC_KPOINT_WAVEFUNCTIONS)
+                        file_keep=lambda: _parsec_dat_keep(files, {}),
                     )
                 elif spinor_ionic:
                     backend = fortran_spinor_backend(k_sampling, periodic=is_periodic)
@@ -2713,7 +3174,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     # Before the bulk branch: a wire or slab has periodic_cell too.
                     backend = wire_slab_backend(k_sampling, extrapolation)
                 elif is_periodic:
-                    backend = fortran_periodic_backend(k_sampling, extrapolation)
+                    # a spin-polarized cell at the Gamma point: the 1x1x1 k-point run of the device k-point solver,
+                    # as its single point (PARSEC_SPIN_IONIC_KPOINT)
+                    ionic_k_sampling = spin_ionic_kpoint_sampling(
+                        translation, k_sampling, is_periodic, has_soc_species, restart=restart
+                    )
+                    if k_sampling is None and ionic_k_sampling is not None:
+                        # parsec.dat then holds the Bloch orbitals of k = 0 that the loop keeps for the forces, made
+                        # real as those of the Gamma point (PARSEC_GAMMA_PARSEC_DAT=auto), else complex: the limit of
+                        # its default wavefunctions counts them so
+                        from .Output.parsec_dat import gamma_parsec_dat_setting
+
+                        files.plan_wavefunctions(
+                            system.grid.size,
+                            planned_state_count(translation.problem, system.electron_count),
+                            2,
+                            complex_values=gamma_parsec_dat_setting() == "off",
+                        )
+                    backend = fortran_periodic_backend(ionic_k_sampling, extrapolation)
                 else:
                     backend = reference_backend(extrapolation)
                 if scf_keywords:
@@ -2887,6 +3365,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif not getattr(run_log, "failure_reported", False):
             print(message, file=sys.stderr)
         return 1
+    finally:
+        if setup_notes is not None:
+            stop_kpoint_setup_notes(setup_notes)
 
 
 def _mpi_rank() -> int | None:

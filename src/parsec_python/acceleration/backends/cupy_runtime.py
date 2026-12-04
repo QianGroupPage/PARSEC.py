@@ -46,6 +46,11 @@ class CuPySCFEigensolver:
     """Callable retaining PARSEC's buffered eigensubspace on one GPU."""
 
     def __init__(self, operator: CuPyHamiltonian) -> None:
+        # PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ, read when the solver is built, so that a value it does not know stops
+        # the run before the SCF and not first at the CHEBFF solve
+        from ..Eigensolvers.chebff import _generalized_cycles_requested
+
+        _generalized_cycles_requested()
         self.operator = operator
         self.solver: CuPyEigvalSolver | None = None
         self._spin_channels: tuple["CuPySCFEigensolver", ...] | None = None
@@ -99,6 +104,51 @@ class CuPySCFEigensolver:
         result = self.solver.solve(requested_states, settings=settings)
         return self._result(result)
 
+    def refine_first_solve(
+        self, operator: Any, requested_states: int, *, settings, result: _SCFEigvalResult, tolerance: float, limit: int
+    ) -> tuple[_SCFEigvalResult, int]:
+        """More SUBSPACE passes of the same Hamiltonian after a first solve, until its pairs meet the test of the
+        k-point solver's converged first solve (``PARSEC_SPIN_FIRST_SOLVE``).
+
+        The test is that of :func:`parsec_python.acceleration.Eigensolvers.chebff_spinor.solve_spinor_eigval` with
+        ``converge_first``: the largest residual ``||H x - e x||`` of the ``requested_states`` pairs at most
+        ``tolerance`` times the largest ``|e|`` of them.  At most ``limit`` passes.  The passes are the SUBSPACE pass
+        of every later SCF iteration (its route and arithmetic unchanged); the residuals of the pairs each returns are
+        formed apart from it, a product of the Hamiltonian with the requested columns.  ``result`` is the first solve
+        of this solver; a result without residuals (a CHEBFF first solve) is returned as it is.  Returns the last
+        result and the passes made.
+        """
+
+        def converged(values, norms) -> bool:
+            values = np.asarray(values, dtype=np.float64)[:requested_states]
+            scale = max(float(np.max(np.abs(values), initial=0.0)), 1.0e-8)
+            return bool(np.max(np.asarray(norms, dtype=np.float64)[:requested_states], initial=0.0)
+                        <= float(tolerance) * scale)
+
+        if result.residual_norms is None or self.solver is None or converged(result.eigenvalues, result.residual_norms):
+            return result, 0
+        passes = 0
+        while passes < int(limit):
+            result = self(operator, requested_states, settings=settings, state=result.state)
+            passes += 1
+            if converged(result.eigenvalues, self._residual_norms(result.vectors, result.eigenvalues)):
+                break
+        return result, passes
+
+    def _residual_norms(self, vectors: Any, eigenvalues: np.ndarray, chunk: int = 64) -> np.ndarray:
+        """``||H x_j - e_j x_j||`` of the columns of ``vectors`` (on the device), ``chunk`` columns at a time."""
+
+        cp, _ = require_cupy()
+        values = np.asarray(eigenvalues, dtype=np.float64)
+        norms = np.empty(values.size, dtype=np.float64)
+        for start in range(0, values.size, chunk):
+            stop = min(start + chunk, values.size)
+            block = cp.ascontiguousarray(vectors[:, start:stop])
+            applied = self.operator.apply(block)
+            applied -= block * cp.asarray(values[start:stop])[None, :]
+            norms[start:stop] = cp.asnumpy(cp.sqrt(cp.sum(applied * applied, axis=0)))
+        return norms
+
     def translate_saved_rows(self, source_rows):
         """FDET warm start: the saved subspace translated on the grid
         (:meth:`CuPyEigvalSolver.translate_saved_rows`); ``None`` before any solve."""
@@ -117,11 +167,51 @@ class CuPySCFEigensolver:
             return None
         return self.solver.start_new_scf_loop()
 
+    def _ordered_state(self, result):
+        """The saved subspace in ascending order of its Ritz values where they are out of order, and the requested
+        pairs of ``result`` taken from it; ``result``'s own values, vectors and residuals otherwise.
+
+        The Ritz values of the generalized Ritz step can come out of order by a few ulps within a degenerate
+        multiplet (the eigensolver of the device, seen after repeated passes on one Hamiltonian), and the occupations
+        refuse unsorted levels.  The whole working subspace of the device state is permuted, so that the forces,
+        which read its vectors with the occupations of the returned levels, and the next pass see the same order.
+        Sorted values change nothing.
+        """
+
+        eigenvalues, vectors, residual_norms = result.eigenvalues, result.vectors, result.residual_norms
+        values = np.asarray(eigenvalues, dtype=np.float64)
+        if values.size < 2 or not bool(np.any(np.diff(values) < 0.0)):
+            return eigenvalues, vectors, residual_norms
+        from dataclasses import replace
+
+        state = self.solver.device_state
+        subspace = state.subspace
+        if getattr(subspace, "handover", None) is not None:
+            raise RuntimeError("a hand-over subspace with Ritz values out of order")
+        working = subspace.eigenvalues
+        on_device = type(working).__module__.split(".")[0] == "cupy"
+        if on_device:
+            cp, _ = require_cupy()
+            host_working = cp.asnumpy(working)
+        else:
+            host_working = np.asarray(working, dtype=np.float64)
+        order = np.argsort(host_working, kind="stable")
+        index = cp.asarray(order) if on_device else order
+        subspace = replace(subspace, eigenvalues=working[index], vectors=subspace.vectors[:, index])
+        self.solver._state = replace(state, subspace=subspace)
+        count = values.size
+        ordered = np.asarray(host_working[order][:count], dtype=np.float64)
+        if residual_norms is not None:
+            taken = order[:count]
+            residual_norms = None if np.any(taken >= count) else np.asarray(residual_norms)[taken]
+        return ordered, subspace.vectors[:, :count], residual_norms
+
     def _result(self, result) -> _SCFEigvalResult:
+        eigenvalues, vectors, residual_norms = self._ordered_state(result)
         return _SCFEigvalResult(
-            eigenvalues=result.eigenvalues,
-            vectors=result.vectors,
-            residual_norms=result.residual_norms,
+            eigenvalues=eigenvalues,
+            vectors=vectors,
+            residual_norms=residual_norms,
             state=self.solver.device_state,
             solver_path=result.solver_path,
             restarted=result.restarted,
@@ -240,6 +330,11 @@ class CuPyHamiltonianBackend(HamiltonianBackend):
         self.eigensolver_operator: Any = (
             self.device_operator if self.device_operator is not None else object()
         )
+        # PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ, read at the preparation also where the device operator and its
+        # eigensolver come later (a deferred operator)
+        from ..Eigensolvers.chebff import _generalized_cycles_requested
+
+        _generalized_cycles_requested()
         self.eigenproblem_solver = (
             CuPySCFEigensolver(self.device_operator)
             if self.device_operator is not None
@@ -596,6 +691,16 @@ class CuPyHamiltonianBackend(HamiltonianBackend):
         self.statistics.initial_block_orth_fallbacks = (
             self.timing_stats.initial_block_orth_fallbacks
         )
+        self.statistics.atomic_start_build_seconds = self.timing_stats.atomic_start_host_seconds
+        self.statistics.atomic_start_seconds = self.timing_stats.atomic_start_seconds
+        self.statistics.atomic_start_solves = self.timing_stats.atomic_start_solves
+        self.statistics.atomic_start_fallbacks = getattr(self.timing_stats, "atomic_start_fallbacks", 0)
+        self.statistics.atomic_start_growth_random = getattr(self.timing_stats, "atomic_start_growth_random", 0)
+        self.statistics.atomic_start_partial = getattr(self.timing_stats, "atomic_start_partial", 0)
+        self.statistics.chebdav_completion_probes = getattr(self.timing_stats, "chebdav_completion_probes", 0)
+        self.statistics.chebdav_completion_levels = getattr(self.timing_stats, "chebdav_completion_levels", 0)
+        self.statistics.chebdav_completion_injections = getattr(self.timing_stats, "chebdav_completion_injections", 0)
+        self.statistics.atomic_start_refusal = getattr(self.timing_stats, "_atomic_start_refusal", "")
         self.statistics.eigensolver_bound_prepare_wall_seconds = (
             self.timing_stats.eigensolver_bound_prepare_wall_seconds
         )

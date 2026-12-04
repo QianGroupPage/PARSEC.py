@@ -19,7 +19,8 @@ functionals on the device instead:
 ==============================  =======================================
 
 and the spin-polarized forms of ``pw92``, ``lb94``, ``casida_salahub``,
-``pbe``, ``pw91`` and (periodic cells) ``ca`` that
+``pbe``, ``pw91`` and ``ca`` (periodic cells, and clusters under
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=auto``) that
 :func:`parsec_python.SCF.run_spin_scf` evaluates (``evaluate_spin_xc``).
 
 The discretization is that of the readable functionals, not a new one.  The
@@ -68,6 +69,17 @@ line-by-line translation of the NumPy one, the host's numbers to round-off.
 ``PARSEC_PERIODIC_CA_XC=host`` (or ``PARSEC_CUPY_XC=off``) keeps the host
 functional, as before.
 
+The native evaluator of a cluster is unpolarized: the loop of two spin
+channels of a cluster with CA-LDA evaluated ``ca_lda_spin`` with NumPy on the
+host at every SCF step until 2026-11-28, the orbit fields of the sectors
+expanded to the full grid for it and reduced again (k07 of the nanodiamond
+series, 11 steps on four A100: 8.3 s of a 35 s SCF).  Since then the device
+evaluates it there too (:func:`cluster_device_xc_selected`,
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=auto``), with the kernel of the periodic
+cells: on the orbits of the sectors, on the full grid otherwise;
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=off`` (or ``PARSEC_CUPY_XC=off``) keeps the
+host functional, as before.
+
 Memory: an evaluator keeps a value map and stencil signs per box point and
 a position and multiplicity per value on its device, and takes about a
 dozen fields of the values from CuPy's pool while it evaluates
@@ -86,6 +98,7 @@ import numpy as np
 
 from parsec_python.V_xc import XCResult
 from parsec_python.V_xc.ca_lda_spin import SpinXCResult
+from parsec_python.V_xc.nuclear_gradient import share_potentials, spin_shares
 from parsec_python.V_xc.pbe import first_derivative_coefficients
 from parsec_python.V_xc.selection import XC_DISPLAY_NAMES
 
@@ -109,8 +122,13 @@ DEVICE_SPIN_XC_FUNCTIONALS = frozenset(
 )
 #: Functionals this module evaluates for periodic cells only
 #: (:func:`periodic_device_xc_selected`): CA-LDA, whose clusters keep the
-#: native C++ evaluator (:func:`device_xc_selected` never selects it).
+#: native C++ evaluator (:func:`device_xc_selected` never selects it); its
+#: spin form takes the device in a cluster too (:func:`cluster_device_xc_selected`).
 PERIODIC_ONLY_XC_FUNCTIONALS = frozenset({"ca"})
+#: Spin functionals of a cluster that ``PARSEC_DEVICE_SPIN_XC_CLUSTERS`` puts on the
+#: device (:func:`cluster_device_xc_selected`): CA-LSD, which the native evaluator
+#: (unpolarized) does not evaluate.
+CLUSTER_SPIN_XC_FUNCTIONALS = frozenset({"ca"})
 #: Functionals on the device unless ``PARSEC_CUPY_XC=off``: those added for
 #: parity with Fortran PARSEC, which had no accelerated path before, and PBE
 #: (since 2026-10-30; the host before).
@@ -153,6 +171,8 @@ _KERNEL_NAMES = (
     "lb_unpolarized",
     "lb_spin",
 )
+#: The kernels of PARSEC_GGA_HOLE_WEIGHT (V_xc/hole_weight.py), compiled with every GGA module (a few small kernels).
+HOLE_KERNEL_NAMES = ("hole_weights", "hole_scale", "hole_flux", "hole_spread", "hole_gather")
 _THREADS = 256
 # The readable functionals refuse a density below this (round-off above it
 # is evaluated as it stands).
@@ -221,6 +241,42 @@ def periodic_device_xc_selected(
     return device_xc_selected(functional, spin_polarized=spin_polarized, mode=mode)
 
 
+def cluster_spin_xc_mode() -> str:
+    """``PARSEC_DEVICE_SPIN_XC_CLUSTERS``: ``auto`` (unset or empty) or ``off``.
+
+    ``auto``: the spin CA-LSD of a cluster (``ca_lda_spin``, the functional of
+    its loop of two spin channels) on the device wherever ``PARSEC_CUPY_XC``
+    puts the other spin functionals there (:func:`cluster_device_xc_selected`);
+    ``off``: the NumPy functional on the host over the full grid at every SCF
+    step, the orbit fields of the sectors expanded for it, as up to 2026-11-28.
+    """
+
+    raw = os.environ.get("PARSEC_DEVICE_SPIN_XC_CLUSTERS", "auto").strip().lower()
+    if raw in {"", "auto", "on", "device"}:
+        return "auto"
+    if raw in {"off", "host", "0", "false", "no"}:
+        return "off"
+    raise ValueError("PARSEC_DEVICE_SPIN_XC_CLUSTERS must be auto or off")
+
+
+def cluster_device_xc_selected(
+    functional: str, *, spin_polarized: bool = False, mode: str | None = None
+) -> bool:
+    """Whether a cluster evaluates ``functional`` on the device under ``mode`` (``PARSEC_CUPY_XC``).
+
+    :func:`device_xc_selected`, and the spin form of CA-LDA
+    (:data:`CLUSTER_SPIN_XC_FUNCTIONALS`) unless
+    ``PARSEC_DEVICE_SPIN_XC_CLUSTERS=off`` or ``PARSEC_CUPY_XC=off``; the
+    unpolarized CA-LDA keeps the native evaluator.  The grid and the device
+    are the caller's to check (:func:`device_grid_supported`).
+    """
+
+    mode = device_xc_mode() if mode is None else mode
+    if spin_polarized and functional in CLUSTER_SPIN_XC_FUNCTIONALS:
+        return mode != "off" and cluster_spin_xc_mode() == "auto"
+    return device_xc_selected(functional, spin_polarized=spin_polarized, mode=mode)
+
+
 def device_grid_supported(grid) -> bool:
     """A cluster grid with its lookup box, or an orthorhombic periodic cell.
 
@@ -278,6 +334,7 @@ def _kernel_constants() -> dict[str, float]:
         return import_module(f"parsec_python.V_xc.{name}")
 
     lb = module("asymptotic_correction")
+    ca_lda = module("ca_lda")
     ca_lda_spin = module("ca_lda_spin")
     local_density = module("local_density")
     pbe = module("pbe")
@@ -333,6 +390,8 @@ def _kernel_constants() -> dict[str, float]:
         # ca_lda.py: np.pi * a0 with a0 = (4/(9 pi))**(1/3).
         "CA_PI_A0": np.pi * (4.0 / (9.0 * np.pi)) ** (1.0 / 3.0),
         "CA_GAMMA": ca_lda_spin._GAMMA,
+        # PARSEC_CA_CONTINUITY: the continuous high-density coefficients by default, PARSEC's under off.
+        **dict(zip(("CA_C3", "CA_C4", "CA_C5", "CA_CS", "CA_DS"), ca_lda.ca_high_density_coefficients())),
         "LB_TWO_BETA": 2.0 * lb.LB94_BETA,
         "LB_THREE_BETA": 3.0 * lb.LB94_BETA,
     }
@@ -359,7 +418,7 @@ def kernel_names(functional: str, *, spin_polarized: bool) -> tuple[str, ...]:
 
     if functional in _GGA_FUNCTIONALS:
         prefix = "spin_gga_" if spin_polarized else "gga_"
-        return ("xc_gradient", "xc_adjoint", prefix + functional)
+        return ("xc_gradient", "xc_adjoint", prefix + functional) + HOLE_KERNEL_NAMES
     if functional in _GRADIENT_FUNCTIONALS:
         return ("xc_gradient", "lb_spin" if spin_polarized else "lb_unpolarized")
     return (_SPIN_LDA_KERNELS[functional],) if spin_polarized else (_LDA_KERNELS[functional],)
@@ -372,7 +431,10 @@ def _kernels(cp, device_id: int, names: tuple[str, ...] = _KERNEL_NAMES) -> dict
     of them on a first run, which CuPy's kernel cache then keeps.
     """
 
-    key = (int(device_id), tuple(sorted(names)))
+    from parsec_python.V_xc.ca_lda import ca_continuity_setting
+
+    # The CA kernels take the coefficients of PARSEC_CA_CONTINUITY (kernel_source).
+    key = (int(device_id), tuple(sorted(names)), ca_continuity_setting())
     kernels = _MODULES.get(key)
     if kernels is None:
         options = ("-std=c++11", "--fmad=false") + tuple(
@@ -454,15 +516,20 @@ def _orbit_flips(grid, reduction) -> np.ndarray:
 
 
 def _orbit_operations(grid, reduction) -> tuple[np.ndarray, np.ndarray]:
-    """Per grid row, the operation (a signed permutation) carrying its representative onto it, and their table.
+    """Per grid row, the rotation (a signed permutation) of the operation carrying its representative onto it, and
+    the table of those rotations.
 
     The counterpart of :func:`_orbit_flips` for a group whose operations permute the axes
     (:class:`..Symmetry.PointGroupReduction`, :class:`..Symmetry.SignedPermutationReduction`): row ``i``
-    gets the index of the first operation (the identity first) that maps its representative onto it, and
-    ``table[g] = (perm_0, perm_1, perm_2, sign_0, sign_1, sign_2)`` with ``R_g[a, perm_a] = sign_a``, so that
+    gets the code of the first operation (the identity first) that maps its representative onto it, and
+    ``table[code] = (perm_0, perm_1, perm_2, sign_0, sign_1, sign_2)`` with ``R[a, perm_a] = sign_a``, so that
     component ``a`` of the image of a vector is ``sign_a`` times its component ``perm_a``.  Where two
     operations carry the representative onto the same row, an invariant vector field takes the same value
-    either way.
+    either way.  The table holds each distinct rotation once: an operation ``r -> R r + t`` of a cell that
+    repeats a smaller one turns a vector by ``R`` alone, so the operations that differ by a translation share
+    their entry.  A signed permutation of three axes is one of 48, so a byte per row holds the code for a group
+    of any order (Oh with the 8 half-cell translations of a doubled cell: 384 operations, 48 entries); each row
+    reads the same entry as with one entry per operation.
     """
 
     from ..Symmetry.axis_reflection import _grid_row_mapping_operation
@@ -470,16 +537,24 @@ def _orbit_operations(grid, reduction) -> tuple[np.ndarray, np.ndarray]:
     rows = np.asarray(reduction.representative_rows, dtype=np.int64)
     full_to_wedge = np.asarray(reduction.full_to_wedge)
     operations = np.asarray(reduction.operations, dtype=np.int64)
-    if operations.shape[0] > 255:
-        raise ValueError("too many symmetry operations for a byte per row")
     order = sorted(range(operations.shape[0]), key=lambda g: not np.array_equal(operations[g], np.eye(3)))
     unset = np.uint8(255)
     codes = np.full(reduction.full_size, unset, dtype=np.uint8)
-    table = np.zeros((operations.shape[0], 6), dtype=np.int8)
+    # entry_of[g]: the row of the table that holds the rotation of operation g (each rotation once, in the order
+    # of the operations)
+    entries: dict[tuple[int, ...], int] = {}
+    entry_of = np.empty(operations.shape[0], dtype=np.int64)
     for g in range(operations.shape[0]):
         permutation = np.argmax(np.abs(operations[g]), axis=1)
-        table[g, :3] = permutation
-        table[g, 3:] = operations[g][np.arange(3), permutation]
+        key = tuple(int(value) for value in permutation) + tuple(
+            int(value) for value in operations[g][np.arange(3), permutation]
+        )
+        entry_of[g] = entries.setdefault(key, len(entries))
+    if len(entries) >= int(unset):
+        raise ValueError("too many distinct rotations for a byte per row")
+    table = np.zeros((len(entries), 6), dtype=np.int8)
+    for key, entry in entries.items():
+        table[entry] = key
     # r -> R r + t in a cell that repeats a smaller one: the translation moves the row, the vector turns by R alone
     translations = getattr(reduction, "translations", None)
     for g in order:
@@ -492,7 +567,7 @@ def _orbit_operations(grid, reduction) -> tuple[np.ndarray, np.ndarray]:
                 "the symmetry operations do not map the orbit representatives onto their orbits"
             )
         images = images[codes[images] == unset]
-        codes[images] = np.uint8(g)
+        codes[images] = np.uint8(entry_of[g])
     if np.any(codes == unset):
         raise RuntimeError("a grid row is the image of no orbit representative")
     return codes, table
@@ -635,6 +710,56 @@ class _StencilGeometry:
         )
         return gradient
 
+    def hole_weights(self, cp, kernels, density, gradient_a, gradient_b=None):
+        """``PARSEC_GGA_HOLE_WEIGHT``: ``[weight, dw/dq, dw/ds, mean, s]`` of ``density`` and the gradient of the
+        total density (``gradient_a + gradient_b``) at every value (:mod:`parsec_python.V_xc.hole_weight`; the six axis
+        neighbours of the box, wraparound in a periodic cell, zero outside a cluster's points, on orbits the
+        neighbours' orbit values), or ``None`` where every weight is 1.  A first pass of the kernel writes the flag
+        alone, so that no field is taken without a weighted point."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        flag = cp.zeros(1, dtype=np.int32)
+        n0, n1, n2 = self.shape
+        arguments = (
+            density,
+            gradient_a,
+            np.uint64(0) if gradient_b is None else gradient_b,
+            self.value_of_box,
+            self.positions,
+            np.int32(n0),
+            np.int32(n1),
+            np.int32(n2),
+            np.int32(1 if self.periodic else 0),
+            np.float64(hw.Q_ZERO),
+            np.float64(hw.Q_ONE),
+            np.float64(hw.DENSITY_SCALE),
+            *(np.float64(limit) for limit in hw.resolved_limits()),
+        )
+        _launch(kernels["hole_weights"], self.count, *arguments, *([np.uint64(0)] * 5), flag)
+        if not int(flag.get()[0]):
+            return None
+        fields = [cp.empty(self.count, dtype=np.float64) for _ in range(5)]
+        _launch(kernels["hole_weights"], self.count, *arguments, *fields, flag)
+        return fields
+
+    def hole_extra(self, cp, kernels, coefficient, dw_dq, density, mean, local_in, buffer):
+        """``sum_i c_i dw_i/dn_j`` (:meth:`parsec_python.V_xc.hole_weight.HoleWeight.extra_potential` and the local
+        terms of ``s``)."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        # (the fields of the weight are reused: local into ``buffer``, spread into ``mean``, the result into
+        # ``buffer``; each thread of a kernel reads its own entries before it writes them)
+        local = buffer
+        spread = mean
+        _launch(kernels["hole_spread"], self.count, coefficient, dw_dq, density, mean,
+                np.float64(hw.DENSITY_SCALE), local_in, local, spread)
+        n0, n1, n2 = self.shape
+        _launch(kernels["hole_gather"], self.count, local, spread, self.value_of_box, self.positions, np.int32(n0),
+                np.int32(n1), np.int32(n2), np.int32(1 if self.periodic else 0), local)
+        return local
+
     def adjoint(self, cp, kernels, flux, base, scale: float):
         """``scale * (base + sum_a D_a.T flux_a)`` (pbe.py ``discrete_gga``)."""
 
@@ -672,17 +797,22 @@ class _DeviceEvaluatorBase:
         reducer=None,
         device_id: int | None = None,
         ionization_energy_difference: float = 0.0,
+        nuclear_gradient=None,
     ) -> None:
         from ..backends.cupy import require_cupy
 
+        # PARSEC_GGA_NUCLEAR_GRADIENT: a callable returning the correction of the present structure
+        # (parsec_python.V_xc.nuclear_gradient.system_correction), or None
+        self._nuclear_source = nuclear_gradient
         available = (
             DEVICE_SPIN_XC_FUNCTIONALS if self.spin_polarized else DEVICE_XC_FUNCTIONALS
         )
         if functional not in available:
             raise ValueError(f"no device evaluator for the {functional} functional")
-        if functional in PERIODIC_ONLY_XC_FUNCTIONALS and not _is_periodic(grid):
+        if functional in PERIODIC_ONLY_XC_FUNCTIONALS and not _is_periodic(grid) and not self.spin_polarized:
+            # (its spin form takes the device in a cluster too: cluster_device_xc_selected)
             raise ValueError(
-                f"the device evaluates the {functional} functional of periodic cells only "
+                f"the device evaluates the unpolarized {functional} functional of periodic cells only "
                 "(a cluster has the native evaluator)"
             )
         if not device_grid_supported(grid):
@@ -734,6 +864,99 @@ class _DeviceEvaluatorBase:
             + (" on the symmetry orbits" if reducer is not None else "")
         )
 
+    def _nuclear(self, scale: float = 1.0):
+        """The correction of the density gradient at the evaluator's points (``PARSEC_GGA_NUCLEAR_GRADIENT``,
+        :mod:`parsec_python.V_xc.nuclear_gradient`; ``scale`` 0.5 for a spin channel), or ``None``.
+
+        The gradient of the stencil geometry is that of the grid rows of the values: the full grid, or the
+        representative rows of the orbits of a reducer (the correction is a vector field that the operations of the
+        group carry, as the flux is).
+        """
+
+        source = getattr(self, "_nuclear_source", None)
+        if source is None:
+            return None
+        correction = source()
+        if correction is None:
+            return None
+        rows = None if self.reducer is None else self.reducer.reduction.representative_rows
+        values = correction.device_values(self._cp, rows, self.device_id)
+        return values if scale == 1.0 else scale * values
+
+    def _hole_kernels(self):
+        """The kernels of the hole weight: those of the evaluator's module (its GGA kernels compile them alongside,
+        :data:`HOLE_KERNEL_NAMES`), else a module of their own."""
+
+        kernels = getattr(self, "_kernels", None) or {}
+        if all(name in kernels for name in HOLE_KERNEL_NAMES):
+            return kernels
+        return _kernels(self._cp, self.device_id, HOLE_KERNEL_NAMES)
+
+    def _hole(self, density, gradient_a, gradient_b=None):
+        """``PARSEC_GGA_HOLE_WEIGHT`` ``on`` and ``full``: the weight of the total density ``density`` and its
+        gradient at the evaluator's points (:mod:`parsec_python.V_xc.hole_weight`) as ``(w, dw/dq, dw/ds, m, s,
+        density)``, or ``None`` where the switch is off or every weight is 1 (the functional is then evaluated as before,
+        bit for bit)."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        if hw.hole_weight_setting() == "off" or self.geometry is None:
+            return None
+        fields = self.geometry.hole_weights(self._cp, self._hole_kernels(), density, gradient_a, gradient_b)
+        if fields is None:
+            return None
+        self._hole_seen = True
+        # the five fields and, for the spin forms, the total density the caller formed for the weight
+        self._hole_fields = 5 if gradient_b is None else 6
+        return (*fields, density)
+
+    def _hole_scale(self, hole, *gradients) -> None:
+        """The gradients (3 x count) times ``sqrt(w)`` in place: the kernels then see ``w sigma``."""
+
+        kernels = self._hole_kernels()
+        for gradient in gradients:
+            _launch(kernels["hole_scale"], self.size, hole[0], gradient)
+
+    def _hole_flux(self, hole, gradients, fluxes):
+        """Under a hole weight: the fluxes of the scaled gradients ``sqrt(w) D n`` made those of the weighted
+        energy in place, and ``(c, local)``: ``c = sum_sigma df/dsigma sigma`` at the unweighted variables and the
+        local term of the derivative of ``w`` in ``s``."""
+
+        weight, dw_dq, dw_ds, mean, reduced, density = hole
+        # (c into the field of s, the local term into that of dw/ds: no field beyond the five of the weight)
+        coefficient = reduced
+        local = dw_ds
+        second = len(fluxes) > 1
+        _launch(
+            self._hole_kernels()["hole_flux"],
+            self.size,
+            weight,
+            dw_ds,
+            reduced,
+            density,
+            fluxes[0],
+            gradients[0],
+            fluxes[1] if second else np.uint64(0),
+            gradients[1] if second else np.uint64(0),
+            coefficient,
+            local,
+        )
+        return coefficient, local
+
+    def _hole_potential(self, hole, flux_terms):
+        """``sum_i c_i dw_i/dn_j`` (Hartree): the terms of ``q`` through the neighbours and the local ones."""
+
+        weight, dw_dq, dw_ds, mean, reduced, total = hole
+        coefficient, local = flux_terms
+        return self.geometry.hole_extra(self._cp, self._hole_kernels(), coefficient, dw_dq, total, mean, local, weight)
+
+    def _nuclear_bytes(self) -> int:
+        from parsec_python.V_xc.nuclear_gradient import nuclear_gradient_setting
+
+        if getattr(self, "_nuclear_source", None) is None or nuclear_gradient_setting() == "off":
+            return 0
+        return 24 * int(self.size)
+
     @property
     def device_bytes(self) -> int:
         """Bytes the evaluator keeps on its device between evaluations."""
@@ -761,7 +984,28 @@ class _DeviceEvaluatorBase:
         fields = evaluation_fields(
             self.functional, spin_polarized=self.spin_polarized, core=core > 0
         )
-        return geometry + weights + core + 8 * self.size * fields
+        return geometry + weights + core + 8 * self.size * fields + self._nuclear_bytes() + self._hole_bytes()
+
+    def _hole_bytes(self) -> int:
+        """``PARSEC_GGA_HOLE_WEIGHT`` ``on`` and ``full``: the five fields of the weight that the evaluation of a
+        gradient functional holds while a point is weighted (``w``, ``dw/dq``, ``dw/ds``, the neighbour mean and ``s``;
+        the later terms reuse them) and, for the spin forms, the total density, counted alike by the GGA evaluators of
+        :mod:`.device_libxc` and :mod:`.device_hybrid_xc` once an evaluation has found such a point.  Without one the
+        test of the weight writes a flag alone and takes no field, so that the peak is that of ``off``."""
+
+        from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+        if getattr(self, "geometry", None) is None or not self._weighs_holes() or hole_weight_setting() == "off":
+            return 0
+        if not getattr(self, "_hole_seen", False):
+            return 0
+        return getattr(self, "_hole_fields", 5) * 8 * int(self.size)
+
+    def _weighs_holes(self) -> bool:
+        """Whether the evaluator applies the hole weight (a GGA of this module; the libxc and hybrid evaluators say
+        so themselves)."""
+
+        return self.functional in _GGA_FUNCTIONALS
 
     def _values(self, field) -> np.ndarray:
         if self.reducer is not None:
@@ -839,6 +1083,13 @@ class DeviceXCEvaluator(_DeviceEvaluatorBase):
                 )
             elif functional in _GGA_FUNCTIONALS:
                 gradient = self.geometry.gradient(cp, kernels, density)
+                nuclear = self._nuclear()
+                if nuclear is not None:
+                    gradient += nuclear
+                # PARSEC_GGA_HOLE_WEIGHT: the kernel sees sqrt(w) D n, so sigma becomes w sigma
+                hole = self._hole(density, gradient)
+                if hole is not None:
+                    self._hole_scale(hole, gradient)
                 f_n = cp.empty(count, dtype=np.float64)
                 flux = cp.empty((3, count), dtype=np.float64)
                 _launch(
@@ -851,6 +1102,9 @@ class DeviceXCEvaluator(_DeviceEvaluatorBase):
                     flux,
                     epsilon,
                 )
+                if hole is not None:
+                    coefficient = self._hole_flux(hole, (gradient,), (flux,))
+                    f_n += self._hole_potential(hole, coefficient)
                 del gradient
                 # Hartree -> Rydberg at the public boundary, as pbe.py does.
                 potential = self.geometry.adjoint(cp, kernels, flux, f_n, 2.0)
@@ -955,6 +1209,16 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
             elif functional in _GGA_FUNCTIONALS:
                 gradient_up = self.geometry.gradient(cp, kernels, up)
                 gradient_down = self.geometry.gradient(cp, kernels, down)
+                nuclear = self._nuclear()
+                if nuclear is not None:
+                    # the share n_s / n of each channel (parsec_python.V_xc.nuclear_gradient.spin_shares)
+                    w_up, w_down = spin_shares(up, down, cp)
+                    gradient_up += w_up * nuclear
+                    gradient_down += w_down * nuclear
+                # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every sigma
+                hole = self._hole(up + down, gradient_up, gradient_down)
+                if hole is not None:
+                    self._hole_scale(hole, gradient_up, gradient_down)
                 f_up = cp.empty(count, dtype=np.float64)
                 f_down = cp.empty(count, dtype=np.float64)
                 flux_up = cp.empty((3, count), dtype=np.float64)
@@ -972,7 +1236,16 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
                     flux_up,
                     flux_down,
                 )
+                if hole is not None:
+                    coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                    extra = self._hole_potential(hole, coefficient)
+                    f_up += extra
+                    f_down += extra
                 del gradient_up, gradient_down
+                if nuclear is not None:
+                    extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)
+                    f_up += extra_up
+                    f_down += extra_down
                 potential_up = self.geometry.adjoint(cp, kernels, flux_up, f_up, 2.0)
                 potential_down = self.geometry.adjoint(cp, kernels, flux_down, f_down, 2.0)
             else:
@@ -1034,6 +1307,16 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
             kernels = self._kernels
             gradient_up = self.geometry.gradient(cp, kernels, up)
             gradient_down = self.geometry.gradient(cp, kernels, down)
+            nuclear = self._nuclear()
+            if nuclear is not None:
+                # the share n_s / n of each channel (parsec_python.V_xc.nuclear_gradient.spin_shares)
+                w_up, w_down = spin_shares(up, down, cp)
+                gradient_up += w_up * nuclear
+                gradient_down += w_down * nuclear
+            # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every s_ab
+            hole = self._hole(up + down, gradient_up, gradient_down)
+            if hole is not None:
+                self._hole_scale(hole, gradient_up, gradient_down)
             s_uu = gradient_up[0] * gradient_up[0] + gradient_up[1] * gradient_up[1] + gradient_up[2] * gradient_up[2]
             s_dd = (
                 gradient_down[0] * gradient_down[0]
@@ -1078,7 +1361,16 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
             del s_uu, s_ud, s_dd
             flux_up = 2.0 * f_uu * gradient_up + f_ud * gradient_down
             flux_down = 2.0 * f_dd * gradient_down + f_ud * gradient_up
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                extra = self._hole_potential(hole, coefficient)
+                f_up += extra
+                f_down += extra
             del gradient_up, gradient_down
+            if nuclear is not None:
+                extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)
+                f_up += extra_up
+                f_down += extra_down
             potential_up = self.geometry.adjoint(cp, kernels, flux_up, f_up, 2.0)
             potential_down = self.geometry.adjoint(cp, kernels, flux_down, f_down, 2.0)
             energy_density = 2.0 * f
@@ -1097,15 +1389,18 @@ def accelerated_xc_evaluators(
     reducer=None,
     device_id: int | None = None,
     core_density: Callable[[], np.ndarray | None] | None = None,
+    nuclear_gradient=None,
 ):
     """The device evaluators the accelerated driver uses, ``(unpolarized, spin)``.
 
     Each is ``None`` where the host keeps the functional: another backend
-    than CuPy, CA-LDA of a cluster (the driver's native evaluator), a
-    functional ``PARSEC_CUPY_XC`` (or, for CA-LDA of a periodic cell,
-    ``PARSEC_PERIODIC_CA_XC``) leaves on the host, or a grid this module does
-    not handle.  ``core_density`` returns the frozen core density of the
-    present structure (default: that of ``reference``).
+    than CuPy, the unpolarized CA-LDA of a cluster (the driver's native
+    evaluator), a functional ``PARSEC_CUPY_XC`` (or, for CA-LDA of a periodic
+    cell, ``PARSEC_PERIODIC_CA_XC``, for CA-LSD of a cluster,
+    ``PARSEC_DEVICE_SPIN_XC_CLUSTERS``) leaves on the host, or a grid this
+    module does not handle.  ``core_density`` returns the frozen core density of the
+    present structure (default: that of ``reference``), ``nuclear_gradient`` the correction of its density
+    gradient (``PARSEC_GGA_NUCLEAR_GRADIENT``; default: that of ``reference``).
     """
 
     scf = getattr(getattr(reference, "input", None), "scf", None)
@@ -1124,6 +1419,7 @@ def accelerated_xc_evaluators(
         "ionization_energy_difference": float(
             getattr(scf, "ionization_energy_difference", 0.0)
         ),
+        "nuclear_gradient": nuclear_gradient if nuclear_gradient is not None else _nuclear_source(reference),
     }
     # Zero_Average_Vxc of a 3-D cell (potshift): the readable evaluate_xc
     # shifts its potentials; the device evaluators get the same shift.
@@ -1144,13 +1440,15 @@ def accelerated_xc_evaluators(
             reducer=reducer,
             device_id=device_id,
             core_density=keywords["core_density"],
+            nuclear_gradient=keywords["nuclear_gradient"],
         )
         if zero_average:
             unpolarized = None if unpolarized is None else ZeroAverageXC(unpolarized)
             spin_evaluator = None if spin_evaluator is None else ZeroAverageXC(spin_evaluator)
         return unpolarized, spin_evaluator
-    # A periodic cell takes CA-LDA too (it has no native evaluator).
-    selected = periodic_device_xc_selected if _is_periodic(grid) else device_xc_selected
+    # A periodic cell takes CA-LDA too (it has no native evaluator), a cluster its spin form
+    # (the native evaluator is unpolarized).
+    selected = periodic_device_xc_selected if _is_periodic(grid) else cluster_device_xc_selected
     if spin:
         # The loop of two channels evaluates the spin functional only; on the
         # orbits where the channels are solved in the symmetry sectors.
@@ -1162,6 +1460,23 @@ def accelerated_xc_evaluators(
         return None, None
     evaluator = DeviceXCEvaluator(functional, grid, reducer=reducer, **keywords)
     return (ZeroAverageXC(evaluator) if zero_average else evaluator), None
+
+
+def _nuclear_source(reference):
+    """``lambda: system_correction(reference)`` (:mod:`parsec_python.V_xc.nuclear_gradient`)."""
+
+    from parsec_python.V_xc.nuclear_gradient import system_correction
+
+    return lambda: system_correction(reference)
+
+
+def nuclear_source(reference):
+    """The correction source of the device evaluators of a structure that ``reference()`` returns (the driver
+    rebinds its reference system when atoms move)."""
+
+    from parsec_python.V_xc.nuclear_gradient import system_correction
+
+    return lambda: system_correction(reference())
 
 
 class ZeroAverageXC:
@@ -1208,6 +1523,7 @@ class ZeroAverageXC:
 
 
 __all__ = [
+    "CLUSTER_SPIN_XC_FUNCTIONALS",
     "DEFAULT_DEVICE_XC_FUNCTIONALS",
     "DEVICE_SPIN_XC_FUNCTIONALS",
     "DEVICE_XC_FUNCTIONALS",
@@ -1215,7 +1531,10 @@ __all__ = [
     "DeviceXCEvaluator",
     "ZeroAverageXC",
     "accelerated_xc_evaluators",
+    "cluster_device_xc_selected",
+    "cluster_spin_xc_mode",
     "device_grid_supported",
+    "nuclear_source",
     "device_xc_mode",
     "device_xc_selected",
     "evaluation_fields",
